@@ -1,10 +1,16 @@
 name: LinkBridge preview builds
 on:
   workflow_dispatch:
+    inputs:
+      platform:
+        description: Select platform to build
+        type: choice
+        default: all
+        options: [all, windows, android, ios]
 permissions:
   contents: read
 concurrency:
-  group: linkbridge-preview
+  group: linkbridge-preview-${{ inputs.platform }}
   cancel-in-progress: false
 jobs:
   prepare-release:
@@ -14,21 +20,6 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v6
-      - name: Verify and unpack source
-        run: |
-          echo '24a388b07e3675f15e06b462c49978cefbc96a47dd789835956092007a4b6f7b  linkbridge-source.zip' | sha256sum -c -
-          unzip -q linkbridge-source.zip -d source
-      - name: Publish project source tree
-        run: |
-          cp -r source/desktop source/mobile source/tests .
-          cp source/README.md README.md
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add desktop mobile tests README.md
-          if ! git diff --cached --quiet; then
-            git commit -m 'Import LinkBridge preview source tree'
-            git push origin HEAD:main
-          fi
       - name: Create preview release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -38,6 +29,7 @@ jobs:
           fi
   windows:
     needs: prepare-release
+    if: inputs.platform == 'all' || inputs.platform == 'windows'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -49,15 +41,13 @@ jobs:
       - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: '10.0.x'
-      - name: Unpack and integration test
+      - name: Integration test
         run: |
-          unzip -q linkbridge-source.zip -d source
-          cd source
           dotnet build desktop/LinkBridge.Host -c Release
           python tests/smoke.py
       - name: Build Windows standalone EXE
         run: |
-          dotnet publish source/desktop/LinkBridge.Windows -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=None -o out
+          dotnet publish desktop/LinkBridge.Windows -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=None -o out
           cp out/LinkBridge.Windows.exe LinkBridge-Windows-x64.exe
           file LinkBridge-Windows-x64.exe
       - uses: actions/upload-artifact@v7
@@ -72,6 +62,7 @@ jobs:
         run: gh release upload v0.1.0-preview LinkBridge-Windows-x64.exe --clobber
   android:
     needs: prepare-release
+    if: inputs.platform == 'all' || inputs.platform == 'android'
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     permissions:
@@ -116,18 +107,17 @@ jobs:
           "$SDKMANAGER" --sdk_root="$ANDROID_HOME" "platforms;android-36" "build-tools;36.0.0" "platform-tools" "ndk;28.2.13676358"
       - name: Analyze and test Flutter source
         run: |
-          unzip -q linkbridge-source.zip -d source
-          cd source/mobile
+          cd mobile
           python bootstrap.py
           flutter pub get
           flutter analyze --no-fatal-infos
           flutter test
       - name: Compile and verify Android APK
         run: |
-          cd source/mobile
+          cd mobile
           flutter build apk --debug --target-platform android-arm64
-          cp build/app/outputs/flutter-apk/app-debug.apk ../../LinkBridge-Android-arm64.apk
-          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose ../../LinkBridge-Android-arm64.apk
+          cp build/app/outputs/flutter-apk/app-debug.apk ../LinkBridge-Android-arm64.apk
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose ../LinkBridge-Android-arm64.apk
       - uses: actions/upload-artifact@v7
         with:
           name: android-apk
@@ -140,6 +130,7 @@ jobs:
         run: gh release upload v0.1.0-preview LinkBridge-Android-arm64.apk --clobber
   ios:
     needs: prepare-release
+    if: inputs.platform == 'all' || inputs.platform == 'ios'
     runs-on: macos-26
     timeout-minutes: 35
     permissions:
@@ -157,15 +148,14 @@ jobs:
         run: |
           flutter --version
           xcodebuild -version
-          unzip -q linkbridge-source.zip -d source
-          cd source/mobile
+          cd mobile
           python3 bootstrap.py
           flutter pub get
           flutter analyze --no-fatal-infos
           flutter test
       - name: Compile unsigned iOS IPA
         run: |
-          cd source/mobile
+          cd mobile
           flutter build ios --release --no-codesign
           mkdir -p "$RUNNER_TEMP/ipa/Payload"
           ditto build/ios/iphoneos/Runner.app "$RUNNER_TEMP/ipa/Payload/Runner.app"
