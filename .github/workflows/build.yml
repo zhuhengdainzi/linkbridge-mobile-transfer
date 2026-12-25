@@ -10,27 +10,42 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: linkbridge-preview-${{ inputs.platform }}
+  group: linkbridge-preview-v02
   cancel-in-progress: false
 jobs:
   prepare-release:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    outputs:
+      source_sha: ${{ steps.source.outputs.sha }}
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v6
+      - name: Import verified v0.2 source once
+        id: source
+        run: |
+          if [ ! -f mobile/lib/scan_page.dart ]; then
+            echo "9991af30b7fbee7bd808072e0f0da1d584ba4328ddedc871c959e1167ee4e9d2  linkbridge-v02-source.zip" | sha256sum -c -
+            unzip -oq linkbridge-v02-source.zip
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add desktop mobile tests README.md
+            git commit -m "Import LinkBridge 0.2 QR pairing and TLS fix"
+            git push origin HEAD:main
+          fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - name: Create preview release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ! gh release view v0.1.0-preview >/dev/null 2>&1; then
-            gh release create v0.1.0-preview --target "$GITHUB_SHA" --prerelease --title 'LinkBridge 0.1.0 Preview' --notes 'Personal-device test version. Android APK uses debug signing; iOS IPA is unsigned and requires your own signing. Windows portable EXE is unsigned. Use only on trusted LAN or Tailscale networks, not public Internet ports. No physical-device testing yet.'
+          if ! gh release view v0.2.0-preview >/dev/null 2>&1; then
+            gh release create v0.2.0-preview --target "${{ steps.source.outputs.sha }}" --prerelease --title 'LinkBridge 0.2.0 Preview' --notes 'QR pairing, refreshed UI and Windows TLS compatibility. Personal-device test version. Android APK uses debug signing; iOS IPA is unsigned and requires your own signing. Windows portable EXE is unsigned. Use only on trusted LAN or Tailscale networks, not public Internet ports. No physical-device testing yet.'
           fi
   windows:
     needs: prepare-release
     if: inputs.platform == 'all' || inputs.platform == 'windows'
-    runs-on: ubuntu-24.04
+    runs-on: windows-2025
     timeout-minutes: 20
     permissions:
       contents: write
@@ -38,6 +53,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+          ref: ${{ needs.prepare-release.outputs.source_sha }}
       - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: '10.0.x'
@@ -48,8 +64,8 @@ jobs:
       - name: Build Windows standalone EXE
         run: |
           dotnet publish desktop/LinkBridge.Windows -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=None -o out
-          cp out/LinkBridge.Windows.exe LinkBridge-Windows-x64.exe
-          file LinkBridge-Windows-x64.exe
+          Copy-Item out/LinkBridge.Windows.exe LinkBridge-Windows-x64.exe
+          if (!(Test-Path LinkBridge-Windows-x64.exe)) { throw "Missing Windows EXE" }
       - uses: actions/upload-artifact@v7
         with:
           name: windows-exe
@@ -59,7 +75,7 @@ jobs:
       - name: Publish EXE directly
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload v0.1.0-preview LinkBridge-Windows-x64.exe --clobber
+        run: gh release upload v0.2.0-preview LinkBridge-Windows-x64.exe --clobber
   android:
     needs: prepare-release
     if: inputs.platform == 'all' || inputs.platform == 'android'
@@ -71,6 +87,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+          ref: ${{ needs.prepare-release.outputs.source_sha }}
       - name: Install Flutter
         run: |
           git clone --depth 1 --branch 3.50.4 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
@@ -127,7 +144,7 @@ jobs:
       - name: Publish APK directly
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload v0.1.0-preview LinkBridge-Android-arm64.apk --clobber
+        run: gh release upload v0.2.0-preview LinkBridge-Android-arm64.apk --clobber
   ios:
     needs: prepare-release
     if: inputs.platform == 'all' || inputs.platform == 'ios'
@@ -139,6 +156,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+          ref: ${{ needs.prepare-release.outputs.source_sha }}
       - name: Install Flutter
         run: |
           git clone --depth 1 --branch 3.50.4 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
@@ -171,4 +189,4 @@ jobs:
       - name: Publish IPA directly
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload v0.1.0-preview LinkBridge-iOS-unsigned.ipa --clobber
+        run: gh release upload v0.2.0-preview LinkBridge-iOS-unsigned.ipa --clobber
