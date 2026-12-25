@@ -61,6 +61,13 @@ public partial class MainWindow : Window
         try { await using var source = File.OpenRead(dialog.FileName); StatusText.Text="正在准备文件…"; await service.Store.AddFileAsync(Path.GetFileName(dialog.FileName), source, "pc", source.Length, null, stopping.Token); StatusText.Text="文件已准备，手机刷新后可下载"; }
         catch (Exception e) { StatusText.Text="发送失败：" + e.Message; }
     }
+    private void CopyText(object sender, RoutedEventArgs args)
+    {
+        if (History.SelectedItem is not Row row || row.Item.Kind == "file")
+        { StatusText.Text = "请选择一条文字记录"; return; }
+        try { Clipboard.SetText(row.Item.Text); StatusText.Text = "文字已复制"; }
+        catch (Exception e) { StatusText.Text = "复制失败：" + e.Message; }
+    }
     private void SaveFile(object sender, RoutedEventArgs args)
     {
         if (service is null || History.SelectedItem is not Row row || row.Item.Kind != "file") return;

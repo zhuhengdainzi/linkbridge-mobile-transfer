@@ -32,3 +32,7 @@ Linux 核心验证：构建 desktop/LinkBridge.Host 后运行 tests/smoke.py（�
 - iOS: allow Local Network and Camera; Android: allow Camera. Keep the PC running and allow private-network firewall access, never expose the port on the public internet.
 - For TLS errors update BOTH apps to 0.2 and scan again. For socket timeouts check the network and firewall.
 - GitHub Actions runs the HTTPS regression on a Windows runner. Physical iPhone/Android and actual external-network verification still required.
+
+
+## 0.2.1
+Mobile received files can be saved through the native system folder/file dialog. Both PC and mobile can copy sent or received text.

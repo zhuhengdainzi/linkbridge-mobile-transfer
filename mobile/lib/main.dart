@@ -1,14 +1,12 @@
 import 'dart:async';
 import 'dart:io';
-import 'package:cross_file/cross_file.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
-import 'package:share_plus/share_plus.dart';
 import 'services/link_service.dart';
 import 'services/pairing.dart';
 import 'scan_page.dart';
+import 'services/transfer_actions.dart';
 
 void main() => runApp(const LinkBridgeApp());
 
@@ -167,7 +165,11 @@ class _TransferPageState extends State<TransferPage> {
   Future<void> _openFile(TransferItem item) => _task(() async {
     final file = await _service!.receiveFile(item, _showProgress);
     if (!mounted) return;
-    await Share.shareXFiles([XFile(file.path)], text: item.name);
+    final saved = await TransferActions.saveToFolder(file.path);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      content: Text(saved ? '文件已保存到你选择的文件夹' : '已取消保存'),
+    ));
   });
 
   @override
@@ -242,11 +244,17 @@ class _TransferPageState extends State<TransferPage> {
                   child: Icon(file ? Icons.insert_drive_file_outlined : Icons.chat_bubble_outline, color: const Color(0xFF2766D2))),
                 title: Text(file ? x.name : x.text, maxLines: 3, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w600)),
                 subtitle: Text('$source · $time${file ? ' · ${(x.size / 1024).toStringAsFixed(1)} KB' : ''}'),
-                trailing: IconButton(
-                  icon: Icon(file ? Icons.download : Icons.copy),
+                trailing: TextButton.icon(
+                  icon: Icon(file ? Icons.folder_open_outlined : Icons.copy, size: 17),
+                  label: Text(file ? '保存' : '复制'),
                   onPressed: _busy ? null : () {
                     if (file) { _openFile(x); }
-                    else { Clipboard.setData(ClipboardData(text: x.text)); }
+                    else {
+                      _task(() async {
+                        await TransferActions.copyText(x.text);
+                        if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已复制文字')));
+                      }, requireConnection: false);
+                    }
                   },
                 ),
               ));
