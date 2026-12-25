@@ -34,13 +34,125 @@ jobs:
             git commit -m "Import LinkBridge 0.2 QR pairing and TLS fix"
             git push origin HEAD:main
           fi
+          if [ ! -f mobile/lib/services/transfer_actions.dart ]; then
+            python3 - <<'PY'
+          from pathlib import Path
+          
+          def edit(path, old, new):
+              p = Path(path)
+              s = p.read_text(encoding='utf-8')
+              assert old in s, path + ': expected source not found'
+              p.write_text(s.replace(old, new, 1), encoding='utf-8')
+          
+          edit('mobile/pubspec.yaml', 'version: 0.2.0+2', 'version: 0.2.1+3')
+          edit('mobile/pubspec.yaml', '  mobile_scanner:', '  flutter_file_dialog: 3.3.8\n  mobile_scanner:')
+          edit('mobile/pubspec.yaml', '  share_plus: ^10.1.4\n', '')
+          edit('mobile/pubspec.yaml', '  cross_file: ^0.3.4+2\n', '')
+          main = 'mobile/lib/main.dart'
+          for imp in ['cross_file/cross_file.dart', 'share_plus/share_plus.dart', 'flutter/services.dart']:
+              edit(main, "import 'package:" + imp + "';\n", '')
+          edit(main, "import 'scan_page.dart';", "import 'scan_page.dart';\nimport 'services/transfer_actions.dart';")
+          edit(main, '    await Share.shareXFiles([XFile(file.path)], text: item.name);', '''    final saved = await TransferActions.saveToFolder(file.path);
+              if (!mounted) return;
+              ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                content: Text(saved ? '文件已保存到你选择的文件夹' : '已取消保存'),
+              ));''')
+          edit(main, '''trailing: IconButton(
+                            icon: Icon(file ? Icons.download : Icons.copy),
+                            onPressed: _busy ? null : () {
+                              if (file) { _openFile(x); }
+                              else { Clipboard.setData(ClipboardData(text: x.text)); }
+                            },
+                          ),''', '''trailing: TextButton.icon(
+                            icon: Icon(file ? Icons.folder_open_outlined : Icons.copy, size: 17),
+                            label: Text(file ? '保存' : '复制'),
+                            onPressed: _busy ? null : () {
+                              if (file) { _openFile(x); }
+                              else {
+                                _task(() async {
+                                  await TransferActions.copyText(x.text);
+                                  if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已复制文字')));
+                                }, requireConnection: false);
+                              }
+                            },
+                          ),''')
+          Path('mobile/lib/services/transfer_actions.dart').write_text('''import 'package:flutter/services.dart';
+          import 'package:flutter_file_dialog/flutter_file_dialog.dart';
+          
+          class TransferActions {
+            static Future<bool> saveToFolder(String filePath) async {
+              final result = await FlutterFileDialog.saveFile(
+                params: SaveFileDialogParams(sourceFilePath: filePath),
+              );
+              return result != null;
+            }
+          
+            static Future<void> copyText(String text) => Clipboard.setData(ClipboardData(text: text));
+          }
+          ''', encoding='utf-8')
+          Path('mobile/test/transfer_actions_test.dart').write_text(r'''import 'package:flutter/services.dart';
+          import 'package:flutter_test/flutter_test.dart';
+          import 'package:linkbridge/services/transfer_actions.dart';
+          
+          void main() {
+            TestWidgetsFlutterBinding.ensureInitialized();
+            final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+            const channel = MethodChannel('flutter_file_dialog');
+            tearDown(() {
+              messenger.setMockMethodCallHandler(channel, null);
+              messenger.setMockMethodCallHandler(SystemChannels.platform, null);
+            });
+            test('save delegates the verified file to native folder picker', () async {
+              messenger.setMockMethodCallHandler(channel, (call) async {
+                expect(call.method, 'saveFile');
+                expect(call.arguments['sourceFilePath'], '/tmp/received.bin');
+                return 'content://selected/received.bin';
+              });
+              expect(await TransferActions.saveToFolder('/tmp/received.bin'), isTrue);
+            });
+            test('native save cancellation is not success', () async {
+              messenger.setMockMethodCallHandler(channel, (_) async => null);
+              expect(await TransferActions.saveToFolder('/tmp/received.bin'), isFalse);
+            });
+            test('copy preserves Unicode and line breaks', () async {
+              const value = '中文 hello\n第二行';
+              messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+                expect(call.method, 'Clipboard.setData');
+                expect(call.arguments['text'], value);
+                return null;
+              });
+              await TransferActions.copyText(value);
+            });
+          }
+          ''', encoding='utf-8')
+          xaml = 'desktop/LinkBridge.Windows/MainWindow.xaml'
+          edit(xaml, 'v0.2"', 'v0.2.1"')
+          edit(xaml, '<Button Click="SaveFile" Content="保存选中文件" Margin="10,0,0,0"/>', '<Button Click="SaveFile" Content="保存选中文件" Margin="10,0,0,0"/><Button Click="CopyText" Content="复制选中文字" Margin="10,0,0,0"/>')
+          edit('desktop/LinkBridge.Windows/MainWindow.xaml.cs', '    private void SaveFile(object sender, RoutedEventArgs args)', '''    private void CopyText(object sender, RoutedEventArgs args)
+              {
+                  if (History.SelectedItem is not Row row || row.Item.Kind == "file")
+                  { StatusText.Text = "请选择一条文字记录"; return; }
+                  try { Clipboard.SetText(row.Item.Text); StatusText.Text = "文字已复制"; }
+                  catch (Exception e) { StatusText.Text = "复制失败：" + e.Message; }
+              }
+              private void SaveFile(object sender, RoutedEventArgs args)''')
+          p = Path('README.md')
+          p.write_text(p.read_text(encoding='utf-8') + '\n\n## 0.2.1\nMobile received files can be saved through the native system folder/file dialog. Both PC and mobile can copy sent or received text.\n', encoding='utf-8')
+          
+          PY
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add desktop mobile README.md
+            git commit -m "Add native file save and text copy on both clients"
+            git push origin HEAD:main
+          fi
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - name: Create preview release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ! gh release view v0.2.0-preview >/dev/null 2>&1; then
-            gh release create v0.2.0-preview --target "${{ steps.source.outputs.sha }}" --prerelease --title 'LinkBridge 0.2.0 Preview' --notes 'QR pairing, refreshed UI and Windows TLS compatibility. Personal-device test version. Android APK uses debug signing; iOS IPA is unsigned and requires your own signing. Windows portable EXE is unsigned. Use only on trusted LAN or Tailscale networks, not public Internet ports. No physical-device testing yet.'
+          if ! gh release view v0.2.1-preview >/dev/null 2>&1; then
+            gh release create v0.2.1-preview --target "${{ steps.source.outputs.sha }}" --prerelease --title 'LinkBridge 0.2.1 Preview' --notes 'QR pairing, refreshed UI, Windows TLS compatibility, native file saving and text copy. Personal-device test version. Android APK uses debug signing; iOS IPA is unsigned and requires your own signing. Windows portable EXE is unsigned. Use only on trusted LAN or Tailscale networks, not public Internet ports. No physical-device testing yet.'
           fi
   windows:
     needs: prepare-release
@@ -75,7 +187,7 @@ jobs:
       - name: Publish EXE directly
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload v0.2.0-preview LinkBridge-Windows-x64.exe --clobber
+        run: gh release upload v0.2.1-preview LinkBridge-Windows-x64.exe --clobber
   android:
     needs: prepare-release
     if: inputs.platform == 'all' || inputs.platform == 'android'
@@ -144,7 +256,7 @@ jobs:
       - name: Publish APK directly
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload v0.2.0-preview LinkBridge-Android-arm64.apk --clobber
+        run: gh release upload v0.2.1-preview LinkBridge-Android-arm64.apk --clobber
   ios:
     needs: prepare-release
     if: inputs.platform == 'all' || inputs.platform == 'ios'
@@ -189,4 +301,4 @@ jobs:
       - name: Publish IPA directly
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload v0.2.0-preview LinkBridge-iOS-unsigned.ipa --clobber
+        run: gh release upload v0.2.1-preview LinkBridge-iOS-unsigned.ipa --clobber
