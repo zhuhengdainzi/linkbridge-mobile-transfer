@@ -1,0 +1,184 @@
+name: LinkBridge preview builds
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: linkbridge-preview
+  cancel-in-progress: false
+jobs:
+  prepare-release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+      - name: Verify and unpack source
+        run: |
+          echo '24a388b07e3675f15e06b462c49978cefbc96a47dd789835956092007a4b6f7b  linkbridge-source.zip' | sha256sum -c -
+          unzip -q linkbridge-source.zip -d source
+      - name: Publish project source tree
+        run: |
+          cp -r source/desktop source/mobile source/tests .
+          cp source/README.md README.md
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add desktop mobile tests README.md
+          if ! git diff --cached --quiet; then
+            git commit -m 'Import LinkBridge preview source tree'
+            git push origin HEAD:main
+          fi
+      - name: Create preview release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view v0.1.0-preview >/dev/null 2>&1; then
+            gh release create v0.1.0-preview --target "$GITHUB_SHA" --prerelease --title 'LinkBridge 0.1.0 Preview' --notes 'Personal-device test version. Android APK uses debug signing; iOS IPA is unsigned and requires your own signing. Windows portable EXE is unsigned. Use only on trusted LAN or Tailscale networks, not public Internet ports. No physical-device testing yet.'
+          fi
+  windows:
+    needs: prepare-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+      - name: Unpack and integration test
+        run: |
+          unzip -q linkbridge-source.zip -d source
+          cd source
+          dotnet build desktop/LinkBridge.Host -c Release
+          python tests/smoke.py
+      - name: Build Windows standalone EXE
+        run: |
+          dotnet publish source/desktop/LinkBridge.Windows -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=None -o out
+          cp out/LinkBridge.Windows.exe LinkBridge-Windows-x64.exe
+          file LinkBridge-Windows-x64.exe
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-exe
+          path: LinkBridge-Windows-x64.exe
+          if-no-files-found: error
+          retention-days: 7
+      - name: Publish EXE directly
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload v0.1.0-preview LinkBridge-Windows-x64.exe --clobber
+  android:
+    needs: prepare-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install Flutter
+        run: |
+          git clone --depth 1 --branch 3.50.4 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          test "$(git -C "$RUNNER_TEMP/flutter" rev-parse HEAD)" = fd84ba6db81a704a5cc59ea539c3ecc244c930b3
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+      - name: Install Android tools
+        shell: bash
+        run: |
+          if [[ -n "${JAVA_HOME_21_X64:-}" && -x "$JAVA_HOME_21_X64/bin/javac" ]]; then
+            export JAVA_HOME="$JAVA_HOME_21_X64"
+            export PATH="$JAVA_HOME/bin:$PATH"
+            echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+            echo "$JAVA_HOME/bin" >> "$GITHUB_PATH"
+          fi
+          javac -version
+          flutter --version
+          export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$RUNNER_TEMP/android-sdk}}"
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
+          mkdir -p "$ANDROID_HOME/cmdline-tools"
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -x "$SDKMANAGER" ]]; then
+            curl -fsSL --retry 3 https://dl.google.com/android/repository/commandlinetools-linux-13114758_latest.zip -o "$RUNNER_TEMP/android-tools.zip"
+            echo "5fdcc763663eefb86a5b8879697aa6088b041e70  $RUNNER_TEMP/android-tools.zip" | sha1sum -c -
+            unzip -q "$RUNNER_TEMP/android-tools.zip" -d "$RUNNER_TEMP/android-tools"
+            mv "$RUNNER_TEMP/android-tools/cmdline-tools" "$ANDROID_HOME/cmdline-tools/pinned"
+            SDKMANAGER="$ANDROID_HOME/cmdline-tools/pinned/bin/sdkmanager"
+          fi
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+          dirname "$SDKMANAGER" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          flutter config --android-sdk "$ANDROID_HOME"
+          yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" "platforms;android-36" "build-tools;36.0.0" "platform-tools" "ndk;28.2.13676358"
+      - name: Analyze and test Flutter source
+        run: |
+          unzip -q linkbridge-source.zip -d source
+          cd source/mobile
+          python bootstrap.py
+          flutter pub get
+          flutter analyze --no-fatal-infos
+          flutter test
+      - name: Compile and verify Android APK
+        run: |
+          cd source/mobile
+          flutter build apk --debug --target-platform android-arm64
+          cp build/app/outputs/flutter-apk/app-debug.apk ../../LinkBridge-Android-arm64.apk
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose ../../LinkBridge-Android-arm64.apk
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android-apk
+          path: LinkBridge-Android-arm64.apk
+          if-no-files-found: error
+          retention-days: 7
+      - name: Publish APK directly
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload v0.1.0-preview LinkBridge-Android-arm64.apk --clobber
+  ios:
+    needs: prepare-release
+    runs-on: macos-26
+    timeout-minutes: 35
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install Flutter
+        run: |
+          git clone --depth 1 --branch 3.50.4 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          test "$(git -C "$RUNNER_TEMP/flutter" rev-parse HEAD)" = fd84ba6db81a704a5cc59ea539c3ecc244c930b3
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+      - name: Analyze and test Flutter source
+        run: |
+          flutter --version
+          xcodebuild -version
+          unzip -q linkbridge-source.zip -d source
+          cd source/mobile
+          python3 bootstrap.py
+          flutter pub get
+          flutter analyze --no-fatal-infos
+          flutter test
+      - name: Compile unsigned iOS IPA
+        run: |
+          cd source/mobile
+          flutter build ios --release --no-codesign
+          mkdir -p "$RUNNER_TEMP/ipa/Payload"
+          ditto build/ios/iphoneos/Runner.app "$RUNNER_TEMP/ipa/Payload/Runner.app"
+          cd "$RUNNER_TEMP/ipa"
+          zip -qr "$GITHUB_WORKSPACE/LinkBridge-iOS-unsigned.ipa" Payload
+          unzip -t "$GITHUB_WORKSPACE/LinkBridge-iOS-unsigned.ipa"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ios-ipa
+          path: LinkBridge-iOS-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 7
+      - name: Publish IPA directly
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload v0.1.0-preview LinkBridge-iOS-unsigned.ipa --clobber
