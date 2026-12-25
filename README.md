@@ -1,2 +1,26 @@
-# linkbridge-mobile-transfer
-LinkBridge — secure Flutter mobile and Windows file transfer, LAN and Tailscale. Preview build.
+# LinkBridge 0.1.0 — 手机与 Windows 双向传输
+第一版验证目标：Windows 电脑端与 iPhone/Android 手机双向发送文本、JSON 和文件。局域网使用电脑局域网 IP，外网使用用户自己的 Tailscale 组网 IP。无需专门购买公网服务器。电脑必须保持开机运行，手机端前台定期刷新。
+
+## 如何使用
+1. Windows x64 运行 LinkBridge.Windows.exe。若 Windows 防火墙提示，仅允许你信任的局域网或 Tailscale 网络，不要启用公网路由器端口映射。
+2. 同一 Wi-Fi 选电脑 IPv4 地址，外网请先在电脑和手机各自安装官方 Tailscale 并登录同一可信 Tailnet；选电脑的 100.x 地址（找不到可手工输入）。Tailscale 是独立第三方服务，请遵守其个人计划条件。
+3. 点“复制配对链接”，通过私密可信渠道交给手机，在 App 的“配对电脑”中粘贴。链接含访问密钥，不能公开；应用固定电脑 TLS 证书指纹验证身份，不接受不匹配证书。
+4. 在手机/电脑输入文字并发送，或选择文件。电脑端可另存传来的文件；手机点下载后用系统分享面板存到“文件”等目标。第一版单个文件最大 512 MiB。
+5. 发送到电脑的文件和历史存放在电脑当前用户本地应用数据目录的 LinkBridge/Transfers，电脑发出的文件也保存在这里，供配对手机下载。电脑端关闭后手机不能连接。
+
+## 架构与安全边界
+- LinkBridge.Core: Kestrel HTTPS, TransferStore 原子写入/文件 SHA-256 验证、鉴权、历史。
+- LinkBridge.Host: Linux/Windows 控制台联调入口。
+- LinkBridge.Windows: WPF 前端，独立服务管理、选择文件、显示历史。
+- mobile/lib/services: Flutter 配对解析、TLS 证书固定、认证请求、流式文件传输和本地完整性验证。
+- 配对链接复用于同一台电脑，拥有密钥的设备可以访问该电脑 App 历史和传输文件。仅用于本人可信设备，不向陌生网络开放，不支持多用户隔离。
+- v0.1 不含 Bonjour 自动发现、二维码扫描、文件断点续传完整会话、后台接收、远程唤醒或消息送达回执。HTTPS 服务支持 Range 请求，但手机暂时从头下载。消息存储及手机轮询已完成。
+- 电脑端 HTTPS 自签名证书、随机配对密钥在首次启动时生成，源码不包含实际密钥。若配对密钥泄露，停止服务后迁移旧数据再重建身份；无需在手机输入 Apple ID/Tailscale 密码到 LinkBridge。
+
+## 构建
+Windows：.NET 10 SDK，运行：
+```
+dotnet publish desktop/LinkBridge.Windows -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true
+```
+Flutter：固定 Flutter 3.50.4，进入 mobile 目录运行 `python bootstrap.py`，然后 `flutter pub get`、`flutter analyze`、`flutter test`、`flutter build apk --debug --target-platform android-arm64`。Mac 上运行 `flutter build ios --release --no-codesign`，未签名 IPA 需使用自己的 Apple ID/证书签名。
+Linux 核心验证：构建 desktop/LinkBridge.Host 后运行 tests/smoke.py（需调整脚本中 dotnet 的路径或将 SDK 置于 .sdk/dotnet）。

@@ -1,0 +1,66 @@
+"""Real HTTPS service integration: pin, auth, text, files, checksum, persistence."""
+import hashlib, http.client, json, os, ssl, subprocess, tempfile, urllib.parse, shutil
+from pathlib import Path
+root = Path(__file__).resolve().parents[1]
+exe = shutil.which("dotnet") or root / ".sdk/dotnet/dotnet"
+host = root / "desktop/LinkBridge.Host/bin/Release/net10.0/LinkBridge.Host.dll"
+def test(directory):
+    proc = subprocess.Popen([str(exe),str(host),str(directory),"17443"],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+    try:
+        link = proc.stdout.readline().strip()
+        uri = urllib.parse.urlparse(link)
+        pair = urllib.parse.parse_qs(uri.query)
+        assert uri.scheme == "linkbridge", link
+        pin,key = pair['pin'][0],pair['key'][0]
+        def req(method, path, data=None, more=None, token=key):
+            conn=http.client.HTTPSConnection('127.0.0.1',17443,context=ssl._create_unverified_context(),timeout=10)
+            conn.connect()
+            assert hashlib.sha256(conn.sock.getpeercert(binary_form=True)).hexdigest()==pin, "Pin mismatch"
+            headers={'Authorization':'Bearer '+token}
+            headers.update(more or {})
+            conn.request(method,path,body=data,headers=headers)
+            r=conn.getresponse()
+            status, body=r.status,r.read()
+            conn.close()
+            return status,body
+        assert req("GET","/api/health")[0]==200
+        assert req("GET","/api/items",token="bad")[0]==401
+        assert req("POST","/api/text","手机测试".encode())[0]==200
+        proc.stdin.write("电脑测试\n");proc.stdin.flush()
+        import time
+        for _ in range(20):
+            items=json.loads(req("GET","/api/items")[1])
+            if any(x['text']=="电脑测试" for x in items): break
+            time.sleep(.1)
+        assert any(x['text']=="手机测试" and x['direction']=="phone" for x in items)
+        assert any(x['text']=="电脑测试" and x['direction']=="pc" for x in items)
+        payload=os.urandom(1234567)
+        digest=hashlib.sha256(payload).hexdigest()
+        q=urllib.parse.quote("测试 文件.bin")
+        assert req("POST","/api/files?name="+q,payload,{'X-File-Sha256':'0'*64})[0]==400
+        status,body=req("POST","/api/files?name="+q,payload,{'X-File-Sha256':digest})
+        assert status==200,(status,body)
+        item=json.loads(body)
+        assert item['name']=="测试 文件.bin" and item['sha256']==digest
+        assert req("GET","/api/files/"+item['id'])[1]==payload
+        assert req("GET","/api/files/"+item['id'],more={'Range':'bytes=0-9'})==(206,payload[:10])
+        assert req("GET","/api/files/"+item['id'],token="bad")[0]==401
+        pc_path=Path(directory)/"pc-out.bin"
+        pc_data=os.urandom(432123);pc_path.write_bytes(pc_data)
+        proc.stdin.write("/file "+str(pc_path)+"\n");proc.stdin.flush()
+        for _ in range(30):
+            pc_items=[x for x in json.loads(req("GET","/api/items")[1]) if x["direction"]=="pc" and x["kind"]=="file" and x["sha256"]==hashlib.sha256(pc_data).hexdigest()]
+            if pc_items:break
+            time.sleep(.1)
+        assert req("GET","/api/files/"+pc_items[0]["id"])[1] == pc_data
+        assert not list((Path(directory)/"Transfers").glob("*.part"))
+        print("PASS: certificate pin, rejected wrong token, bidirectional text, file upload/download, SHA256 mismatch rejected, HTTP range.")
+        return key,pin
+    finally:
+        if proc.poll() is None:
+            proc.stdin.write("/quit\n");proc.stdin.flush();proc.wait(timeout=10)
+with tempfile.TemporaryDirectory() as d:
+    first=test(d); second=test(d)
+    assert first==second
+    assert len(list((Path(d)/"Transfers").glob("*.json")))==8
+    print("PASS: certificate, pairing key and transfer history survive restart.")
