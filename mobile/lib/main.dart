@@ -232,7 +232,7 @@ class _TransferPageState extends State<TransferPage> {
         : ListView.separated(
             padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
             itemCount: _items.length,
-            separatorBuilder: (_, _) => const SizedBox(height: 8),
+            separatorBuilder: (_, index) => const SizedBox(height: 8),
             itemBuilder: (context, index) {
               final x = _items[index];
               final file = x.kind == 'file';

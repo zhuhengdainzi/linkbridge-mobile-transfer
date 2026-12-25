@@ -10,7 +10,7 @@
   <Grid Margin="24">
     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
     <Border Padding="20,16" Background="#173B68" CornerRadius="15" Margin="0,0,0,18">
-      <DockPanel LastChildFill="True"><Border DockPanel.Dock="Right" CornerRadius="12" Background="#305B8A" Padding="14,8" VerticalAlignment="Center"><TextBlock Text="HTTPS 加密 · v0.2.1" Foreground="#E5F3FF" FontWeight="SemiBold"/></Border>
+      <DockPanel LastChildFill="True"><Border DockPanel.Dock="Right" CornerRadius="12" Background="#305B8A" Padding="14,8" VerticalAlignment="Center"><TextBlock Text="HTTPS 加密 · v0.2.2" Foreground="#E5F3FF" FontWeight="SemiBold"/></Border>
         <StackPanel><TextBlock Text="LinkBridge" FontSize="29" FontWeight="Bold" Foreground="White"/><TextBlock Text="手机 ↔ 电脑  ·  跨设备互传" Foreground="#C3D9F4" FontSize="13" Margin="0,4,0,0"/></StackPanel>
       </DockPanel>
     </Border>

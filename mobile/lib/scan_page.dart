@@ -47,7 +47,7 @@ class _ScanPageState extends State<ScanPage> {
       Expanded(child: Padding(padding: const EdgeInsets.symmetric(horizontal: 24), child: ClipRRect(
         borderRadius: BorderRadius.circular(24), child: Stack(fit: StackFit.expand, children: [
           MobileScanner(controller: _controller, onDetect: _detect,
-            errorBuilder: (context, error) => Center(child: Padding(padding: const EdgeInsets.all(20), child: Text('无法使用相机，请在手机设置中允许相机权限，或返回使用手动配对。', style: const TextStyle(color: Colors.white)))),
+            errorBuilder: (context, error) => Center(child: Padding(padding: const EdgeInsets.all(20), child: Text('无法使用相机，请在手机设置中允许相机权限，或返回使用手动配对。', style: const TextStyle(color: Colors.white))))),
           IgnorePointer(child: Center(child: Container(width: 245, height: 245, decoration: BoxDecoration(border: Border.all(color: const Color(0xFF79CFFF), width: 3), borderRadius: BorderRadius.circular(18))))),
         ]),
       ))),
