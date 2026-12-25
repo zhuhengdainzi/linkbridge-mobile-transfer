@@ -26,6 +26,7 @@ class LinkService {
   final Pairing pairing;
   final HttpClient _client = HttpClient(context: SecurityContext(withTrustedRoots: false));
   LinkService(this.pairing) {
+    _client.findProxy = (_) => 'DIRECT';
     _client.connectionTimeout = const Duration(seconds: 8);
     _client.idleTimeout = const Duration(seconds: 15);
     _client.badCertificateCallback = (cert, host, port) =>
@@ -40,7 +41,7 @@ class LinkService {
   Future<HttpClientRequest> _request(String method, String route,
       {Map<String, String>? query}) async {
     final uri = pairing.uri.replace(path: route, queryParameters: query);
-    final request = await _client.openUrl(method, uri);
+    final request = await _client.openUrl(method, uri).timeout(const Duration(seconds: 12));
     request.followRedirects = false;
     request.headers.set('Authorization', 'Bearer ${pairing.key}');
     return request;

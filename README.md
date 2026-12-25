@@ -24,3 +24,11 @@ dotnet publish desktop/LinkBridge.Windows -c Release -r win-x64 --self-contained
 ```
 Flutter：固定 Flutter 3.50.4，进入 mobile 目录运行 `python bootstrap.py`，然后 `flutter pub get`、`flutter analyze`、`flutter test`、`flutter build apk --debug --target-platform android-arm64`。Mac 上运行 `flutter build ios --release --no-codesign`，未签名 IPA 需使用自己的 Apple ID/证书签名。
 Linux 核心验证：构建 desktop/LinkBridge.Host 后运行 tests/smoke.py（需调整脚本中 dotnet 的路径或将 SDK 置于 .sdk/dotnet）。
+
+
+## 0.2 Preview
+- Windows starts with a real local TLS health check, using a named private key on Windows without installing a trusted root.
+- Scan the QR code in the mobile app; choose the appropriate network address on Windows if needed. The code contains the existing private pairing key.
+- iOS: allow Local Network and Camera; Android: allow Camera. Keep the PC running and allow private-network firewall access, never expose the port on the public internet.
+- For TLS errors update BOTH apps to 0.2 and scan again. For socket timeouts check the network and firewall.
+- GitHub Actions runs the HTTPS regression on a Windows runner. Physical iPhone/Android and actual external-network verification still required.

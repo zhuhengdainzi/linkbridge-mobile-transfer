@@ -8,6 +8,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:share_plus/share_plus.dart';
 import 'services/link_service.dart';
 import 'services/pairing.dart';
+import 'scan_page.dart';
 
 void main() => runApp(const LinkBridgeApp());
 
@@ -17,7 +18,7 @@ class LinkBridgeApp extends StatelessWidget {
   Widget build(BuildContext context) => MaterialApp(
         debugShowCheckedModeBanner: false,
         title: 'LinkBridge',
-        theme: ThemeData(colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF145B77)), useMaterial3: true),
+        theme: ThemeData(colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF2766D2)), useMaterial3: true, scaffoldBackgroundColor: const Color(0xFFEEF3F9), inputDecorationTheme: const InputDecorationTheme(filled: true, fillColor: Color(0xFFF4F7FB), border: OutlineInputBorder(borderSide: BorderSide.none, borderRadius: BorderRadius.all(Radius.circular(14))))),
         home: const TransferPage(),
       );
 }
@@ -35,6 +36,8 @@ class _TransferPageState extends State<TransferPage> {
   Timer? _timer;
   bool _busy = false, _refreshing = false;
   String _status = '尚未连接电脑';
+  String? _connectionError;
+  bool get _connected => _service != null && !_status.startsWith('连接中断');
   List<TransferItem> _items = [];
   double? _progress;
 
@@ -63,12 +66,26 @@ class _TransferPageState extends State<TransferPage> {
       if (!mounted) { next.close(); return; }
       _service?.close();
       _service = next;
-      setState(() { _items = []; _status = '已连接 · $name'; });
+      setState(() { _items = []; _status = '已连接 · $name'; _connectionError = null; });
       await _refresh();
     } catch (_) {
       next.close();
       rethrow;
     }
+  }
+
+  Future<void> _scan() async {
+    final value = await Navigator.of(context).push<String>(
+      MaterialPageRoute(builder: (_) => const ScanPage()),
+    );
+    if (value == null || !mounted) return;
+    await _task(() => _connect(value), requireConnection: false);
+  }
+
+  String _friendlyError(Object e) {
+    if (e is HandshakeException) return '加密连接失败。请更新电脑端至 0.2 版并重新扫码。若仍失败，检查电脑端服务自检。';
+    if (e is SocketException || e is TimeoutException) return '无法访问电脑。检查同一 Wi-Fi、手机本地网络权限、电脑防火墙，异地连接时检查 Tailscale。';
+    return '操作失败：$e';
   }
 
   Future<void> _pair() async {
@@ -100,7 +117,7 @@ class _TransferPageState extends State<TransferPage> {
     try {
       final data = await service.items();
       if (mounted && identical(service, _service)) {
-        setState(() { _items = data; if (_status.startsWith('连接中断')) _status = '已重新连接'; });
+        setState(() { _items = data; if (_status.startsWith('连接中断')) { _status = '已重新连接'; _connectionError = null; } });
       }
     } catch (_) {
       if (mounted && identical(service, _service)) setState(() => _status = '连接中断，正在重试…');
@@ -112,13 +129,17 @@ class _TransferPageState extends State<TransferPage> {
   Future<void> _task(Future<void> Function() action, {bool requireConnection = true}) async {
     if (_busy) return;
     if (requireConnection && _service == null) {
-      await _pair();
+      await _scan();
       return;
     }
     setState(() { _busy = true; _progress = null; });
     try { await action(); }
     catch (e) {
-      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('操作失败：$e')));
+      if (mounted) {
+        final message = _friendlyError(e);
+        if (!requireConnection) setState(() => _connectionError = message);
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+      }
     } finally {
       if (mounted) setState(() { _busy = false; _progress = null; });
     }
@@ -159,36 +180,68 @@ class _TransferPageState extends State<TransferPage> {
 
   @override
   Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(title: const Text('LinkBridge · 手机电脑互传'), actions: [
-      IconButton(onPressed: _busy ? null : _pair, icon: const Icon(Icons.link), tooltip: '配对电脑'),
-      IconButton(onPressed: _refresh, icon: const Icon(Icons.refresh), tooltip: '刷新'),
-    ]),
+    appBar: AppBar(
+      backgroundColor: const Color(0xFF173B68), foregroundColor: Colors.white,
+      title: const Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Text('LinkBridge', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 23)),
+        Text('手机 ↔ 电脑', style: TextStyle(fontSize: 12, color: Color(0xFFC3D9F4))),
+      ]),
+      actions: [
+        IconButton(onPressed: _busy ? null : _scan, icon: const Icon(Icons.qr_code_scanner), tooltip: '扫码连接'),
+        IconButton(onPressed: _refresh, icon: const Icon(Icons.refresh), tooltip: '刷新'),
+      ],
+    ),
     body: SafeArea(child: Column(children: [
-      Container(
-        color: Theme.of(context).colorScheme.surfaceContainerHighest,
-        padding: const EdgeInsets.all(12),
-        child: Row(children: [
-          Icon(_service == null ? Icons.link_off : Icons.devices),
-          const SizedBox(width: 8),
-          Expanded(child: Text(_status)),
-          if (_service == null) TextButton(onPressed: _busy ? null : _pair, child: const Text('连接')),
-        ]),
-      ),
+      Padding(padding: const EdgeInsets.fromLTRB(16, 16, 16, 8), child: Card(
+        elevation: 0, margin: EdgeInsets.zero, color: Colors.white,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        child: Padding(padding: const EdgeInsets.all(18), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Row(children: [
+            Container(padding: const EdgeInsets.all(12), decoration: BoxDecoration(color: const Color(0xFFE5EEFF), borderRadius: BorderRadius.circular(14)),
+              child: Icon(_connected ? Icons.devices : Icons.link_off, color: const Color(0xFF2766D2))),
+            const SizedBox(width: 12),
+            Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Text(_status, style: const TextStyle(fontSize: 17, fontWeight: FontWeight.bold)),
+              const SizedBox(height: 3),
+              Text(_connected ? 'HTTPS 加密传输' : '扫码即可建立安全连接', style: const TextStyle(fontSize: 12, color: Color(0xFF64748B))),
+            ])),
+            Container(width: 9, height: 9, decoration: BoxDecoration(color: _connected ? const Color(0xFF22A06B) : const Color(0xFFFFAE48), shape: BoxShape.circle)),
+          ]),
+          if (_connectionError != null) Padding(padding: const EdgeInsets.only(top: 12), child: Text(_connectionError!, style: const TextStyle(color: Color(0xFFB33A39), fontSize: 12))),
+          const SizedBox(height: 14),
+          Row(children: [
+            Expanded(child: FilledButton.icon(onPressed: _busy ? null : _scan, icon: const Icon(Icons.qr_code_scanner), label: const Text('扫码连接'))),
+            const SizedBox(width: 10),
+            OutlinedButton(onPressed: _busy ? null : _pair, child: const Text('手动配对')),
+          ]),
+        ])),
+      )),
       if (_busy) LinearProgressIndicator(value: _progress),
+      const Padding(padding: EdgeInsets.fromLTRB(22, 12, 22, 8), child: Align(alignment: Alignment.centerLeft, child: Text('传输记录', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)))),
       Expanded(child: _items.isEmpty
-        ? const Center(child: Text('暂无记录，连接电脑后可双向传输。'))
+        ? Center(child: Column(mainAxisSize: MainAxisSize.min, children: [
+          Container(padding: const EdgeInsets.all(22), decoration: BoxDecoration(color: const Color(0xFFE1EBF9), borderRadius: BorderRadius.circular(28)),
+            child: const Icon(Icons.swap_horiz_rounded, size: 42, color: Color(0xFF2766D2))),
+          const SizedBox(height: 16),
+          Text(_connected ? '还没有传输记录' : '连接后开始互传', style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w600)),
+          const SizedBox(height: 6),
+          const Text('文字、文件和数据都可以发送', style: TextStyle(color: Color(0xFF64748B))),
+        ]))
         : ListView.separated(
-            padding: const EdgeInsets.symmetric(vertical: 8),
+            padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
             itemCount: _items.length,
-            separatorBuilder: (_, __) => const Divider(height: 1),
+            separatorBuilder: (_, _) => const SizedBox(height: 8),
             itemBuilder: (context, index) {
               final x = _items[index];
               final file = x.kind == 'file';
-              final source = x.direction == 'pc' ? '电脑' : '手机';
-              return ListTile(
-                leading: Icon(file ? Icons.insert_drive_file_outlined : Icons.chat_bubble_outline),
-                title: Text(file ? x.name : x.text, maxLines: 3, overflow: TextOverflow.ellipsis),
-                subtitle: Text('$source · ${x.time.toLocal()} ${file ? '· ${x.size} B' : ''}'),
+              final source = x.direction == 'pc' ? '来自电脑' : '发送到电脑';
+              final t = x.time.toLocal();
+              final time = '${t.month}/${t.day} ${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')}';
+              return Card(color: Colors.white, elevation: 0, margin: EdgeInsets.zero, shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)), child: ListTile(
+                leading: Container(padding: const EdgeInsets.all(10), decoration: BoxDecoration(color: const Color(0xFFE5EEFF), borderRadius: BorderRadius.circular(12)),
+                  child: Icon(file ? Icons.insert_drive_file_outlined : Icons.chat_bubble_outline, color: const Color(0xFF2766D2))),
+                title: Text(file ? x.name : x.text, maxLines: 3, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w600)),
+                subtitle: Text('$source · $time${file ? ' · ${(x.size / 1024).toStringAsFixed(1)} KB' : ''}'),
                 trailing: IconButton(
                   icon: Icon(file ? Icons.download : Icons.copy),
                   onPressed: _busy ? null : () {
@@ -196,13 +249,15 @@ class _TransferPageState extends State<TransferPage> {
                     else { Clipboard.setData(ClipboardData(text: x.text)); }
                   },
                 ),
-              );
+              ));
             },
           )),
-      Padding(padding: const EdgeInsets.all(12), child: Row(children: [
-        Expanded(child: TextField(controller: _message, maxLines: 3, minLines: 1, decoration: const InputDecoration(hintText: '输入文字或 JSON…', border: OutlineInputBorder()))),
-        IconButton(onPressed: _busy ? null : _sendFile, icon: const Icon(Icons.attach_file), tooltip: '发送文件'),
-        IconButton.filled(onPressed: _busy ? null : _sendText, icon: const Icon(Icons.send), tooltip: '发送文本'),
+      Container(color: Colors.white, padding: const EdgeInsets.fromLTRB(14, 10, 14, 10), child: Row(children: [
+        IconButton.filledTonal(onPressed: _busy ? null : _sendFile, icon: const Icon(Icons.attach_file), tooltip: '发送文件'),
+        const SizedBox(width: 8),
+        Expanded(child: TextField(controller: _message, maxLines: 3, minLines: 1, decoration: const InputDecoration(hintText: '输入文字或 JSON…', isDense: true))),
+        const SizedBox(width: 8),
+        IconButton.filled(onPressed: _busy ? null : _sendText, icon: const Icon(Icons.send_rounded), tooltip: '发送文本'),
       ])),
     ])),
   );

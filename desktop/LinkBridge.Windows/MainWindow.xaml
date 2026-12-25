@@ -1,16 +1,47 @@
-<Window x:Class="LinkBridge.Windows.MainWindow" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="LinkBridge · 手机电脑互传" Height="580" Width="850" MinWidth="640" MinHeight="480" Loaded="OnLoaded" Closing="OnClosing" Background="#F2F5F9">
-  <Grid Margin="20">
-    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-    <StackPanel><TextBlock Text="LinkBridge" FontSize="28" FontWeight="Bold" Foreground="#123554"/><TextBlock x:Name="StatusText" Text="正在启动安全传输服务…" Foreground="#345B73" Margin="0,4,0,10"/></StackPanel>
-    <Border Grid.Row="1" Background="White" CornerRadius="7" Padding="12" Margin="0,0,0,12"><StackPanel>
-      <TextBlock Text="配对手机（共享给信任的设备）" FontWeight="SemiBold"/>
-      <DockPanel Margin="0,8,0,3"><Button DockPanel.Dock="Right" Click="CopyPairing" Padding="14,6" Margin="8,0,0,0" Content="复制配对链接"/><ComboBox x:Name="Addresses" IsEditable="True" Height="28"/></DockPanel>
-      <TextBlock Text="同一 Wi-Fi 选局域网 IP；外网启用 Tailscale 后选其 100.x 地址。配对链接含私人密钥，请勿公开。" TextWrapping="Wrap" Foreground="#52677C"/>
-    </StackPanel></Border>
-    <ListView Grid.Row="2" x:Name="History" Background="White" BorderThickness="0">
-      <ListView.View><GridView><GridViewColumn Header="时间" DisplayMemberBinding="{Binding Time}" Width="180"/><GridViewColumn Header="来源" DisplayMemberBinding="{Binding Direction}" Width="72"/><GridViewColumn Header="类型" DisplayMemberBinding="{Binding Kind}" Width="65"/><GridViewColumn Header="内容" DisplayMemberBinding="{Binding Content}" Width="360"/><GridViewColumn Header="大小" DisplayMemberBinding="{Binding Size}" Width="90"/></GridView></ListView.View>
-    </ListView>
-    <DockPanel Grid.Row="3" Margin="0,12,0,0"><Button DockPanel.Dock="Right" Click="SendText" Content="发送文字" Padding="14,8" Margin="8,0,0,0"/><TextBox x:Name="MessageInput" AcceptsReturn="True" MinHeight="65" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" Padding="8"/></DockPanel>
-    <StackPanel Grid.Row="4" Orientation="Horizontal" Margin="0,10,0,0"><Button Click="SendFile" Content="选择并发送文件" Padding="14,8"/><Button Click="SaveFile" Content="另存所选文件" Padding="14,8" Margin="8,0,0,0"/><Button Click="RefreshAddresses" Content="刷新 IP" Padding="14,8" Margin="8,0,0,0"/></StackPanel>
+<Window x:Class="LinkBridge.Windows.MainWindow" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="LinkBridge · 手机电脑互传" Height="700" Width="1060" MinWidth="880" MinHeight="620" Loaded="OnLoaded" Closing="OnClosing" Background="#EEF3F9" FontFamily="Segoe UI, Microsoft YaHei UI" Foreground="#18334C">
+  <Window.Resources>
+    <Style TargetType="Button">
+      <Setter Property="Background" Value="#E8F0FA"/><Setter Property="Foreground" Value="#173F72"/><Setter Property="Padding" Value="15,10"/><Setter Property="BorderThickness" Value="0"/><Setter Property="Cursor" Value="Hand"/><Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button"><Border x:Name="B" Background="{TemplateBinding Background}" CornerRadius="8" Padding="{TemplateBinding Padding}"><ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/></Border><ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="B" Property="Opacity" Value=".82"/></Trigger><Trigger Property="IsEnabled" Value="False"><Setter TargetName="B" Property="Opacity" Value=".45"/></Trigger></ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
+    </Style>
+    <Style x:Key="Primary" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}"><Setter Property="Background" Value="#2766D2"/><Setter Property="Foreground" Value="White"/></Style>
+    <Style TargetType="TextBlock"><Setter Property="TextWrapping" Value="Wrap"/></Style>
+  </Window.Resources>
+  <Grid Margin="24">
+    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+    <Border Padding="20,16" Background="#173B68" CornerRadius="15" Margin="0,0,0,18">
+      <DockPanel LastChildFill="True"><Border DockPanel.Dock="Right" CornerRadius="12" Background="#305B8A" Padding="14,8" VerticalAlignment="Center"><TextBlock Text="HTTPS 加密 · v0.2" Foreground="#E5F3FF" FontWeight="SemiBold"/></Border>
+        <StackPanel><TextBlock Text="LinkBridge" FontSize="29" FontWeight="Bold" Foreground="White"/><TextBlock Text="手机 ↔ 电脑  ·  跨设备互传" Foreground="#C3D9F4" FontSize="13" Margin="0,4,0,0"/></StackPanel>
+      </DockPanel>
+    </Border>
+    <Grid Grid.Row="1">
+      <Grid.ColumnDefinitions><ColumnDefinition Width="310"/><ColumnDefinition Width="18"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+      <Border Background="White" CornerRadius="15" Padding="20">
+        <ScrollViewer VerticalScrollBarVisibility="Auto"><StackPanel>
+          <TextBlock Text="连接设备" FontSize="20" FontWeight="Bold"/>
+          <TextBlock Text="打开手机客户端，扫一扫即可配对" Foreground="#64748B" Margin="0,6,0,12"/>
+          <Border Background="#F5F8FC" CornerRadius="12" Padding="12"><Image x:Name="PairingQr" Height="206" Width="206" Stretch="Uniform" RenderOptions.BitmapScalingMode="NearestNeighbor"/></Border>
+          <TextBlock x:Name="PairingHint" Text="正在准备二维码…" FontSize="12" Foreground="#64748B" HorizontalAlignment="Center" Margin="0,8,0,16"/>
+          <TextBlock Text="电脑网络地址" FontWeight="SemiBold" Margin="0,0,0,6"/>
+          <ComboBox x:Name="Addresses" SelectionChanged="AddressChanged" Height="34" Padding="6"/>
+          <Grid Margin="0,10,0,12"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="8"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><Button Click="CopyPairing" Content="复制链接" Style="{StaticResource Primary}"/><Button Grid.Column="2" Click="RefreshAddresses" Content="刷新网络"/></Grid>
+          <Border Background="#EDF5FF" CornerRadius="9" Padding="11"><StackPanel><TextBlock Text="局域网 / 远程连接" FontWeight="SemiBold" Foreground="#2766D2"/><TextBlock Text="同 Wi-Fi 选择局域网地址；异地使用同一 Tailscale 网络的 100.x 地址。请允许 Windows 防火墙中的专用网络访问。" Foreground="#45617E" Margin="0,5,0,0" FontSize="12"/></StackPanel></Border>
+          <TextBlock Text="二维码包含配对密钥，请勿截图公开。" Foreground="#64748B" FontSize="11" Margin="0,10,0,0"/>
+        </StackPanel></ScrollViewer>
+      </Border>
+      <Border Grid.Column="2" Background="White" CornerRadius="15" Padding="20">
+        <Grid>
+          <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+          <StackPanel Margin="0,0,0,12"><TextBlock Text="传输工作台" FontSize="20" FontWeight="Bold"/><TextBlock Text="双向收发文字、文件和数据" Foreground="#64748B" Margin="0,5,0,0"/></StackPanel>
+          <ListView x:Name="History" Grid.Row="1" Background="#F7F9FC" BorderThickness="0" ScrollViewer.HorizontalScrollBarVisibility="Auto">
+            <ListView.ItemContainerStyle><Style TargetType="ListViewItem"><Setter Property="Padding" Value="9,10"/><Setter Property="HorizontalContentAlignment" Value="Stretch"/></Style></ListView.ItemContainerStyle>
+            <ListView.ItemTemplate><DataTemplate><Grid><Grid.ColumnDefinitions><ColumnDefinition Width="85"/><ColumnDefinition Width="*"/><ColumnDefinition Width="90"/></Grid.ColumnDefinitions><Border Background="#E2ECFB" CornerRadius="9" Padding="9,5" VerticalAlignment="Center" Margin="0,0,10,0"><TextBlock Text="{Binding Direction}" TextAlignment="Center" Foreground="#23559A" FontWeight="SemiBold"/></Border><StackPanel Grid.Column="1" Margin="0,0,10,0"><TextBlock Text="{Binding Content}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" MaxHeight="38"/><TextBlock Text="{Binding Time}" FontSize="11" Foreground="#71849A" Margin="0,3,0,0"/></StackPanel><StackPanel Grid.Column="2" VerticalAlignment="Center"><TextBlock Text="{Binding Kind}" HorizontalAlignment="Right"/><TextBlock Text="{Binding Size}" Foreground="#71849A" FontSize="10" HorizontalAlignment="Right"/></StackPanel></Grid></DataTemplate></ListView.ItemTemplate>
+          </ListView>
+          <DockPanel Grid.Row="2" Margin="0,14,0,0"><Button DockPanel.Dock="Right" Click="SendText" Content="发送文字" Style="{StaticResource Primary}" Margin="10,0,0,0"/><TextBox x:Name="MessageInput" AcceptsReturn="True" MinHeight="64" MaxHeight="88" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" Padding="10" Background="#F7F9FC" BorderBrush="#CBD8E8" FontSize="14"/></DockPanel>
+          <StackPanel Grid.Row="3" Orientation="Horizontal" Margin="0,12,0,0"><Button Click="SendFile" Content="＋ 发送文件" Style="{StaticResource Primary}"/><Button Click="SaveFile" Content="保存选中文件" Margin="10,0,0,0"/></StackPanel>
+        </Grid>
+      </Border>
+    </Grid>
+    <Border Grid.Row="2" Background="#E2ECF7" CornerRadius="10" Padding="12,9" Margin="0,14,0,0"><TextBlock x:Name="StatusText" Text="正在自检安全传输服务…" Foreground="#305478"/></Border>
   </Grid>
 </Window>

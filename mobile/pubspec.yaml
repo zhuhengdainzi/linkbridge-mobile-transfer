@@ -1,12 +1,13 @@
 name: linkbridge
 description: Secure phone and Windows file transfer.
 publish_to: none
-version: 0.1.0+1
+version: 0.2.0+2
 environment:
   sdk: '>=3.6.0 <4.0.0'
 dependencies:
   flutter:
     sdk: flutter
+  mobile_scanner: 7.5.1
   crypto: ^3.0.6
   file_picker: 10.3.10
   path_provider: ^2.1.5

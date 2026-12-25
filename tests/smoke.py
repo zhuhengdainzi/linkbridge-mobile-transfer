@@ -5,7 +5,7 @@ root = Path(__file__).resolve().parents[1]
 exe = shutil.which("dotnet") or root / ".sdk/dotnet/dotnet"
 host = root / "desktop/LinkBridge.Host/bin/Release/net10.0/LinkBridge.Host.dll"
 def test(directory):
-    proc = subprocess.Popen([str(exe),str(host),str(directory),"17443"],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+    proc = subprocess.Popen([str(exe),str(host),str(directory),"17443"],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True,encoding="utf-8")
     try:
         link = proc.stdout.readline().strip()
         uri = urllib.parse.urlparse(link)

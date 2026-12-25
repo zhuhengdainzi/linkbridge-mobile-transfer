@@ -8,7 +8,7 @@ public partial class MainWindow : Window
 {
     private LinkService? service;
     private readonly CancellationTokenSource stopping = new();
-    private bool closed;
+    private bool closed, ready;
     public MainWindow() => InitializeComponent();
     private async void OnLoaded(object sender, RoutedEventArgs args)
     {
@@ -17,7 +17,7 @@ public partial class MainWindow : Window
             service = new LinkService(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LinkBridge"));
             service.Store.Changed += () => Dispatcher.InvokeAsync(RefreshHistory);
             await service.StartAsync(stopping.Token);
-            StatusText.Text = $"安全服务已启动 · TCP {service.Port}";
+            ready = true; StatusText.Text = $"连接服务正常 · HTTPS {service.Port}";
             RefreshAddresses(sender, args); RefreshHistory();
         }
         catch (Exception e) { StatusText.Text = "启动失败：" + e.Message; }
@@ -32,11 +32,21 @@ public partial class MainWindow : Window
         var old = Addresses.Text;
         var list = LinkService.LocalAddresses();
         Addresses.ItemsSource = list;
-        if (!string.IsNullOrWhiteSpace(old)) Addresses.Text = old; else if (list.Length > 0) Addresses.SelectedIndex = 0;
+        if (list.Contains(old)) Addresses.SelectedItem = old; else if (list.Length > 0) Addresses.SelectedIndex = 0;
+        UpdateQr();
+    }
+    private void AddressChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs args) =>
+        Dispatcher.InvokeAsync(UpdateQr);
+    private void UpdateQr()
+    {
+        if (!ready || service is null || Addresses.SelectedItem is not string address)
+        { PairingQr.Source = null; PairingHint.Text = "等待可用的网络地址"; return; }
+        PairingQr.Source = PairingQrService.Render(service.Pairing(address));
+        PairingHint.Text = $"在手机 App 中扫码 · {address}:{service.Port}";
     }
     private void CopyPairing(object sender, RoutedEventArgs args)
     {
-        if (service is null || !System.Net.IPAddress.TryParse(Addresses.Text, out var address) || address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork) { MessageBox.Show("请选择或输入电脑的 IPv4 地址。"); return; }
+        if (!ready || service is null || !System.Net.IPAddress.TryParse(Addresses.Text, out var address) || address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork) { MessageBox.Show("请选择或输入电脑的 IPv4 地址。"); return; }
         Clipboard.SetText(service.Pairing(address.ToString())); StatusText.Text = "配对链接已复制，请通过可信方式交给手机";
     }
     private void SendText(object sender, RoutedEventArgs args)

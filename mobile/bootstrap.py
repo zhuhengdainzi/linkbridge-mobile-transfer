@@ -6,13 +6,15 @@ manifest=root/'android/app/src/main/AndroidManifest.xml'
 ET.register_namespace('android','http://schemas.android.com/apk/res/android')
 a='{http://schemas.android.com/apk/res/android}'
 tree=ET.parse(manifest); el=tree.getroot()
-if not any(p.get(a+'name')=='android.permission.INTERNET' for p in el.findall('uses-permission')):
-    el.insert(0,ET.Element('uses-permission',{a+'name':'android.permission.INTERNET'}))
+for permission in ('android.permission.INTERNET', 'android.permission.CAMERA'):
+    if not any(p.get(a+'name')==permission for p in el.findall('uses-permission')):
+        el.insert(0,ET.Element('uses-permission',{a+'name':permission}))
 tree.write(manifest,encoding='utf-8',xml_declaration=True)
 plist=root/'ios/Runner/Info.plist'
 with plist.open('rb') as f: data=plistlib.load(f)
 data['NSLocalNetworkUsageDescription']='连接同一网络中的已配对电脑，安全传输文字和文件。'
 data['CFBundleDisplayName']='LinkBridge'
+data['NSCameraUsageDescription']='扫描电脑上的配对二维码，建立安全连接。'
 with plist.open('wb') as f: plistlib.dump(data,f,sort_keys=False)
 generated=root/'test/widget_test.dart'
 if generated.exists() and 'MyApp' in generated.read_text(): generated.unlink()

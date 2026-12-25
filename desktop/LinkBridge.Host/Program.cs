@@ -1,4 +1,6 @@
 using LinkBridge.Core;
+Console.InputEncoding = System.Text.Encoding.UTF8;
+Console.OutputEncoding = System.Text.Encoding.UTF8;
 string path = args.Length > 0 ? args[0] : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LinkBridge");
 int port = args.Length > 1 ? int.Parse(args[1]) : 17443;
 await using var service = new LinkService(path, port);

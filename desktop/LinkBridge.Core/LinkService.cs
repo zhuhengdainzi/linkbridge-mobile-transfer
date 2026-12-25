@@ -37,7 +37,11 @@ public sealed class LinkService : IAsyncDisposable
             using var c = req.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-5), DateTimeOffset.UtcNow.AddYears(5));
             File.WriteAllBytes(certPath, c.Export(X509ContentType.Pfx, token));
         }
-        certificate = X509CertificateLoader.LoadPkcs12FromFile(certPath, token, X509KeyStorageFlags.EphemeralKeySet);
+        // Schannel requires a named private key on Windows. Do not trust the certificate globally.
+        var flags = OperatingSystem.IsWindows()
+            ? X509KeyStorageFlags.UserKeySet
+            : X509KeyStorageFlags.EphemeralKeySet;
+        certificate = X509CertificateLoader.LoadPkcs12FromFile(certPath, token, flags);
         Store = new TransferStore(Path.Combine(directory, "Transfers"));
     }
     public string Pairing(string host) => $"linkbridge://{host}:{Port}?pin={Fingerprint}&key={token}";
@@ -89,7 +93,21 @@ public sealed class LinkService : IAsyncDisposable
             if (item is null || item.Kind != "file" || !File.Exists(Store.FilePath(item))) return Results.NotFound();
             return Results.File(Store.FilePath(item), "application/octet-stream", item.Name, enableRangeProcessing: true);
         });
-        try { await server.StartAsync(ct); app = server; } catch { await server.DisposeAsync(); throw; }
+        try
+        {
+            await server.StartAsync(ct);
+            // Exercise the exact TLS listener before advertising a pairing code.
+            using var handler = new HttpClientHandler { UseProxy = false,
+                ServerCertificateCustomValidationCallback = (_, cert, _, _) =>
+                    cert is not null && CryptographicOperations.FixedTimeEquals(
+                        SHA256.HashData(cert.RawData), SHA256.HashData(certificate.RawData)) };
+            using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(8) };
+            client.DefaultRequestHeaders.Authorization = new("Bearer", token);
+            using var response = await client.GetAsync($"https://127.0.0.1:{Port}/api/health", ct);
+            response.EnsureSuccessStatusCode();
+            app = server;
+        }
+        catch { await server.DisposeAsync(); throw; }
     }
     public async ValueTask DisposeAsync()
     {
@@ -102,9 +120,15 @@ public sealed class LinkService : IAsyncDisposable
         {
             return System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces()
                 .Where(n => n.OperationalStatus == System.Net.NetworkInformation.OperationalStatus.Up)
-                .SelectMany(n => n.GetIPProperties().UnicastAddresses).Select(a => a.Address)
-                .Where(ip => ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork && !IPAddress.IsLoopback(ip))
-                .Select(ip => ip.ToString()).Distinct().Order().ToArray();
+                .SelectMany(n => n.GetIPProperties().UnicastAddresses.Select(a => new { Net = n, IP = a.Address }))
+                .Where(a => a.IP.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork && !IPAddress.IsLoopback(a.IP))
+                .Where(a => !a.IP.ToString().StartsWith("169.254."))
+                .OrderBy(a => a.Net.GetIPProperties().GatewayAddresses.Any(g =>
+                    g.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork &&
+                    !IPAddress.Any.Equals(g.Address)) ? 0 :
+                    a.IP.ToString().StartsWith("100.") ? 2 : 1)
+                .ThenBy(a => a.IP.ToString())
+                .Select(a => a.IP.ToString()).Distinct().ToArray();
         }
         catch (System.Net.NetworkInformation.NetworkInformationException) { return []; }
     }
