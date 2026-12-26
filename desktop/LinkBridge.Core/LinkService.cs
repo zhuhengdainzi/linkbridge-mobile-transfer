@@ -143,11 +143,14 @@ public sealed class LinkService : IAsyncDisposable
                 .Where(n => n.OperationalStatus == System.Net.NetworkInformation.OperationalStatus.Up)
                 .SelectMany(n => n.GetIPProperties().UnicastAddresses.Select(a => new { Net = n, IP = a.Address }))
                 .Where(a => a.IP.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork && !IPAddress.IsLoopback(a.IP))
-                .Where(a => !a.IP.ToString().StartsWith("169.254."))
-                .OrderBy(a => a.Net.GetIPProperties().GatewayAddresses.Any(g =>
+                // Exclude proxy test-range addresses (e.g. 198.18.0.1), link-local
+                // addresses and public addresses. Prefer private LAN with a gateway,
+                // then the known mesh range, then other private adapters.
+                .Where(a => IsPrivateOrMesh(a.IP.ToString()))
+                .OrderBy(a => IsMesh(a.IP.ToString()) ? 1 :
+                    a.Net.GetIPProperties().GatewayAddresses.Any(g =>
                     g.Address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork &&
-                    !IPAddress.Any.Equals(g.Address)) ? 0 :
-                    a.IP.ToString().StartsWith("100.") ? 2 : 1)
+                    !IPAddress.Any.Equals(g.Address)) ? 0 : 2)
                 .ThenBy(a => a.IP.ToString())
                 .Select(a => a.IP.ToString()).Distinct().ToArray();
         }

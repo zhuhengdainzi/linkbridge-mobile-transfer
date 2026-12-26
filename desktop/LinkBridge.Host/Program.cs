@@ -13,6 +13,15 @@ if (args.Length == 2 && args[0] == "--test-updates")
     Console.WriteLine("PASS: correct upgrade, incomplete/draft/untrusted releases rejected, no downgrade.");
     return;
 }
+if (args.Length == 1 && args[0] == "--test-addresses")
+{
+    foreach (string valid in new[] {"192.168.1.2", "10.2.3.4", "172.16.8.9", "100.74.1.1"})
+        if (!LinkService.IsPrivateOrMesh(valid)) throw new Exception("Valid route rejected");
+    foreach (string invalid in new[] {"198.18.0.1", "198.19.0.1", "169.254.1.2", "8.8.8.8", "127.0.0.1", "100.128.1.1"})
+        if (LinkService.IsPrivateOrMesh(invalid)) throw new Exception("Inappropriate route accepted");
+    Console.WriteLine("PASS: private/mesh IP filter excludes proxy test ranges and public IP.");
+    return;
+}
 if (args.Length == 1 && args[0] == "--test-update-download")
 {
     var temp = Path.Combine(Path.GetTempPath(), "linkbridge-test-" + Guid.NewGuid().ToString("N"));

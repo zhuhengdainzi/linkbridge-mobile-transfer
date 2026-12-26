@@ -142,11 +142,11 @@ public partial class MainWindow : Window
             AcceptsReturn = true, Padding = new Thickness(8) });
         var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right,
             Margin = new Thickness(0, 14, 0, 0) };
-        var copy = new Button { Content = "复制地址", Padding = new Thickness(12, 7) };
+        var copy = new Button { Content = "复制地址", Padding = new Thickness(12, 7, 12, 7) };
         copy.Click += (_, _) => { try { Clipboard.SetText(address.AbsoluteUri); copy.Content = "已复制"; } catch { MessageBox.Show(dialog, "请鼠标选择地址后 Ctrl+C。"); } };
-        var browser = new Button { Content = "浏览器下载", Padding = new Thickness(12, 7), Margin = new Thickness(8, 0, 0, 0) };
+        var browser = new Button { Content = "浏览器下载", Padding = new Thickness(12, 7, 12, 7), Margin = new Thickness(8, 0, 0, 0) };
         browser.Click += (_, _) => { try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(address.AbsoluteUri) { UseShellExecute = true }); } catch { MessageBox.Show(dialog, "请复制地址到浏览器。"); } };
-        var close = new Button { Content = "关闭", Padding = new Thickness(12, 7), Margin = new Thickness(8, 0, 0, 0) };
+        var close = new Button { Content = "关闭", Padding = new Thickness(12, 7, 12, 7), Margin = new Thickness(8, 0, 0, 0) };
         close.Click += (_, _) => dialog.Close();
         buttons.Children.Add(copy); buttons.Children.Add(browser); buttons.Children.Add(close);
         panel.Children.Add(buttons); dialog.Content = panel; dialog.ShowDialog();

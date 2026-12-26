@@ -10,7 +10,7 @@
   <Grid Margin="24">
     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
     <Border Padding="20,16" Background="#116A48" CornerRadius="15" Margin="0,0,0,18">
-      <DockPanel LastChildFill="True"><Button x:Name="UpdateButton" DockPanel.Dock="Right" Content="检查更新" Click="CheckUpdate" Margin="10,0,0,0" VerticalAlignment="Center"/><Border DockPanel.Dock="Right" CornerRadius="12" Background="#27835C" Padding="14,8" VerticalAlignment="Center"><TextBlock Text="HTTPS 加密 · v0.3.4" Foreground="#E5F7ED" FontWeight="SemiBold"/></Border>
+      <DockPanel LastChildFill="True"><Button x:Name="UpdateButton" DockPanel.Dock="Right" Content="检查更新" Click="CheckUpdate" Margin="10,0,0,0" VerticalAlignment="Center"/><Border DockPanel.Dock="Right" CornerRadius="12" Background="#27835C" Padding="14,8" VerticalAlignment="Center"><TextBlock Text="HTTPS 加密 · v0.3.5" Foreground="#E5F7ED" FontWeight="SemiBold"/></Border>
         <StackPanel><TextBlock Text="LinkBridge" FontSize="29" FontWeight="Bold" Foreground="White"/><TextBlock Text="手机 ↔ 电脑  ·  跨设备互传" Foreground="#C9E8D3" FontSize="13" Margin="0,4,0,0"/></StackPanel>
       </DockPanel>
     </Border>

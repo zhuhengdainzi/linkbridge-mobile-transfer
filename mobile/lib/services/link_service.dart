@@ -104,14 +104,14 @@ class LinkService {
     }
   }
 
-  Future<File> receiveFile(TransferItem item, Progress progress) async {
+  Future<File> receiveFile(TransferItem item, Progress progress, {Directory? baseDirectory}) async {
     if (item.kind != 'file' || item.size < 0 || item.size > maxBytes ||
         !RegExp(r'^[0-9a-f]{32}$').hasMatch(item.id)) {
       throw const FormatException('文件信息不合法');
     }
     final safe = item.name.replaceAll(RegExp(r'[\\/:*?"<>|\x00-\x1f]'), '_').trim();
     if (safe.isEmpty || safe == '.' || safe == '..') throw const FormatException('文件名无效');
-    final base = await getApplicationDocumentsDirectory();
+    final base = baseDirectory ?? await getApplicationDocumentsDirectory();
     final dir = Directory('${base.path}/LinkBridge/${item.id}');
     await dir.create(recursive: true);
     final target = File('${dir.path}/$safe');
