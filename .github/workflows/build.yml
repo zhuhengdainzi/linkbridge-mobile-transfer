@@ -50,13 +50,13 @@ jobs:
     if: inputs.platform == 'all' || inputs.platform == 'ios' || inputs.platform == 'mobile'
     runs-on: ubuntu-24.04
     timeout-minutes: 12
-    env:
-      PUB_CACHE: ${{ runner.temp }}/lb-pub-cache
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
           ref: ${{ needs.prepare-release.outputs.source_sha }}
+      - name: Set dependency cache path
+        run: 'echo "PUB_CACHE=$RUNNER_TEMP/lb-pub-cache" >> "$GITHUB_ENV"'
       - name: Resolve Flutter application dependencies on Linux
         run: |
           git clone --depth 1 --branch 3.50.4 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
@@ -201,8 +201,6 @@ jobs:
     if: inputs.platform == 'all' || inputs.platform == 'ios' || inputs.platform == 'mobile'
     runs-on: macos-26-intel
     timeout-minutes: 35
-    env:
-      PUB_CACHE: ${{ runner.temp }}/lb-pub-cache
     permissions:
       contents: write
     steps:
@@ -214,6 +212,8 @@ jobs:
         with:
           name: ios-pub-cache
           path: ${{ runner.temp }}/lb-ios-deps
+      - name: Set dependency cache path
+        run: 'echo "PUB_CACHE=$RUNNER_TEMP/lb-pub-cache" >> "$GITHUB_ENV"'
       - name: Restore verified dependency source cache
         run: |
           mkdir -p "$PUB_CACHE"
