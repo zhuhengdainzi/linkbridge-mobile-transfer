@@ -36,3 +36,7 @@ Linux 核心验证：构建 desktop/LinkBridge.Host 后运行 tests/smoke.py（�
 
 ## 0.2.1
 Mobile received files can be saved through the native system folder/file dialog. Both PC and mobile can copy sent or received text.
+
+
+## 0.3.0 在线升级
+Windows 和手机在启动时检查 GitHub Releases，发现版本号更高、三个平台原包均发布的版本后提示；也可手动检查。下载只打开该仓库对应平台的原始包地址，不自动执行未签名程序。不发送配对密钥或客户数据。Windows 关闭旧版后运行新 EXE；Android 确认系统安装（签名不同先卸载旧版）；iPhone 下载未签名 IPA 后使用本人 Apple ID/Sideloadly 重新签名安装。

@@ -7,22 +7,26 @@ import 'services/link_service.dart';
 import 'services/pairing.dart';
 import 'scan_page.dart';
 import 'services/transfer_actions.dart';
+import 'services/update_service.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 void main() => runApp(const LinkBridgeApp());
 
 class LinkBridgeApp extends StatelessWidget {
-  const LinkBridgeApp({super.key});
+  const LinkBridgeApp({super.key, this.autoCheckUpdates = true});
+  final bool autoCheckUpdates;
   @override
   Widget build(BuildContext context) => MaterialApp(
         debugShowCheckedModeBanner: false,
         title: 'LinkBridge',
         theme: ThemeData(colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF2766D2)), useMaterial3: true, scaffoldBackgroundColor: const Color(0xFFEEF3F9), inputDecorationTheme: const InputDecorationTheme(filled: true, fillColor: Color(0xFFF4F7FB), border: OutlineInputBorder(borderSide: BorderSide.none, borderRadius: BorderRadius.all(Radius.circular(14))))),
-        home: const TransferPage(),
+        home: TransferPage(autoCheckUpdates: autoCheckUpdates),
       );
 }
 
 class TransferPage extends StatefulWidget {
-  const TransferPage({super.key});
+  const TransferPage({super.key, this.autoCheckUpdates = true});
+  final bool autoCheckUpdates;
   @override
   State<TransferPage> createState() => _TransferPageState();
 }
@@ -32,7 +36,8 @@ class _TransferPageState extends State<TransferPage> {
   final _storage = const FlutterSecureStorage();
   LinkService? _service;
   Timer? _timer;
-  bool _busy = false, _refreshing = false;
+  bool _busy = false, _refreshing = false, _checkingUpdate = false;
+  UpdateInfo? _availableUpdate;
   String _status = '尚未连接电脑';
   String? _connectionError;
   bool get _connected => _service != null && !_status.startsWith('连接中断');
@@ -44,6 +49,42 @@ class _TransferPageState extends State<TransferPage> {
     super.initState();
     _restore();
     _timer = Timer.periodic(const Duration(seconds: 3), (_) => _refresh());
+    if (widget.autoCheckUpdates) WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _checkUpdate(false);
+    });
+  }
+
+  Future<void> _checkUpdate(bool manual) async {
+    if (_checkingUpdate) return;
+    setState(() => _checkingUpdate = true);
+    try {
+      final update = await UpdateService().check();
+      if (!mounted) return;
+      setState(() => _availableUpdate = update);
+      if (update == null) {
+        if (manual) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已是最新版本 ' + UpdateService.currentVersion)));
+        return;
+      }
+      if (!manual && _busy) return;
+      final download = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: Text('发现新版本 ${update.version}'),
+          content: Text('当前版本 ${UpdateService.currentVersion} · ${(update.size / 1048576).toStringAsFixed(1)} MB\n${Platform.isIOS ? 'iPhone 需下载 IPA，并通过 Sideloadly 签名安装。' : '下载 APK 后确认系统安装提示。若签名不同，需要先卸载旧版。'}'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('稍后')),
+            FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('下载新版')),
+          ],
+        ),
+      );
+      if (download == true && mounted) {
+        if (!await launchUrl(update.download, mode: LaunchMode.externalApplication)) throw const FormatException('无法打开官方更新链接');
+      }
+    } catch (e) {
+      if (manual && mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('检查更新失败，请稍后重试：$e')));
+    } finally {
+      if (mounted) setState(() => _checkingUpdate = false);
+    }
   }
 
   Future<void> _restore() async {
@@ -191,6 +232,7 @@ class _TransferPageState extends State<TransferPage> {
       actions: [
         IconButton(onPressed: _busy ? null : _scan, icon: const Icon(Icons.qr_code_scanner), tooltip: '扫码连接'),
         IconButton(onPressed: _refresh, icon: const Icon(Icons.refresh), tooltip: '刷新'),
+        IconButton(onPressed: _checkingUpdate ? null : () => _checkUpdate(true), icon: Icon(_availableUpdate == null ? Icons.system_update_alt : Icons.new_releases), tooltip: '检查更新'),
       ],
     ),
     body: SafeArea(child: Column(children: [
@@ -218,6 +260,7 @@ class _TransferPageState extends State<TransferPage> {
           ]),
         ])),
       )),
+      if (_availableUpdate != null) TextButton.icon(onPressed: _checkingUpdate ? null : () => _checkUpdate(true), icon: const Icon(Icons.system_update_alt), label: Text('发现新版本 ${_availableUpdate!.version} · 下载新版')),
       if (_busy) LinearProgressIndicator(value: _progress),
       const Padding(padding: EdgeInsets.fromLTRB(22, 12, 22, 8), child: Align(alignment: Alignment.centerLeft, child: Text('传输记录', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)))),
       Expanded(child: _items.isEmpty

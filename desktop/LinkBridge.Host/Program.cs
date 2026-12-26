@@ -1,6 +1,18 @@
 using LinkBridge.Core;
 Console.InputEncoding = System.Text.Encoding.UTF8;
 Console.OutputEncoding = System.Text.Encoding.UTF8;
+if (args.Length == 2 && args[0] == "--test-updates")
+{
+    var json = File.ReadAllText(args[1]);
+    var update = UpdateService.Select(json, new Version(0, 3, 0), "LinkBridge-Windows-x64.exe");
+    if (update is null || update.Version != new Version(0, 3, 10) ||
+        !update.Download.AbsoluteUri.EndsWith("/v0.3.10-preview/LinkBridge-Windows-x64.exe") ||
+        UpdateService.Select(json, new Version(0, 3, 10), "LinkBridge-Windows-x64.exe") != null ||
+        UpdateService.Select(json, new Version(0, 3, 0), "unknown.exe") != null)
+        throw new Exception("Update version, platform or trust test failed");
+    Console.WriteLine("PASS: correct upgrade, incomplete/draft/untrusted releases rejected, no downgrade.");
+    return;
+}
 string path = args.Length > 0 ? args[0] : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LinkBridge");
 int port = args.Length > 1 ? int.Parse(args[1]) : 17443;
 await using var service = new LinkService(path, port);

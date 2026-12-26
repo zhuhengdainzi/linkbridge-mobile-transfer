@@ -8,7 +8,7 @@ public partial class MainWindow : Window
 {
     private LinkService? service;
     private readonly CancellationTokenSource stopping = new();
-    private bool closed, ready;
+    private bool closed, ready, checkingUpdate;
     public MainWindow() => InitializeComponent();
     private async void OnLoaded(object sender, RoutedEventArgs args)
     {
@@ -21,6 +21,32 @@ public partial class MainWindow : Window
             RefreshAddresses(sender, args); RefreshHistory();
         }
         catch (Exception e) { StatusText.Text = "启动失败：" + e.Message; }
+        await CheckUpdateAsync(false);
+    }
+    private async void CheckUpdate(object sender, RoutedEventArgs args) => await CheckUpdateAsync(true);
+    private async Task CheckUpdateAsync(bool manual)
+    {
+        if (checkingUpdate || closed) return;
+        checkingUpdate = true;
+        UpdateButton.IsEnabled = false;
+        try
+        {
+            var update = await UpdateService.CheckAsync(stopping.Token);
+            if (closed || stopping.IsCancellationRequested) return;
+            if (update is null)
+            {
+                if (manual) MessageBox.Show(this, "当前已是最新版本 " + UpdateService.CurrentVersion, "检查更新");
+                return;
+            }
+            UpdateButton.Content = "新版 " + update.Version;
+            var result = MessageBox.Show(this,
+                $"当前版本 {UpdateService.CurrentVersion}\n发现新版本 {update.Version}（{update.Size / 1048576.0:F1} MB）。\n是否打开官方下载？下载后关闭旧程序并运行新版 EXE，原数据会保留。",
+                "发现新版本", MessageBoxButton.YesNo, MessageBoxImage.Information);
+            if (result == MessageBoxResult.Yes)
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(update.Download.AbsoluteUri) { UseShellExecute = true });
+        }
+        catch (Exception e) { if (manual && !closed) MessageBox.Show(this, "检查更新失败，请稍后重试：" + e.Message, "检查更新"); }
+        finally { checkingUpdate = false; if (!closed) UpdateButton.IsEnabled = true; }
     }
     private void RefreshHistory()
     {
