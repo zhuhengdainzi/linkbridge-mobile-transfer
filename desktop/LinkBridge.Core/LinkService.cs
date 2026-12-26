@@ -15,12 +15,25 @@ public sealed class LinkService : IAsyncDisposable
     private WebApplication? app;
     private readonly X509Certificate2 certificate;
     private readonly string token;
+    private RelayHostService? relay;
+    private readonly string relayMarker;
+    public bool RelayActivated
+    {
+        get
+        {
+            try { return File.Exists(relayMarker) && File.ReadAllText(relayMarker) == RelayHostService.Room(token, Fingerprint); }
+            catch (IOException) { return false; }
+        }
+    }
+    public bool RelayOnline => relay?.Online == true;
+    public bool RelayConfigured => relay is not null;
     public int Port { get; }
     public string Fingerprint => Convert.ToHexString(SHA256.HashData(certificate.RawData)).ToLowerInvariant();
     public TransferStore Store { get; }
     public LinkService(string directory, int port = 17443)
     {
         Port = port; Directory.CreateDirectory(directory);
+        relayMarker = Path.Combine(directory, "relay-activated-v1");
         string tokenFile = Path.Combine(directory, "pairing.key");
         if (!File.Exists(tokenFile)) File.WriteAllText(tokenFile, Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant());
         token = File.ReadAllText(tokenFile).Trim();
@@ -130,8 +143,21 @@ public sealed class LinkService : IAsyncDisposable
         }
         catch { await server.DisposeAsync(); throw; }
     }
+    public async Task ActivateRelayAsync(Uri endpoint, string code, CancellationToken ct)
+    {
+        if (app is null) throw new InvalidOperationException("传输服务未启动");
+        await RelayHostService.ActivateAsync(endpoint, RelayHostService.Room(token, Fingerprint), code, ct);
+        await File.WriteAllTextAsync(relayMarker, RelayHostService.Room(token, Fingerprint), ct);
+        if (relay is null) EnableRelay(endpoint);
+    }
+    public void EnableRelay(Uri endpoint)
+    {
+        if (app is null || relay is not null) throw new InvalidOperationException("HTTPS listener must be started first, once");
+        relay = new RelayHostService(endpoint, RelayHostService.Room(token, Fingerprint), Port);
+    }
     public async ValueTask DisposeAsync()
     {
+        if (relay is not null) { await relay.DisposeAsync(); relay = null; }
         if (app is not null) { await app.StopAsync(); await app.DisposeAsync(); app = null; }
         certificate.Dispose();
     }

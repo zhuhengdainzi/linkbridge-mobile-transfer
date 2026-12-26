@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:path_provider/path_provider.dart';
 import 'pairing.dart';
+import 'relay_tunnel.dart';
 
 typedef Progress = void Function(int transferred, int total);
 
@@ -25,7 +26,9 @@ class LinkService {
   static const maxBytes = 512 * 1024 * 1024;
   final Pairing pairing;
   final HttpClient _client = HttpClient(context: SecurityContext(withTrustedRoots: false));
-  LinkService(this.pairing) {
+  final RelayTunnel? relay;
+  bool get isRelayed => relay != null;
+  LinkService(this.pairing, {this.relay}) {
     _client.findProxy = (_) => 'DIRECT';
     _client.connectionTimeout = const Duration(seconds: 8);
     _client.idleTimeout = const Duration(seconds: 15);
@@ -36,7 +39,7 @@ class LinkService {
         DateTime.now().isAfter(cert.startValidity) &&
         DateTime.now().isBefore(cert.endValidity);
   }
-  void close() => _client.close(force: true);
+  void close() { _client.close(force: true); relay?.close(); }
 
   Future<HttpClientRequest> _request(String method, String route,
       {Map<String, String>? query}) async {

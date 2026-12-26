@@ -15,10 +15,13 @@ public partial class MainWindow : Window
     private string? pendingUpdate;
     private string startupError = "";
     private readonly ObservableCollection<Row> rows = new();
+    private readonly System.Windows.Threading.DispatcherTimer remoteStatus = new() { Interval = TimeSpan.FromSeconds(3) };
     public MainWindow()
     {
         InitializeComponent();
         History.ItemsSource = rows;
+        remoteStatus.Tick += (_,_) => UpdateRemoteHint();
+        remoteStatus.Start();
     }
     private async void OnLoaded(object sender, RoutedEventArgs args)
     {
@@ -40,6 +43,10 @@ public partial class MainWindow : Window
             await candidate.StartAsync(stopping.Token);
             if (closing) { await candidate.DisposeAsync(); return; }
             service = candidate;
+            if (Uri.TryCreate(RelayHostService.ProductionEndpoint, UriKind.Absolute, out var relayEndpoint))
+            {
+                try { if (service.RelayActivated) service.EnableRelay(relayEndpoint); } catch { /* LAN remains available. */ }
+            }
             service.Store.Changed += () => Dispatcher.InvokeAsync(RefreshHistory);
             ready = true;
             RetryButton.Visibility = Visibility.Collapsed;
@@ -189,12 +196,37 @@ public partial class MainWindow : Window
         var old = Addresses.Text;
         var list = LinkService.LocalAddresses();
         Addresses.ItemsSource = list;
-        var mesh = list.Where(LinkService.IsMesh).ToArray();
-        MeshHint.Text = mesh.Length == 0
-            ? "未发现组网地址：请先连接 Tailscale，再刷新网络，手机扫码。"
-            : "已发现组网地址：" + string.Join("、", mesh) + "。请确认手机 Tailscale 同样在线。";
+        UpdateRemoteHint();
         if (list.Contains(old)) Addresses.SelectedItem = old; else if (list.Length > 0) Addresses.SelectedIndex = 0;
         UpdateQr();
+    }
+    private void UpdateRemoteHint()
+    {
+        if (closing || service is null || !ready) return;
+        if (service.RelayOnline && PairingQr.Source is null && Addresses.Items.Count == 0) UpdateQr();
+        ActivateRemote.Visibility = service.RelayActivated && service.RelayOnline ? Visibility.Collapsed : Visibility.Visible;
+        MeshHint.Text = service.RelayOnline ? "异地互传在线 · 无需额外 VPN，手机将自动连接。"
+            : service.RelayConfigured ? "异地互传正在连接或重试；局域网不受影响。" : "首次激活异地互传后，手机扫码即可自动连接；局域网不受影响。";
+    }
+    private async void ActivateRemoteClick(object sender, RoutedEventArgs args)
+    {
+        if (service is null || !Uri.TryCreate(RelayHostService.ProductionEndpoint, UriKind.Absolute, out var endpoint)) return;
+        var dialog = new Window { Title = "首次激活异地互传", Owner = this, Width = 440, SizeToContent = SizeToContent.Height,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner, ResizeMode = ResizeMode.NoResize, Background = Brushes.White };
+        var panel = new StackPanel { Margin = new Thickness(18) };
+        panel.Children.Add(new TextBlock { Text = "输入私人的激活码，仅需这一次，无需安装或登录其他软件。", TextWrapping = TextWrapping.Wrap });
+        var password = new PasswordBox { Margin = new Thickness(0, 12, 0, 12), Padding = new Thickness(8) };
+        panel.Children.Add(password);
+        var activate = new Button { Content = "激活", IsDefault = true };
+        activate.Click += (_,_) => dialog.DialogResult = true;
+        panel.Children.Add(activate);
+        dialog.Content = panel;
+        if (dialog.ShowDialog() != true) return;
+        string code = password.Password.Trim(); password.Clear();
+        ActivateRemote.IsEnabled = false;
+        try { await service.ActivateRelayAsync(endpoint, code, stopping.Token); StatusText.Text = "异地互传激活成功"; }
+        catch (Exception e) { StatusText.Text = e.GetBaseException().Message; }
+        finally { ActivateRemote.IsEnabled = true; UpdateRemoteHint(); }
     }
     private void AddressChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs args) =>
         Dispatcher.InvokeAsync(UpdateQr);
@@ -202,7 +234,9 @@ public partial class MainWindow : Window
     {
         if (!ready || service is null)
         { PairingQr.Source = null; PairingHint.Text = startupError.Length == 0 ? "正在准备服务…" : "服务未启动，请重试服务"; return; }
-        if (Addresses.SelectedItem is not string address)
+        string? address = Addresses.SelectedItem as string;
+        if (string.IsNullOrEmpty(address) && service.RelayOnline) address = "127.0.0.1";
+        if (string.IsNullOrEmpty(address))
         { PairingQr.Source = null; PairingHint.Text = "无可用网络地址，请连接网络后刷新"; return; }
         try
         {
@@ -218,7 +252,13 @@ public partial class MainWindow : Window
     }
     private void CopyPairing(object sender, RoutedEventArgs args)
     {
-        if (!ready || service is null || !System.Net.IPAddress.TryParse(Addresses.Text, out var address) || address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork) { MessageBox.Show("请选择或输入电脑的 IPv4 地址。"); return; }
+        if (!ready || service is null) return;
+        var selection = Addresses.Text;
+        if (!System.Net.IPAddress.TryParse(selection, out var address) || address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
+        {
+            if (!service.RelayOnline) { MessageBox.Show("请选择电脑 IPv4 地址，或确认异地互传已在线。"); return; }
+            address = System.Net.IPAddress.Loopback;
+        }
         Clipboard.SetText(service.Pairing(address.ToString())); StatusText.Text = "配对链接已复制，请通过可信方式交给手机";
     }
     private void SendText(object sender, RoutedEventArgs args)
@@ -246,6 +286,7 @@ public partial class MainWindow : Window
         if (closing) return;
         closing = true;
         stopping.Cancel();
+        remoteStatus.Stop();
         try
         {
             if (service is not null) { await service.DisposeAsync(); service = null; }

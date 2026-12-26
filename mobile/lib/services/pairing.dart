@@ -60,6 +60,11 @@ class Pairing {
     _filter(host, [uri.host, ...alternateHosts]),
   );
 
+  // Ephemeral loopback endpoint for the inner TLS stream. Never persist it.
+  Pairing withLocalRelay(int port) => Pairing._(
+    Uri(scheme: 'https', host: '127.0.0.1', port: port), pin, key, const [],
+  );
+
   Pairing withAddresses(Iterable<String> addresses) => Pairing._(
     uri, pin, key, _filter(uri.host, [...addresses, ...alternateHosts]),
   );

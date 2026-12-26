@@ -54,6 +54,12 @@ string path = args.Length > 0 ? args[0] : Path.Combine(Environment.GetFolderPath
 int port = args.Length > 1 ? int.Parse(args[1]) : 17443;
 await using var service = new LinkService(path, port);
 await service.StartAsync();
+if (args.Length > 2 && Uri.TryCreate(args[2], UriKind.Absolute, out var relayEndpoint))
+{
+    var enrollmentCode = Environment.GetEnvironmentVariable("LINKBRIDGE_TEST_ENROLLMENT");
+    if (!string.IsNullOrEmpty(enrollmentCode)) await service.ActivateRelayAsync(relayEndpoint, enrollmentCode, CancellationToken.None);
+    else service.EnableRelay(relayEndpoint);
+}
 Console.WriteLine(service.Pairing("127.0.0.1"));
 foreach (var ip in LinkService.LocalAddresses()) Console.WriteLine(service.Pairing(ip));
 Console.WriteLine("Type a message or /file PATH; type /quit to stop.");

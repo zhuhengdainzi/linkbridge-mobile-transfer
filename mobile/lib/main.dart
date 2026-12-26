@@ -50,7 +50,7 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
   String _status = '尚未连接电脑';
   String? _connectionError;
   bool get _connected => _service != null && !_status.startsWith('连接中断');
-  String get _route => _service == null ? '' : Pairing.isOverlay(_service!.pairing.uri.host) ? '外网组网' : '局域网直连';
+  String get _route => _service == null ? '' : _service!.isRelayed ? '异地中转' : Pairing.isOverlay(_service!.pairing.uri.host) ? '外网组网' : '局域网直连';
   List<TransferItem> _items = [];
   double? _progress;
 
@@ -230,19 +230,11 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
     return '操作失败：$e';
   }
 
-  String get _networkHelp {
-    if (_remembered != null && !_remembered!.hasOverlayRoute) {
-      return '未记住电脑组网地址。两端先连接同一 Tailscale 网络，电脑刷新网络，手机在同一 Wi-Fi 下连接或重新扫码后再切换网络。';
-    }
-    return '无法访问电脑。确认电脑保持开机并打开 LinkBridge；跨网时两端 Tailscale 必须在线，并允许 Windows 防火墙的可信组网访问。';
-  }
+  String get _networkHelp => '无法访问电脑。确认电脑保持开机、LinkBridge 正在运行且两端能上网；App 将自动重连。';
 
   String get _remoteHint {
-    final pair = _remembered;
-    if (pair == null) return '';
-    return pair.hasOverlayRoute
-      ? '已记住组网地址：${pair.candidates.where(Pairing.isOverlay).join("、")}（两端 Tailscale 在线才可跨网）'
-      : '未发现电脑组网地址 · 当前仅支持局域网；安装并连接 Tailscale 后刷新网络。';
+    if (_remembered == null) return '';
+    return '已记住电脑 · 局域网优先，异地自动中转，无需额外 VPN。';
   }
 
   Future<void> _pair() async {
@@ -291,6 +283,19 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
           (forceHealth || DateTime.now().difference(_lastHealth) > const Duration(seconds: 15))) {
         final info = await service.healthDetails().timeout(const Duration(seconds: 5));
         _lastHealth = DateTime.now();
+        // When Wi-Fi returns, prefer direct transfer instead of consuming quota.
+        // Keep the working relay until another authenticated route succeeds.
+        if (service.isRelayed && mounted && identical(service, _service) && _remembered != null) {
+          try {
+            final direct = await ConnectionRouter.connect(_remembered!, allowRelay:false);
+            if (mounted && !_busy && identical(service, _service)) {
+              _service = direct.service; _deviceName = direct.name; service.close();
+              service = direct.service;
+              await _persist(direct.pairing);
+              if (mounted) setState(() => _status = '已连接 · $_deviceName');
+            } else { direct.service.close(); }
+          } catch (_) { /* The working relay remains in use. */ }
+        }
         if (mounted && identical(service, _service) && _remembered != null) {
           final updated = _remembered!.withAddresses(info.addresses);
           final changed = updated.encoded != _remembered!.encoded;
