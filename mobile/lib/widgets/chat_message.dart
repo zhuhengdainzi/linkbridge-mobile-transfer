@@ -2,14 +2,16 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import '../services/link_service.dart';
 import '../services/media_preview.dart';
+import '../services/transfer_progress.dart';
 
 class ChatMessage extends StatelessWidget {
   const ChatMessage({super.key,required this.item,required this.onOpen,required this.onMenu,
-    this.preview,this.favorite=false});
+    this.preview,this.favorite=false,this.progress});
   final TransferItem item;
   final Future<Uint8List?>? preview;
   final VoidCallback onOpen,onMenu;
   final bool favorite;
+  final FileTransferProgress? progress;
 
   @override
   Widget build(BuildContext context) {
@@ -56,6 +58,19 @@ class ChatMessage extends StatelessWidget {
           Container(width:48,height:57,decoration:BoxDecoration(color:const Color(0xFFE7ECF4),borderRadius:BorderRadius.circular(6)),
             child:Icon(icon,color:const Color(0xFF59718C),size:31))
         ]));
+    }
+    if(!text&&progress!=null) {
+      final state=progress!;
+      content=Column(crossAxisAlignment:CrossAxisAlignment.stretch,mainAxisSize:MainAxisSize.min,children:[
+        content,
+        Container(color:Colors.white,padding:const EdgeInsets.fromLTRB(12,5,12,9),child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[
+          if(!state.failed) LinearProgressIndicator(value:state.fraction,backgroundColor:const Color(0xFFE4E7EB),color:const Color(0xFF159B57)),
+          const SizedBox(height:4),
+          Text(state.label+state.percent,style:TextStyle(fontSize:11,color:state.failed?Colors.red.shade700:const Color(0xFF64748B))),
+          if(state.total>0&&!state.failed&&!state.complete) Text('${MediaPreview.sizeLabel(state.transferred)} / ${MediaPreview.sizeLabel(state.total)}',style:const TextStyle(fontSize:10,color:Color(0xFF888888))),
+        ])),
+      ]);
+      content=ConstrainedBox(constraints:BoxConstraints(maxWidth:w*.65),child:content);
     }
     final bubble=GestureDetector(onLongPress:onMenu,onTap:text?null:onOpen,child:content);
     return Padding(padding:const EdgeInsets.symmetric(vertical:7),child:Row(

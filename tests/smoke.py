@@ -66,6 +66,11 @@ def test(directory):
             if pc_items:break
             time.sleep(.1)
         assert req("GET","/api/files/"+pc_items[0]["id"])[1] == pc_data
+        receipt="/api/items/"+pc_items[0]["id"]+"/received"
+        assert req("POST",receipt,b"",{"X-File-Sha256":"0"*64})[0]==400
+        assert req("POST",receipt,b"",{"X-File-Sha256":hashlib.sha256(pc_data).hexdigest()},token="bad")[0]==401
+        assert req("POST",receipt,b"",{"X-File-Sha256":hashlib.sha256(pc_data).hexdigest()})[0]==200
+        print("PASS: verified receiver receipt accepts only valid authorized digest.")
         # Synthetic standards-compliant small PNG, no private media.
         def png(width,height):
             def chunk(tag,data):

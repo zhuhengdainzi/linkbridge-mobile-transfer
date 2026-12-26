@@ -32,3 +32,7 @@ assert any(b.get("Click")=="OpenMedia" for b in tree.findall(".//w:Button",ns))
 assert any(b.get("Click")=="ToggleAttachmentPanel" for b in tree.findall(".//w:Button",ns))
 assert len([b for b in tree.findall(".//w:Button",ns) if b.get("Click")=="AttachmentAction"])==8
 print("Media preview, file cards and attachment panel present.")
+
+assert any(b.get("Value")=="{Binding ProgressValue, Mode=OneWay}" for b in tree.findall(".//w:ProgressBar",ns))
+assert any(t.get("Binding")=="{Binding HasProgress}" for t in triggers)
+print("File-local progress bar and progress visibility verified.")

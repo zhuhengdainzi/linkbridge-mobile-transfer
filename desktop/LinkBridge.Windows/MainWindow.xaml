@@ -10,7 +10,7 @@
   <Grid Margin="24">
     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
     <Border Padding="20,16" Background="#173B68" CornerRadius="15" Margin="0,0,0,18">
-      <DockPanel LastChildFill="True"><Button x:Name="UpdateButton" DockPanel.Dock="Right" Content="检查更新" Click="CheckUpdate" Margin="10,0,0,0" VerticalAlignment="Center"/><Border DockPanel.Dock="Right" CornerRadius="12" Background="#305B8A" Padding="14,8" VerticalAlignment="Center"><TextBlock Text="HTTPS 加密 · v0.3.7" Foreground="#E5F3FF" FontWeight="SemiBold"/></Border>
+      <DockPanel LastChildFill="True"><Button x:Name="UpdateButton" DockPanel.Dock="Right" Content="检查更新" Click="CheckUpdate" Margin="10,0,0,0" VerticalAlignment="Center"/><Border DockPanel.Dock="Right" CornerRadius="12" Background="#305B8A" Padding="14,8" VerticalAlignment="Center"><TextBlock Text="HTTPS 加密 · v0.3.8" Foreground="#E5F3FF" FontWeight="SemiBold"/></Border>
         <StackPanel><TextBlock Text="LinkBridge" FontSize="29" FontWeight="Bold" Foreground="White"/><TextBlock Text="手机 ↔ 电脑  ·  跨设备互传" Foreground="#C3D9F4" FontSize="13" Margin="0,4,0,0"/></StackPanel>
       </DockPanel>
     </Border>
@@ -87,7 +87,11 @@
                             <Border Grid.Column="1" Height="46" Background="#E7ECF4" CornerRadius="6" Margin="5,0,0,0"><TextBlock Text="{Binding Icon}" FontSize="24" HorizontalAlignment="Center" VerticalAlignment="Center"/></Border>
                           </Grid>
                         </Button>
-                        <Button Content="另存文件" Click="SaveFile" ToolTip="保存原文件" Padding="8,4" HorizontalAlignment="Right" Margin="0,5,0,0"/>
+                        <StackPanel x:Name="TransferProgressPanel" Visibility="Collapsed" Margin="0,7,0,4">
+                          <ProgressBar Minimum="0" Maximum="100" Height="5" Value="{Binding ProgressValue, Mode=OneWay}" Foreground="#159B57" Background="#E4E7EB"/>
+                          <TextBlock Text="{Binding ProgressLabel}" Foreground="#64748B" FontSize="11" Margin="0,4,0,0"/>
+                        </StackPanel>
+                        <Button x:Name="SaveFileButton" Content="另存文件" Click="SaveFile" ToolTip="保存原文件" Padding="8,4" HorizontalAlignment="Right" Margin="0,5,0,0"/>
                       </StackPanel>
                       <DockPanel Margin="0,5,0,0">
                         <Button DockPanel.Dock="Right" Content="☆" Padding="3,0" Background="Transparent" Click="ToggleFavorite" ToolTip="收藏或取消收藏"/>
@@ -110,6 +114,8 @@
                     <Setter TargetName="FileDetails" Property="Visibility" Value="Visible"/>
                     <Setter TargetName="Bubble" Property="Background" Value="White"/>
                   </DataTrigger>
+                  <DataTrigger Binding="{Binding HasProgress}" Value="True"><Setter TargetName="TransferProgressPanel" Property="Visibility" Value="Visible"/></DataTrigger>
+                  <DataTrigger Binding="{Binding IsPending}" Value="True"><Setter TargetName="SaveFileButton" Property="IsEnabled" Value="False"/></DataTrigger>
                   <DataTrigger Binding="{Binding IsVisualMedia}" Value="True"><Setter TargetName="MediaCard" Property="Visibility" Value="Visible"/></DataTrigger>
                   <DataTrigger Binding="{Binding IsVideo}" Value="True"><Setter TargetName="VideoBadge" Property="Visibility" Value="Visible"/></DataTrigger>
                 </DataTemplate.Triggers>

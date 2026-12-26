@@ -143,11 +143,36 @@ public sealed class LinkService : IAsyncDisposable
                 return Results.NotFound();
             return Results.File(Store.PreviewPath(item), "application/octet-stream", enableRangeProcessing: false);
         });
-        server.MapGet("/api/files/{id}", (string id) =>
+        server.MapPost("/api/items/{id}/received", (string id, HttpContext ctx) =>
         {
             var item = Store.Find(id);
-            if (item is null || item.Kind != "file" || !File.Exists(Store.FilePath(item))) return Results.NotFound();
-            return Results.File(Store.FilePath(item), "application/octet-stream", item.Name, enableRangeProcessing: true);
+            if(item is null || item.Kind != "file" || item.Direction != "pc" ||
+               !string.Equals(item.Sha256,ctx.Request.Headers["X-File-Sha256"].ToString(),StringComparison.OrdinalIgnoreCase))
+                return Results.BadRequest("Invalid receipt");
+            Store.Report(id,"手机已接收",item.Size,item.Size,false);
+            return Results.Ok(new { received = true });
+        });
+        server.MapGet("/api/files/{id}", async (string id, HttpContext ctx) =>
+        {
+            var item = Store.Find(id);
+            if (item is null || item.Kind != "file" || !File.Exists(Store.FilePath(item))) {ctx.Response.StatusCode=404;return;}
+            var track = item.Direction=="pc" && !ctx.Request.Headers.ContainsKey("Range");
+            if (!track)
+            {
+                await Results.File(Store.FilePath(item), "application/octet-stream", item.Name, enableRangeProcessing: true).ExecuteAsync(ctx);
+                return;
+            }
+            Store.Report(id,"发送中",0,item.Size,true);
+            await using var file = new FileStream(Store.FilePath(item),FileMode.Open,FileAccess.Read,FileShare.Read,65536,true);
+            await using var stream = new ProgressReadStream(file,
+                count => Store.Report(id,"发送中",count,item.Size,true),
+                ok => Store.Report(id,ok ? "已传出 · 等待校验确认" : "连接中断 · 等待重试",ok ? item.Size : 0,item.Size,false,!ok));
+            try
+            {
+                await Results.File(stream,"application/octet-stream",item.Name,enableRangeProcessing:true).ExecuteAsync(ctx);
+                stream.Complete(!ctx.RequestAborted.IsCancellationRequested);
+            }
+            catch { stream.Complete(false); throw; }
         });
         try
         {

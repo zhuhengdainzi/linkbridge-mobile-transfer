@@ -3,6 +3,9 @@ import 'dart:io';
 import 'dart:convert';
 import 'dart:typed_data';
 import 'services/chat_extras.dart';
+import 'services/device_directory.dart';
+import 'services/session_history.dart';
+import 'services/transfer_progress.dart';
 import 'services/media_preview.dart';
 import 'widgets/chat_message.dart';
 import 'widgets/attachment_panel.dart';
@@ -23,64 +26,183 @@ import 'package:url_launcher/url_launcher.dart';
 void main() => runApp(const LinkBridgeApp());
 
 class LinkBridgeApp extends StatelessWidget {
-  const LinkBridgeApp({super.key, this.autoCheckUpdates = true});
+  const LinkBridgeApp({super.key, this.autoCheckUpdates = true, this.autoConnect = true, this.directory});
+  final bool autoConnect;
+  final DeviceDirectory? directory;
   final bool autoCheckUpdates;
   @override
   Widget build(BuildContext context) => MaterialApp(
         debugShowCheckedModeBanner: false,
         title: 'LinkBridge',
         theme: ThemeData(colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF2766D2)), useMaterial3: true, scaffoldBackgroundColor: const Color(0xFFEEF3F9), inputDecorationTheme: const InputDecorationTheme(filled: true, fillColor: Color(0xFFF4F7FB), border: OutlineInputBorder(borderSide: BorderSide.none, borderRadius: BorderRadius.all(Radius.circular(14))))),
-        home: TransferPage(autoCheckUpdates: autoCheckUpdates),
+        home: TransferPage(autoCheckUpdates: autoCheckUpdates, autoConnect:autoConnect, directory:directory),
       );
 }
 
+/// Root device directory and chat router. Each remembered peer owns its own
+/// mounted chat/session so switching screens never redirects a running transfer.
 class TransferPage extends StatefulWidget {
-  const TransferPage({super.key, this.autoCheckUpdates = true});
-  final bool autoCheckUpdates;
-  @override
-  State<TransferPage> createState() => _TransferPageState();
+  const TransferPage({super.key,this.autoCheckUpdates=true,this.autoConnect=true,this.directory});
+  final bool autoCheckUpdates,autoConnect;
+  final DeviceDirectory? directory;
+  @override State<TransferPage> createState()=>_TransferPageState();
 }
-
-class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver {
-  final _message = TextEditingController();
-  final _inputFocus = FocusNode();
-  final _attachments = AttachmentPicker();
-  final _storage = const FlutterSecureStorage();
-  LinkService? _service;
-  Pairing? _remembered;
-  bool _connecting = false, _storageDirty = false;
-  DateTime _lastHealth = DateTime.fromMillisecondsSinceEpoch(0);
-  String _deviceName = '';
-  Timer? _timer;
-  bool _busy = false, _refreshing = false, _checkingUpdate = false;
+class _PeerSummary {
+  final String status,detail;
+  final bool online,busy;
+  final DateTime? last;
+  const _PeerSummary(this.status,this.detail,this.online,this.busy,this.last);
+}
+class _TransferPageState extends State<TransferPage> {
+  late final DeviceDirectory _directory;
+  List<SavedComputer> _peers=[];
+  final Map<String,_PeerSummary> _summaries={};
+  final Map<String,GlobalKey<_DeviceChatPageState>> _chatKeys={};
+  String? _selected;
+  bool _loading=true,_checkingUpdate=false;
   UpdateInfo? _availableUpdate;
   double? _updateProgress;
-  String _status = '尚未连接电脑';
-  String? _connectionError;
-  bool get _connected => _service != null && !_status.startsWith('连接中断');
-  String get _route => _service == null ? '' : _service!.isRelayed ? '异地中转' : Pairing.isOverlay(_service!.pairing.uri.host) ? '外网组网' : '局域网直连';
-  List<TransferItem> _items = [];
-  double? _progress;
-  bool _panelOpen=false, _emojiOpen=false;
-  final Set<String> _favorites={};
-  final Map<String,Future<Uint8List?>> _previewCache={};
 
-  @override
-  void initState() {
+  @override void initState(){
     super.initState();
-    WidgetsBinding.instance.addObserver(this);
-    _restore();
-    _inputFocus.addListener(() { if(_inputFocus.hasFocus&&mounted&&(_panelOpen||_emojiOpen)) setState((){_panelOpen=false;_emojiOpen=false;}); });
-    _restoreFavorites();
-    _timer = Timer.periodic(const Duration(seconds: 3), (_) => _refresh());
-    if (widget.autoCheckUpdates) WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _checkUpdate(false);
-    });
+    _directory=widget.directory??DeviceDirectory();
+    _restoreDirectory();
+    if(widget.autoCheckUpdates)WidgetsBinding.instance.addPostFrameCallback((_) {if(mounted)_checkUpdate(false);});
   }
-
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) _refresh();
+  Future<void> _restoreDirectory() async {
+    try {final records=await _directory.load();if(mounted)setState(()=>_peers=records);}
+    catch(_){if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('无法读取已配对电脑，请重新扫码。')));}
+    finally{if(mounted)setState(()=>_loading=false);}
+  }
+  Future<void> _save() async{
+    try{await _directory.save(List.of(_peers));}catch(_){if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('设备列表未能保存，请稍后重试。')));}
+  }
+  void _summary(String id,_PeerSummary summary){
+    if(!mounted||!_peers.any((p)=>p.id==id))return;
+    setState(()=>_summaries[id]=summary);
+  }
+  void _peerUpdated(String id,Pairing pairing,String name){
+    if(!mounted)return;
+    final index=_peers.indexWhere((p)=>p.id==id);
+    if(index<0||pairing.pin!=id)return;
+    final old=_peers[index];
+    // Ignore a stale connection completion after credentials were replaced.
+    if(old.pairing.key!=pairing.key)return;
+    if(old.pairing.encoded==pairing.encoded&&old.name==name)return;
+    setState(()=>_peers[index]=old.updated(pairing,name));unawaited(_save());
+  }
+  void _open(String id){FocusManager.instance.primaryFocus?.unfocus();setState(()=>_selected=id);}
+  void _back(){FocusManager.instance.primaryFocus?.unfocus();setState(()=>_selected=null);}
+  Future<void> _add(String raw) async{
+    try{
+      final pairing=Pairing.parse(raw);
+      if(!mounted)return;
+      final index=_peers.indexWhere((p)=>p.id==pairing.pin);
+      if(index>=0&&_summaries[pairing.pin]?.busy==true){
+        _open(pairing.pin);return;
+      }
+      setState((){
+        if(index>=0){
+          final old=_peers[index];
+          _peers[index]=old.updated(pairing,old.name);
+          if(old.pairing.key!=pairing.key){
+            _summaries.remove(pairing.pin);_chatKeys.remove(pairing.pin);
+          }
+        } else { _peers.add(SavedComputer(pairing,'电脑 ${pairing.uri.host}')); }
+        _selected=pairing.pin;
+      });
+      await _save();
+      if(mounted) _chatKeys[pairing.pin]?.currentState?._usePairing(pairing);
+    }catch(e){if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text('配对失败：$e')));}
+  }
+  Future<void> _scan() async {
+    final value=await Navigator.of(context).push<String>(MaterialPageRoute(builder:(_)=>const ScanPage()));
+    if(value!=null&&mounted)await _add(value);
+  }
+  Future<void> _pair() async {
+    final controller=TextEditingController();
+    try {
+      final value=await showDialog<String>(context:context,builder:(ctx)=>AlertDialog(
+        title:const Text('手动配对电脑'),
+        content:Column(mainAxisSize:MainAxisSize.min,children:[
+          const Text('请粘贴电脑端复制的完整配对链接。'),
+          const SizedBox(height:12),TextField(controller:controller,maxLines:4,decoration:const InputDecoration(labelText:'配对链接'))
+        ]),actions:[TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('取消')),FilledButton(onPressed:()=>Navigator.pop(ctx,controller.text),child:const Text('连接'))]));
+      if(value!=null&&mounted)await _add(value);
+    }finally{controller.dispose();}
+  }
+  Future<void> _manage(SavedComputer peer) async{
+    final action=await showModalBottomSheet<String>(context:context,builder:(ctx)=>SafeArea(child:Column(mainAxisSize:MainAxisSize.min,children:[
+      ListTile(leading:const Icon(Icons.edit_outlined),title:const Text('修改电脑备注'),onTap:()=>Navigator.pop(ctx,'rename')),
+      ListTile(leading:const Icon(Icons.link_off),title:const Text('取消配对'),onTap:()=>Navigator.pop(ctx,'forget')),
+    ])));
+    if(!mounted)return;
+    if(action=='rename'){
+      final c=TextEditingController(text:peer.alias??peer.name);
+      try{
+        final reply=await showDialog<String>(context:context,builder:(ctx)=>AlertDialog(title:const Text('电脑备注'),content:TextField(controller:c,maxLength:40),actions:[
+          TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('取消')),FilledButton(onPressed:()=>Navigator.pop(ctx,c.text.trim()),child:const Text('保存'))]));
+        if(reply!=null&&mounted){
+          final i=_peers.indexWhere((p)=>p.id==peer.id);if(i<0)return;
+          setState(()=>_peers[i]=SavedComputer(_peers[i].pairing,_peers[i].name,alias:reply));
+          await _save();
+        }
+      }finally{c.dispose();}
+    }else if(action=='forget'){
+      if(_summaries[peer.id]?.busy==true){ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('文件传输中，请完成后取消配对。')));return;}
+      final ok=await showDialog<bool>(context:context,builder:(ctx)=>AlertDialog(title:Text('取消配对 ${peer.displayName}？'),content:const Text('该电脑将从列表移除；电脑上的文件和历史不会删除。'),actions:[
+        TextButton(onPressed:()=>Navigator.pop(ctx,false),child:const Text('取消')),FilledButton(onPressed:()=>Navigator.pop(ctx,true),child:const Text('取消配对'))]));
+      if(ok==true&&mounted&&_summaries[peer.id]?.busy!=true){
+        setState((){_peers.removeWhere((p)=>p.id==peer.id);_summaries.remove(peer.id);_chatKeys.remove(peer.id);if(_selected==peer.id)_selected=null;});
+        await _save();
+      }
+    }
+  }
+  void _refreshAll(){for(final key in _chatKeys.values){unawaited(key.currentState?._refresh(forceHealth:true)??Future.value());}}
+  List<SavedComputer> get _orderedPeers => List<SavedComputer>.of(_peers)..sort((a,b)=>(_summaries[b.id]?.last??DateTime.fromMillisecondsSinceEpoch(0)).compareTo(_summaries[a.id]?.last??DateTime.fromMillisecondsSinceEpoch(0)));
+  Widget _directoryPage()=>Scaffold(
+    appBar:AppBar(backgroundColor:const Color(0xFF173B68),foregroundColor:Colors.white,
+      title:const Text('LinkBridge',style:TextStyle(fontWeight:FontWeight.bold)),actions:[
+        IconButton(onPressed:_loading?null:_scan,icon:const Icon(Icons.qr_code_scanner),tooltip:'扫码连接'),
+        IconButton(onPressed:_refreshAll,icon:const Icon(Icons.refresh),tooltip:'刷新设备'),
+        IconButton(onPressed:_checkingUpdate?null:()=>_checkUpdate(true),icon:Icon(_availableUpdate==null?Icons.system_update_alt:Icons.new_releases),tooltip:'检查更新'),
+      ]),
+    body:SafeArea(child:Column(children:[
+      Container(color:Colors.white,padding:const EdgeInsets.fromLTRB(18,16,18,12),child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[
+        const Text('我的电脑',style:TextStyle(fontSize:23,fontWeight:FontWeight.w700)),
+        const SizedBox(height:5),Text('${_peers.length} 台已配对 · 局域网优先 · 异地自动连接',style:const TextStyle(color:Color(0xFF64748B),fontSize:12)),
+        const SizedBox(height:14),Row(children:[
+          Expanded(child:FilledButton.icon(onPressed:_loading?null:_scan,icon:const Icon(Icons.add),label:const Text('扫码添加电脑'))),
+          const SizedBox(width:10),OutlinedButton(onPressed:_loading?null:_pair,child:const Text('手动配对')),
+        ]),
+      ])),
+      if(_updateProgress!=null)Padding(padding:const EdgeInsets.all(12),child:Column(children:[Text('正在下载新版 ${(_updateProgress!*100).toStringAsFixed(0)}%'),LinearProgressIndicator(value:_updateProgress)])),
+      if(_availableUpdate!=null&&_updateProgress==null)TextButton.icon(onPressed:()=>_checkUpdate(true),icon:const Icon(Icons.system_update_alt),label:Text('发现新版 ${_availableUpdate!.version}')),
+      Expanded(child:_loading?const Center(child:CircularProgressIndicator()):_peers.isEmpty?const Center(child:Column(mainAxisSize:MainAxisSize.min,children:[
+        Icon(Icons.devices_outlined,size:58,color:Color(0xFF90A4BA)),SizedBox(height:16),Text('还没有配对电脑',style:TextStyle(fontSize:18,fontWeight:FontWeight.bold)),SizedBox(height:8),Text('电脑打开 LinkBridge，扫码添加设备。',style:TextStyle(color:Color(0xFF64748B)))
+      ])):ListView.separated(padding:const EdgeInsets.symmetric(vertical:8),itemCount:_peers.length,separatorBuilder:(_,__)=>const Divider(height:1,indent:80,color:Color(0xFFE5E9EF)),itemBuilder:(ctx,i){
+        final peer=_orderedPeers[i];final summary=_summaries[peer.id];final online=summary?.online==true;
+        final last=summary?.last?.toLocal();final time=last==null?'':'${last.hour.toString().padLeft(2,'0')}:${last.minute.toString().padLeft(2,'0')}';
+        return Material(color:Colors.white,child:ListTile(contentPadding:const EdgeInsets.symmetric(horizontal:16,vertical:10),
+          onTap:()=>_open(peer.id),onLongPress:()=>_manage(peer),
+          leading:Stack(clipBehavior:Clip.none,children:[
+            Container(width:54,height:54,decoration:BoxDecoration(color:const Color(0xFFE0ECF9),borderRadius:BorderRadius.circular(9)),child:const Icon(Icons.desktop_windows_rounded,color:Color(0xFF315A82),size:31)),
+            Positioned(bottom:-1,right:-1,child:Container(width:13,height:13,decoration:BoxDecoration(color:online?const Color(0xFF23A36D):const Color(0xFF9099A5),shape:BoxShape.circle,border:Border.all(color:Colors.white,width:2))))
+          ]),
+          title:Text(peer.displayName,maxLines:1,overflow:TextOverflow.ellipsis,style:const TextStyle(fontSize:17,fontWeight:FontWeight.w600)),
+          subtitle:Text('${summary?.status??'正在连接'}${summary?.detail.isNotEmpty==true?' · ${summary!.detail}':''}',maxLines:1,overflow:TextOverflow.ellipsis),
+          trailing:SizedBox(width:48,child:Column(mainAxisSize:MainAxisSize.min,children:[Text(time,style:const TextStyle(fontSize:11,color:Colors.grey)),if(summary?.busy==true)const Icon(Icons.swap_horiz,color:Color(0xFF159B57),size:18)else GestureDetector(onTap:()=>_manage(peer),child:const Padding(padding:EdgeInsets.symmetric(vertical:8,horizontal:6),child:Icon(Icons.more_horiz,size:19)))])),
+        ));
+      })),
+    ])),
+  );
+  @override Widget build(BuildContext context){
+    final selected=_peers.indexWhere((p)=>p.id==_selected);
+    return PopScope(canPop:selected<0,onPopInvokedWithResult:(didPop,result){if(!didPop&&selected>=0)_back();},child:IndexedStack(index:selected+1,children:[
+      _directoryPage(),
+      for(final peer in _peers)_DeviceChatPage(key:_chatKeys.putIfAbsent(peer.id,()=>GlobalKey<_DeviceChatPageState>()),record:peer,
+        active:_selected==peer.id,autoConnect:widget.autoConnect,onBack:_back,onUpdated:_peerUpdated,onSummary:_summary),
+    ]));
   }
 
   Future<void> _checkUpdate(bool manual) async {
@@ -94,7 +216,7 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
         if (manual) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已是最新版本 ' + UpdateService.currentVersion)));
         return;
       }
-      if (!manual && _busy) return;
+      if (!manual && _selected != null) return;
       final download = await showDialog<bool>(
         context: context,
         builder: (context) => AlertDialog(
@@ -179,33 +301,82 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
     }
   }
 
-  Future<void> _restore() async {
-    try {
-      final saved = await _storage.read(key: 'pairing');
-      if (saved != null && mounted) {
-        _remembered = Pairing.parse(saved);
-        setState(() => _status = '已配对 · 正在自动连接');
-        await _refresh();
-      }
-    } catch (_) {
-      if (mounted) setState(() => _status = '请重新配对电脑');
-    }
-  }
+}
 
+class _DeviceChatPage extends StatefulWidget {
+  const _DeviceChatPage({super.key,required this.record,required this.active,required this.autoConnect,required this.onBack,required this.onUpdated,required this.onSummary});
+  final SavedComputer record;
+  final bool active,autoConnect;
+  final VoidCallback onBack;
+  final void Function(String,Pairing,String) onUpdated;
+  final void Function(String,_PeerSummary) onSummary;
+  @override State<_DeviceChatPage> createState()=>_DeviceChatPageState();
+}
+class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObserver {
+  final _message=TextEditingController();
+  final _inputFocus=FocusNode();
+  final _attachments=AttachmentPicker();
+  final _storage=const FlutterSecureStorage();
+  late final SessionHistory _history;
+  LinkService? _service;
+  late Pairing _remembered;
+  bool _connecting=false,_busy=false,_refreshing=false,_foreground=true;
+  DateTime _lastHealth=DateTime.fromMillisecondsSinceEpoch(0),_lastRefresh=DateTime.fromMillisecondsSinceEpoch(0);
+  late String _deviceName;
+  Timer? _timer;
+  String _status='已配对 · 正在连接';
+  String? _connectionError;
+  bool get _connected=>_service!=null&&!_status.startsWith('连接中断');
+  String get _route=>_service==null?'':_service!.isRelayed?'异地中转':Pairing.isOverlay(_service!.pairing.uri.host)?'外网组网':'局域网直连';
+  List<TransferItem> _items=[];
+  bool _panelOpen=false,_emojiOpen=false;
+  final Set<String> _favorites={};
+  final Map<String,Future<Uint8List?>> _previewCache={};
+  final Map<String,FileTransferProgress> _progressById={};
+  final Map<String,PendingFile> _pending={};
+  int _pendingCounter=0;
+  bool _hasSynced=false;
+  String _historySignature="";
+  final Set<String> _autoReceiveQueue={};
+  final Set<String> _seenFiles={};
+  static const _hiddenInterval=Duration(seconds:15);
+
+  @override void initState(){
+    super.initState();_remembered=widget.record.pairing;_deviceName=widget.record.name;_history=SessionHistory(widget.record.id);
+    WidgetsBinding.instance.addObserver(this);
+    _inputFocus.addListener((){if(_inputFocus.hasFocus&&mounted&&(_panelOpen||_emojiOpen))setState((){_panelOpen=false;_emojiOpen=false;});});
+    _restoreFavorites();
+    unawaited(_loadHistory());
+    _timer=Timer.periodic(const Duration(seconds:3),(_){if(widget.autoConnect&&_foreground&&(widget.active||DateTime.now().difference(_lastRefresh)>=_hiddenInterval))unawaited(_refresh());});
+    WidgetsBinding.instance.addPostFrameCallback((_) {if(mounted){_notify();if(widget.autoConnect)unawaited(_refresh());}});
+  }
+  @override void didUpdateWidget(covariant _DeviceChatPage oldWidget){
+    super.didUpdateWidget(oldWidget);
+    if(!oldWidget.active&&widget.active&&widget.autoConnect)WidgetsBinding.instance.addPostFrameCallback((_) {if(mounted)unawaited(_refresh());});
+  }
+  @override void didChangeAppLifecycleState(AppLifecycleState state){
+    _foreground=state==AppLifecycleState.resumed;
+    if(_foreground&&widget.autoConnect)unawaited(_refresh());
+  }
+  Future<void> _loadHistory() async {
+    final cached=await _history.load();
+    if(mounted&&!_hasSynced&&cached.isNotEmpty){setState(()=>_items=cached);_seenFiles.addAll(cached.where((x)=>x.kind=='file').map((x)=>x.id));_historySignature=_signature(cached);_hasSynced=true;_notify();}
+  }
+  String _signature(List<TransferItem> records)=>records.take(100).map((x)=>"${x.id}:${x.previewSha256??''}").join("|");
+  void _notify(){
+    if(!mounted)return;
+    final recent=_items.isEmpty?null:_items.first;
+    widget.onSummary(widget.record.id,_PeerSummary(_connected?(_route+' · 在线'):(_connecting?'正在连接':'未连接 · 自动重试'),
+      _busy?'正在传输':recent==null?'':recent.kind=='file'?'[文件] ${recent.name}':recent.text,_connected,_busy,recent?.time));
+  }
   Future<void> _persist(Pairing pairing) async {
-    final changed = _remembered?.encoded != pairing.encoded || _storageDirty;
-    _remembered = pairing;
-    if (changed) {
-      try { await _storage.write(key: 'pairing', value: pairing.encoded); _storageDirty = false; }
-      catch (_) { _storageDirty = true; }
-    }
+    _remembered=pairing;
+    widget.onUpdated(widget.record.id,pairing,_deviceName);
   }
-
-  Future<void> _connect(String value) async {
-    if (_connecting) return;
-    final pairing = Pairing.parse(value);
-    await _connectPeer(pairing, clearHistory: true);
-    await _refresh();
+  void _usePairing(Pairing pairing){
+    if(_busy||_connecting||_refreshing||pairing.pin!=widget.record.id)return;
+    _remembered=pairing;_service?.close();_service=null;
+    if(widget.autoConnect)unawaited(_refresh());
   }
 
   Future<void> _connectPeer(Pairing pairing, {bool clearHistory = false}) async {
@@ -229,14 +400,6 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
     }
   }
 
-  Future<void> _scan() async {
-    final value = await Navigator.of(context).push<String>(
-      MaterialPageRoute(builder: (_) => const ScanPage()),
-    );
-    if (value == null || !mounted) return;
-    await _task(() => _connect(value), requireConnection: false);
-  }
-
   String _friendlyError(Object e) {
     if (e is HandshakeException) return '加密连接失败。请确认两端版本和电脑身份，必要时重新扫码。';
     if (e is SocketException || e is TimeoutException) return _networkHelp;
@@ -245,52 +408,35 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
 
   String get _networkHelp => '无法访问电脑。确认电脑保持开机、LinkBridge 正在运行且两端能上网；App 将自动重连。';
 
-  String get _remoteHint {
-    if (_remembered == null) return '';
-    return '已记住电脑 · 局域网优先，异地自动中转，无需额外 VPN。';
-  }
-
-  Future<void> _pair() async {
-    final controller = TextEditingController();
-    final value = await showDialog<String>(
-      context: context,
-      builder: (dialog) => AlertDialog(
-        title: const Text('配对电脑'),
-        content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-          const Text('在电脑端复制配对链接，再粘贴到这里。只有分享给可信设备才能保护数据。'),
-          const SizedBox(height: 12),
-          TextField(controller: controller, maxLines: 4, obscureText: false, decoration: const InputDecoration(border: OutlineInputBorder(), labelText: '配对链接')),
-        ]),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(dialog), child: const Text('取消')),
-          FilledButton(onPressed: () => Navigator.pop(dialog, controller.text), child: const Text('连接')),
-        ],
-      ),
-    );
-    controller.dispose();
-    if (value == null || !mounted) return;
-    await _task(() => _connect(value), requireConnection: false);
-  }
-
   Future<void> _refresh({bool forceHealth = false}) async {
-    if (_refreshing || _connecting || _busy || !mounted) return;
+    if (_refreshing || _connecting || _busy || !mounted || !widget.autoConnect) return;
+    _lastRefresh=DateTime.now();
     _refreshing = true;
     LinkService? service = _service;
     try {
-      if (service == null && _remembered != null) {
+      if (service == null) {
         setState(() => _status = '已配对 · 正在自动连接');
-        await _connectPeer(_remembered!);
+        await _connectPeer(_remembered);
         service = _service;
       }
       if (service == null || !mounted) return;
       // Bound disconnected Wi-Fi polling so the next retry reaches the mesh quickly.
       final data = await service.items().timeout(const Duration(seconds: 6));
       if (mounted && identical(service, _service)) {
+        final watermark=_items.isEmpty?null:_items.first.time;
         setState(() {
+          for(final item in data.where((x)=>x.kind=='file')){
+            if(_hasSynced&&item.direction=='pc'&&!_seenFiles.contains(item.id)&&(watermark==null||!item.time.isBefore(watermark)))_autoReceiveQueue.add(item.id);
+            _seenFiles.add(item.id);
+          }
+          _hasSynced=true;
           _items = data;
+          final present={...data.map((x)=>x.id),..._pending.keys};
+          _progressById.removeWhere((id,_)=>!present.contains(id));
           _status = '已连接 · $_deviceName';
           _connectionError = null;
         });
+        final signature=_signature(data);if(signature!=_historySignature){_historySignature=signature;await _history.save(data);}_notify();
       }
       if (mounted && identical(service, _service) &&
           (forceHealth || DateTime.now().difference(_lastHealth) > const Duration(seconds: 15))) {
@@ -298,9 +444,9 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
         _lastHealth = DateTime.now();
         // When Wi-Fi returns, prefer direct transfer instead of consuming quota.
         // Keep the working relay until another authenticated route succeeds.
-        if (service.isRelayed && mounted && identical(service, _service) && _remembered != null) {
+        if (service.isRelayed && mounted && identical(service, _service)) {
           try {
-            final direct = await ConnectionRouter.connect(_remembered!, allowRelay:false);
+            final direct = await ConnectionRouter.connect(_remembered, allowRelay:false);
             if (mounted && !_busy && identical(service, _service)) {
               _service = direct.service; _deviceName = direct.name; service.close();
               service = direct.service;
@@ -309,9 +455,9 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
             } else { direct.service.close(); }
           } catch (_) { /* The working relay remains in use. */ }
         }
-        if (mounted && identical(service, _service) && _remembered != null) {
-          final updated = _remembered!.withAddresses(info.addresses);
-          final changed = updated.encoded != _remembered!.encoded;
+        if (mounted && identical(service, _service)) {
+          final updated = _remembered.withAddresses(info.addresses);
+          final changed = updated.encoded != _remembered.encoded;
           await _persist(updated);
           if (changed && mounted) setState(() {});
         }
@@ -327,36 +473,73 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
       }
     } finally {
       _refreshing = false;
+      if(mounted){_notify();if(_foreground&&_connected&&_autoReceiveQueue.isNotEmpty)unawaited(_receiveQueued());}
     }
   }
 
   Future<void> _task(Future<void> Function() action, {bool requireConnection = true}) async {
-    if (_busy || _connecting) return;
+    if (_busy || _connecting || !mounted) return;
     if (requireConnection && _service == null) {
-      if (_remembered == null) { await _scan(); }
-      else { await _refresh(); }
-      if (_service == null) return;
+      await _refresh();
+      if (!mounted)return;
+      if (_service == null) {if(mounted&&widget.active)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(_networkHelp)));return;}
     }
-    setState(() { _busy = true; _progress = null; });
+    setState(() { _busy = true; });_notify();
     try { await action(); }
     catch (e) {
       if (mounted) {
         final message = _friendlyError(e);
         if (!requireConnection) setState(() => _connectionError = message);
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+        if(widget.active)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
       }
     } finally {
       if (mounted) {
-        setState(() { _busy = false; _progress = null; });
+        setState(() { _busy = false; });_notify();
         if (requireConnection) await _refresh();
       }
     }
   }
 
-  void _showProgress(int count, int total) {
-    if (mounted) setState(() => _progress = total == 0 ? 1 : (count / total).clamp(0.0, 1.0).toDouble());
+  void _fileProgress(String id,String label,int sent,int total,{bool complete=false,bool failed=false}){
+    if(!mounted)return;
+    final previous=_progressById[id];
+    if(previous!=null&&!complete&&!failed&&previous.label==label&&total>0&&((sent-previous.transferred).abs()/total)<0.005&&sent!=total)return;
+    setState(()=>_progressById[id]=FileTransferProgress(label,sent,total,complete:complete,failed:failed));
   }
-
+  Future<File> _receive(TransferItem item) async {
+    final service=_service!;
+    _fileProgress(item.id,'接收中',0,item.size);
+    try{
+      final file=await service.receiveFile(item,(sent,total)=>_fileProgress(item.id,sent==total?'正在校验':'接收中',sent,total));
+      _fileProgress(item.id,'已接收',item.size,item.size,complete:true);return file;
+    }catch(_){_fileProgress(item.id,'接收失败 · 点击重试',0,item.size,failed:true);rethrow;}
+  }
+  /// Newly arriving desktop files are downloaded to this peer's private
+  /// app cache while the app is foregrounded. Historical files remain tap-to-download.
+  Future<void> _receiveQueued() async {
+    if(!mounted||_busy||_refreshing||!_foreground||_service==null)return;
+    if(_autoReceiveQueue.isEmpty)return;
+    final id=_autoReceiveQueue.first;_autoReceiveQueue.remove(id);
+    final found=_items.where((item)=>item.id==id);
+    if(found.isEmpty){unawaited(_receiveQueued());return;}
+    await _task(() async{await _receive(found.first);});
+  }
+  Future<void> _sendOne(OutgoingAttachment a,{PendingFile? retry}) async {
+    final service=_service!;
+    final pending=retry??PendingFile(TransferItem.pending('local-${DateTime.now().microsecondsSinceEpoch}-${_pendingCounter++}',a.name,await a.file.length()),a.file.path);
+    if(!mounted)return;
+    setState(()=>_pending[pending.item.id]=pending);
+    _fileProgress(pending.item.id,'准备文件',0,pending.item.size);
+    try{
+      final sent=await service.sendFile(a.file,a.name,(count,total)=>_fileProgress(pending.item.id,count==total?'等待校验':'发送中',count,total));
+      if(mounted)setState((){_pending.remove(pending.item.id);_progressById.remove(pending.item.id);_items=[sent,..._items.where((x)=>x.id!=sent.id)];});
+      _fileProgress(sent.id,'已发送',sent.size,sent.size,complete:true);
+      if(!mounted)return;
+      final thumb=await MediaPreview.generate(a.file,a.name);
+      if(thumb!=null){try{await service.sendPreview(sent,thumb.bytes,thumb.duration);}catch(_){}}
+    }catch(_){_fileProgress(pending.item.id,'发送失败 · 点击重试',0,pending.item.size,failed:true);rethrow;}
+  }
+  Future<void> _retry(PendingFile p)=>_task(()=>_sendOne(OutgoingAttachment(File(p.path),p.item.name),retry:p));
   Future<void> _sendText() async {
     _inputFocus.unfocus();
     await _task(() async {
@@ -367,17 +550,24 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
 
   Future<void> _restoreFavorites() async {
     try {
-      final saved=await _storage.read(key:'favorites-v1');
-      if(saved!=null&&mounted)setState(()=>_favorites.addAll((jsonDecode(saved) as List).whereType<String>()));
+      var saved=await _storage.read(key:'favorites-v2-${widget.record.id}');
+      if(saved==null){
+        final legacy=await _storage.read(key:'pairing');
+        if(legacy!=null&&Pairing.parse(legacy).pin==widget.record.id){
+          saved=await _storage.read(key:'favorites-v1');
+          if(saved!=null)await _storage.write(key:'favorites-v2-${widget.record.id}',value:saved);
+        }
+      }
+      if(saved!=null&&mounted)setState(()=>_favorites.addAll((jsonDecode(saved!) as List).whereType<String>()));
     }catch(_){}
   }
   Future<void> _toggleFavorite(TransferItem item) async {
     setState((){if(!_favorites.add(item.id))_favorites.remove(item.id);});
-    try{await _storage.write(key:'favorites-v1',value:jsonEncode(_favorites.toList()));}catch(_){}
+    try{await _storage.write(key:'favorites-v2-${widget.record.id}',value:jsonEncode(_favorites.toList()));}catch(_){}
   }
   Future<Uint8List?>? _preview(TransferItem item) {
     final hash=item.previewSha256;
-    if(hash==null||_service==null)return null;
+    if(!widget.active||hash==null||_service==null)return null;
     final key='${item.id}:$hash';
     if(_previewCache.length>200)_previewCache.clear();
     return _previewCache.putIfAbsent(key,() async {
@@ -388,16 +578,7 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
   }
   Future<void> _sendAttachments(List<OutgoingAttachment> picked) async {
     if(picked.isEmpty)return;
-    await _task(() async {
-      for(final a in picked) {
-        final service=_service!;
-        final item=await service.sendFile(a.file,a.name,_showProgress);
-        final thumb=await MediaPreview.generate(a.file,a.name);
-        if(thumb!=null) {
-          try {await service.sendPreview(item,thumb.bytes,thumb.duration);} catch(_) { /* Original file still delivered. */ }
-        }
-      }
-    });
+    await _task(() async {for(final a in picked){await _sendOne(a);}});
   }
   Future<void> _pickAttachments(AttachmentSource source) async {
     try { final items=await _attachments.pick(source); if(mounted)await _sendAttachments(items); }
@@ -456,7 +637,7 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
           ]))));
           if(chosen!=null&&mounted) {
             if(chosen.kind!='file'){await _task(()=>_service!.sendText(chosen.text));}
-            else {await _task(() async{final f=await _service!.receiveFile(chosen,_showProgress);final result=await _service!.sendFile(f,chosen.name,_showProgress);final thumbnail=await _service!.receivePreview(chosen);if(thumbnail!=null)await _service!.sendPreview(result,thumbnail,chosen.durationSeconds);});}
+            else {await _task(() async{final f=await _receive(chosen);await _sendOne(OutgoingAttachment(f,chosen.name));});}
           }break;
       }
     }catch(e){if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(_friendlyError(e))));}
@@ -473,8 +654,8 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
     if(action=='save')await _openFile(item,saveOnly:true);
   }
   Future<void> _openFile(TransferItem item,{bool saveOnly=false}) => _task(() async {
-    final file = await _service!.receiveFile(item, _showProgress);
-    if (!mounted) return;
+    final file = await _receive(item);
+    if (!mounted||!widget.active) return;
     final kind=MediaPreview.kind(item.name);
     if(!saveOnly&&(kind==ChatMediaKind.image||kind==ChatMediaKind.video||kind==ChatMediaKind.audio)){
       await Navigator.of(context).push(MaterialPageRoute(builder:(_)=>MediaViewer(file:file,name:item.name,kind:kind)));
@@ -513,69 +694,30 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
   }
 
   @override
-  Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(
-      backgroundColor: const Color(0xFF173B68), foregroundColor: Colors.white,
-      title: const Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Text('LinkBridge', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 23)),
-        Text('手机 ↔ 电脑', style: TextStyle(fontSize: 12, color: Color(0xFFC3D9F4))),
-      ]),
-      actions: [
-        IconButton(onPressed: _busy ? null : _scan, icon: const Icon(Icons.qr_code_scanner), tooltip: '扫码连接'),
-        IconButton(onPressed: () => _refresh(forceHealth: true), icon: const Icon(Icons.refresh), tooltip: '刷新'),
-        IconButton(onPressed: _checkingUpdate ? null : () => _checkUpdate(true), icon: Icon(_availableUpdate == null ? Icons.system_update_alt : Icons.new_releases), tooltip: '检查更新'),
-      ],
-    ),
-    body: SafeArea(child: Column(children: [
-      if(!_connected) Padding(padding: const EdgeInsets.fromLTRB(16, 16, 16, 8), child: Card(
-        elevation: 0, margin: EdgeInsets.zero, color: Colors.white,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-        child: Padding(padding: const EdgeInsets.all(18), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Row(children: [
-            Container(padding: const EdgeInsets.all(12), decoration: BoxDecoration(color: const Color(0xFFE5EEFF), borderRadius: BorderRadius.circular(14)),
-              child: Icon(_connected ? Icons.devices : Icons.link_off, color: const Color(0xFF2766D2))),
-            const SizedBox(width: 12),
-            Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Text(_status, style: const TextStyle(fontSize: 17, fontWeight: FontWeight.bold)),
-              const SizedBox(height: 3),
-              Text(_connected ? '$_route · HTTPS 加密' : _remembered != null ? '已记住电脑，在线后自动连接' : '扫码即可建立安全连接', style: const TextStyle(fontSize: 12, color: Color(0xFF64748B))),
-            ])),
-            Container(width: 9, height: 9, decoration: BoxDecoration(color: _connected ? const Color(0xFF22A06B) : const Color(0xFFFFAE48), shape: BoxShape.circle)),
-          ]),
-          if (_remembered != null) Padding(padding: const EdgeInsets.only(top: 8), child: Text(_remoteHint, style: const TextStyle(fontSize: 11, color: Color(0xFF64748B)))),
-          if (_connectionError != null) Padding(padding: const EdgeInsets.only(top: 12), child: Text(_connectionError!, style: const TextStyle(color: Color(0xFFB33A39), fontSize: 12))),
-          const SizedBox(height: 14),
-          Row(children: [
-            Expanded(child: FilledButton.icon(onPressed: _busy ? null : _scan, icon: const Icon(Icons.qr_code_scanner), label: const Text('扫码连接'))),
-            const SizedBox(width: 10),
-            OutlinedButton(onPressed: _busy ? null : _pair, child: const Text('手动配对')),
-          ]),
-        ])),
-      )),
-      if (_updateProgress != null) Padding(padding: const EdgeInsets.fromLTRB(16, 4, 16, 6), child: Column(children: [
-        Text('正在下载新版 ${(_updateProgress! * 100).toStringAsFixed(0)}%'),
-        LinearProgressIndicator(value: _updateProgress),
-      ])),
-      if (_availableUpdate != null && _updateProgress == null) TextButton.icon(onPressed: _checkingUpdate ? null : () => _checkUpdate(true), icon: const Icon(Icons.system_update_alt), label: Text('发现新版本 ${_availableUpdate!.version} · 下载新版')),
-      if (_busy || _connecting) LinearProgressIndicator(value: _progress),
-      if(_connected) Container(color:Colors.white,padding:const EdgeInsets.symmetric(horizontal:16,vertical:7),child:Row(children:[
-        const Icon(Icons.circle,size:8,color:Color(0xFF23A36D)),const SizedBox(width:7),
-        Expanded(child:Text('$_deviceName · $_route · 已加密',style:const TextStyle(fontSize:12,color:Color(0xFF626262)),overflow:TextOverflow.ellipsis)),
-        TextButton(onPressed:_busy?null:_pair,child:const Text('配对设置',style:TextStyle(fontSize:12)))
-      ])),
-      Expanded(child: Container(color: const Color(0xFFECECEC),child:_items.isEmpty
+  Widget build(BuildContext context) {
+    final visibleItems=[..._pending.values.map((p)=>p.item),..._items]..sort((a,b)=>b.time.compareTo(a.time));
+    return Scaffold(
+    appBar: AppBar(backgroundColor:const Color(0xFF173B68),foregroundColor:Colors.white,
+      leading:IconButton(onPressed:widget.onBack,icon:const Icon(Icons.arrow_back),tooltip:'返回电脑列表'),
+      title:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[
+        Text(widget.record.displayName,maxLines:1,overflow:TextOverflow.ellipsis,style:const TextStyle(fontWeight:FontWeight.bold,fontSize:19)),
+        Text(_connected?'在线 · $_route':'未连接 · 自动重试',style:const TextStyle(fontSize:12,color:Color(0xFFC3D9F4)))
+      ]),actions:[IconButton(onPressed:()=>_refresh(forceHealth:true),icon:const Icon(Icons.refresh),tooltip:'重新连接')]),
+    body: SafeArea(child:Column(children:[
+      if(!_connected)Container(color:const Color(0xFFFFF4DB),width:double.infinity,padding:const EdgeInsets.all(10),child:Text(_connecting?'正在连接电脑…':_connectionError??'已记住这台电脑，电脑在线后将自动连接。',style:const TextStyle(fontSize:12))),
+      Expanded(child: Container(color: const Color(0xFFECECEC),child:visibleItems.isEmpty
         ? Center(child:Column(mainAxisSize:MainAxisSize.min,children:[
           Icon(Icons.swap_horiz_rounded,size:42,color:Colors.grey.shade500),const SizedBox(height:12),
           Text(_connected?'还没有传输记录':'连接后开始互传',style:const TextStyle(color:Color(0xFF777777))),
         ]))
         : ListView.builder(reverse:true,keyboardDismissBehavior:ScrollViewKeyboardDismissBehavior.onDrag,
-            padding:const EdgeInsets.fromLTRB(12,8,12,10),itemCount:_items.length,itemBuilder:(context,index){
-              final x=_items[index];
-              final stamp=index==_items.length-1||x.time.difference(_items[index+1].time).abs()>const Duration(minutes:5);
+            padding:const EdgeInsets.fromLTRB(12,8,12,10),itemCount:visibleItems.length,itemBuilder:(context,index){
+              final x=visibleItems[index];
+              final stamp=index==visibleItems.length-1||x.time.difference(visibleItems[index+1].time).abs()>const Duration(minutes:5);
               final t=x.time.toLocal();
               return Column(children:[
                 if(stamp)Padding(padding:const EdgeInsets.symmetric(vertical:9),child:Text('${t.month}/${t.day}  ${t.hour.toString().padLeft(2,'0')}:${t.minute.toString().padLeft(2,'0')}',style:const TextStyle(color:Color(0xFF929292),fontSize:11))),
-                ChatMessage(key:ValueKey(x.id),item:x,preview:_preview(x),favorite:_favorites.contains(x.id),onOpen:()=>_openFile(x),onMenu:()=>_messageMenu(x))
+                ChatMessage(key:ValueKey(x.id),item:x,preview:_preview(x),favorite:_favorites.contains(x.id),progress:_progressById[x.id],onOpen:(){final pending=_pending[x.id];if(pending!=null){if(_progressById[x.id]?.failed==true)unawaited(_retry(pending));}else if(!_busy)unawaited(_openFile(x));},onMenu:(){if(!_pending.containsKey(x.id)&&!_busy)unawaited(_messageMenu(x));})
               ]);
             }))),
       Container(color:const Color(0xFFF5F5F5),padding:const EdgeInsets.symmetric(horizontal:8,vertical:8),child:Row(crossAxisAlignment:CrossAxisAlignment.end,children:[
@@ -593,4 +735,5 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
       ]))
     ])),
   );
+  }
 }

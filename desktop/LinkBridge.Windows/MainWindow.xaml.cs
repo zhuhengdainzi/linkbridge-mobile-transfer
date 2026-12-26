@@ -172,17 +172,23 @@ public partial class MainWindow : Window
         var scroll = FindDescendant<ScrollViewer>(History);
         bool follow = rows.Count == 0 || scroll is null ||
             scroll.VerticalOffset >= scroll.ScrollableHeight - 1;
-        var latest = service.Store.List().OrderBy(x => x.Time)
-            .ThenBy(x => x.Id).ToArray();
-        var ids = latest.Select(x => x.Id).ToHashSet();
+        var latest = service.Store.DisplayList().OrderBy(x => x.Item.Time)
+            .ThenBy(x => x.Item.Id).ToArray();
+        var ids = latest.Select(x => x.Item.Id).ToHashSet();
         for (int i = rows.Count - 1; i >= 0; i--)
             if (!ids.Contains(rows[i].Item.Id)) rows.RemoveAt(i);
         var known = rows.Select(x => x.Item.Id).ToHashSet();
         for (int i = 0; i < latest.Length; i++)
         {
-            if (known.Add(latest[i].Id)) rows.Insert(i, MakeRow(latest[i]));
-            else if (i < rows.Count && rows[i].Item.Id == latest[i].Id && rows[i].Item.PreviewSha256 != latest[i].PreviewSha256)
-                rows[i] = MakeRow(latest[i]);
+            var next=latest[i];
+            if (known.Add(next.Item.Id)) rows.Insert(i, MakeRow(next.Item,next.Progress,next.Pending));
+            else if (i < rows.Count && rows[i].Item.Id == next.Item.Id)
+            {
+                var old=rows[i];
+                if(old.Item.PreviewSha256!=next.Item.PreviewSha256 || old.IsPending!=next.Pending || old.Item!=next.Item)
+                    rows[i]=MakeRow(next.Item,next.Progress,next.Pending);
+                else old.UpdateProgress(next.Progress);
+            }
         }
         if (follow && rows.Count > 0) History.ScrollIntoView(rows[^1]);
     }
@@ -276,14 +282,14 @@ public partial class MainWindow : Window
         try { if (service is null) return; service.Store.AddText(MessageInput.Text, "pc"); MessageInput.Clear(); }
         catch (Exception e) { MessageBox.Show(e.Message); }
     }
-    private Row MakeRow(TransferItem item)
+    private Row MakeRow(TransferItem item, TransferProgress? progress=null, bool pending=false)
     {
         BitmapSource? image = null;
-        if (service is not null && item.Kind=="file") {
+        if (!pending && service is not null && item.Kind=="file") {
             if (item.PreviewSha256 is not null) image=MediaPreviewService.ReadImage(service.Store.PreviewPath(item));
             else if (TransferStore.MediaKind(item.Name)=="image") image=MediaPreviewService.ReadImage(service.Store.FilePath(item));
         }
-        return new Row(item,image);
+        return new Row(item,image,progress,pending);
     }
     private async Task AddFile(string sourcePath,string name)
     {
@@ -364,7 +370,7 @@ public partial class MainWindow : Window
     }
     private async void OpenMedia(object sender,RoutedEventArgs args)
     {
-        if(service is null||sender is not FrameworkElement{DataContext:Row row}||!row.IsFile)return;
+        if(service is null||sender is not FrameworkElement{DataContext:Row row}||!row.IsFile||row.IsPending)return;
         try{
             var item=row.Item;var path=service.Store.FilePath(item);var kind=TransferStore.MediaKind(item.Name);
             if(kind is "image" or "video" or "audio"){await MediaPreviewService.ShowAsync(this,path,item);return;}
@@ -384,7 +390,7 @@ public partial class MainWindow : Window
     }
     private void SaveFile(object sender, RoutedEventArgs args)
     {
-        if (service is null || sender is not FrameworkElement { DataContext: Row row } || !row.IsFile) return;
+        if (service is null || sender is not FrameworkElement { DataContext: Row row } || !row.IsFile || row.IsPending) return;
         var dialog = new SaveFileDialog { FileName = row.Item.Name }; if (dialog.ShowDialog() != true) return;
         try { File.Copy(service.Store.FilePath(row.Item), dialog.FileName, true); StatusText.Text="已保存文件"; } catch(Exception e) { MessageBox.Show(e.Message); }
     }
@@ -406,8 +412,24 @@ public partial class MainWindow : Window
         catch (Exception e) { if (pendingUpdate is not null) MessageBox.Show(this, "新版不能自动启动。请手动运行：" + pendingUpdate + "\n" + e.Message); }
         finally { closed = true; Close(); }
     }
-    public sealed record Row(TransferItem Item, BitmapSource? Preview = null)
+    public sealed class Row : INotifyPropertyChanged
     {
+        public Row(TransferItem item, BitmapSource? preview=null, TransferProgress? progress=null, bool pending=false)
+        {Item=item;Preview=preview;State=progress;IsPending=pending;}
+        public TransferItem Item {get;}
+        public BitmapSource? Preview {get;}
+        public bool IsPending {get;}
+        public TransferProgress? State {get;private set;}
+        public bool HasProgress=>State is not null;
+        public double ProgressValue=>State?.Percent??0;
+        public string ProgressLabel=>State is null?"":State.Label+(State.Active?$" {State.Percent:F0}%":"");
+        public event PropertyChangedEventHandler? PropertyChanged;
+        public void UpdateProgress(TransferProgress? next)
+        {
+            if(State==next)return;State=next;
+            foreach(var property in new[]{nameof(HasProgress),nameof(ProgressValue),nameof(ProgressLabel)})
+                PropertyChanged?.Invoke(this,new PropertyChangedEventArgs(property));
+        }
         public bool IsOutgoing=>Item.Direction=="pc";
         public bool IsFile=>Item.Kind=="file";
         public string MediaKind=>TransferStore.MediaKind(Item.Name);

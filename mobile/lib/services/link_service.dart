@@ -14,6 +14,10 @@ class TransferItem {
   final DateTime time;
   final String? previewSha256;
   final int? durationSeconds;
+  TransferItem.pending(this.id,this.name,this.size)
+      : kind='file',direction='phone',text='',sha256='',time=DateTime.now(),
+        previewSha256=null,durationSeconds=null;
+  Map<String,dynamic> toJson()=>{'id':id,'kind':kind,'direction':direction,'text':text,'name':name,'sha256':sha256,'size':size,'time':time.toIso8601String(),'previewSha256':previewSha256,'durationSeconds':durationSeconds};
   TransferItem.fromJson(Map<String, dynamic> j)
       : id = j['id'] as String,
         kind = j['kind'] as String,
@@ -138,6 +142,16 @@ class LinkService {
     return bytes;
   }
 
+  Future<void> _confirmReceived(TransferItem item) async {
+    if(item.direction!='pc')return;
+    try {
+      final req=await _request('POST','/api/items/${item.id}/received');
+      req.headers.set('X-File-Sha256',item.sha256);
+      req.contentLength=0;
+      await _json(req);
+    }catch(_){/* Old hosts and interrupted receipts do not invalidate verified files. */}
+  }
+
   Future<File> receiveFile(TransferItem item, Progress progress, {Directory? baseDirectory}) async {
     if (item.kind != 'file' || item.size < 0 || item.size > maxBytes ||
         !RegExp(r'^[0-9a-f]{32}$').hasMatch(item.id)) {
@@ -146,12 +160,12 @@ class LinkService {
     final safe = item.name.replaceAll(RegExp(r'[\\/:*?"<>|\x00-\x1f]'), '_').trim();
     if (safe.isEmpty || safe == '.' || safe == '..') throw const FormatException('文件名无效');
     final base = baseDirectory ?? await getApplicationDocumentsDirectory();
-    final dir = Directory('${base.path}/LinkBridge/${item.id}');
+    final dir = Directory('${base.path}/LinkBridge/${pairing.pin}/${item.id}');
     await dir.create(recursive: true);
     final target = File('${dir.path}/$safe');
     if (await target.exists() && await target.length() == item.size &&
         (await sha256.bind(target.openRead()).first).toString() == item.sha256.toLowerCase()) {
-      progress(item.size, item.size); return target;
+      progress(item.size, item.size); await _confirmReceived(item); return target;
     }
     final temp = File('${target.path}.part');
     final request = await _request('GET', '/api/files/${item.id}');
@@ -179,7 +193,7 @@ class LinkService {
         throw const FormatException('文件完整性校验失败');
       }
       if (await target.exists()) await target.delete();
-      return await temp.rename(target.path);
+      final result=await temp.rename(target.path); await _confirmReceived(item); return result;
     } finally {
       if (await temp.exists()) await temp.delete();
     }

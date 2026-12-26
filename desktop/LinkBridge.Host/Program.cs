@@ -50,6 +50,32 @@ if (args.Length == 1 && args[0] == "--test-update-download")
     finally { if (Directory.Exists(temp)) Directory.Delete(temp, true); }
     return;
 }
+if (args.Length==1 && args[0]=="--test-transfer-progress")
+{
+    var dir=Path.Combine(Path.GetTempPath(),"lb-progress-"+Guid.NewGuid().ToString("N"));
+    try
+    {
+        var store=new TransferStore(dir);
+        var observed=new List<(TransferItem Item,TransferProgress? Progress,bool Pending)>();
+        store.Changed+=()=>observed.AddRange(store.DisplayList());
+        byte[] bytes = new byte[256*1024];
+        var item=await store.AddFileAsync("a.bin",new MemoryStream(bytes),"phone",bytes.Length,null,CancellationToken.None);
+        if (!observed.Any(x=>x.Pending&&x.Progress is {Active:true,Transferred:>0}) ||
+            store.DisplayList().Single().Progress is not {Label:"已接收",Active:false} ||
+            store.DisplayList().Any(x=>x.Pending))
+            throw new Exception("Progress and final receipt transitions failed");
+        try {await store.AddFileAsync("bad.bin",new MemoryStream(bytes),"phone",bytes.Length,new string('0',64),CancellationToken.None);throw new Exception("Bad hash was accepted");}
+        catch(ArgumentException){}
+        if (store.DisplayList().Any(x=>x.Pending)||store.List().Length!=1)throw new Exception("Failed transfer leaked pending file");
+        int steps=0;bool done=false;
+        await using var stream=new ProgressReadStream(new MemoryStream(bytes),_=>steps++,success=>done=success);
+        await stream.CopyToAsync(Stream.Null);stream.Complete(true);
+        if(steps<2||!done)throw new Exception("Download progress missing");
+        Console.WriteLine("PASS: per-card pending upload progress, verified commit, failed cleanup, HTTP stream progress.");
+    }
+    finally{Directory.Delete(dir,true);}
+    return;
+}
 string path = args.Length > 0 ? args[0] : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LinkBridge");
 int port = args.Length > 1 ? int.Parse(args[1]) : 17443;
 await using var service = new LinkService(path, port);

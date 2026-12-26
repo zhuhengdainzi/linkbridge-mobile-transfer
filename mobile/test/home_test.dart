@@ -1,36 +1,80 @@
+import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:linkbridge/main.dart';
+import 'package:linkbridge/services/device_directory.dart';
+import 'package:linkbridge/services/pairing.dart';
+import 'package:linkbridge/services/link_service.dart';
+import 'package:linkbridge/services/transfer_progress.dart';
+import 'package:linkbridge/widgets/chat_message.dart';
+
+String link(String a,String b,String host)=>'linkbridge://$host:17443?pin=${a*64}&key=${b*64}';
+final a=SavedComputer(Pairing.parse(link('a','b','192.168.1.10')),'办公室电脑');
+final b=SavedComputer(Pairing.parse(link('c','d','192.168.1.11')),'家里电脑');
 
 void main() {
-  testWidgets('home exposes scan and manual pairing', (tester) async {
-    await tester.pumpWidget(const LinkBridgeApp(autoCheckUpdates: false));
-    await tester.pump();
-    expect(find.text('扫码连接'), findsOneWidget);
-    expect(find.text('手动配对'), findsOneWidget);
-    expect(find.text('连接后开始互传'), findsOneWidget);
-    expect(find.byTooltip('检查更新'), findsOneWidget);
+  TestWidgetsFlutterBinding.ensureInitialized();
+  test('legacy pairing migrates; duplicate computer uses pinned identity; next restart restores both',()async{
+    FlutterSecureStorage.setMockInitialValues({'pairing':a.pairing.encoded});
+    final directory=DeviceDirectory();
+    final migrated=await directory.load();
+    expect(migrated.single.id,a.id);
+    await directory.save([a,b]);
+    final restored=await directory.load();
+    expect(restored.map((p)=>p.id),[a.id,b.id]);
+    expect(restored.map((p)=>p.displayName),['办公室电脑','家里电脑']);
+    expect(a.id,a.updated(a.pairing.withHost('192.168.2.9'),a.name).id);
+  });
+
+  testWidgets('directory exposes scan and manual pairing', (tester) async {
+    FlutterSecureStorage.setMockInitialValues({});
+    await tester.pumpWidget(const LinkBridgeApp(autoCheckUpdates:false,autoConnect:false));
+    await tester.pumpAndSettle();
+    expect(find.text('扫码添加电脑'),findsOneWidget);
+    expect(find.text('手动配对'),findsOneWidget);
+    expect(find.text('还没有配对电脑'),findsOneWidget);
+    expect(find.byTooltip('检查更新'),findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  testWidgets('tap outside message input hides keyboard, plus panel has eight useful actions', (tester) async {
-    await tester.pumpWidget(const LinkBridgeApp(autoCheckUpdates: false));
-    await tester.pump();
-    final field = find.byType(TextField);
-    await tester.tap(field);
-    await tester.pump();
-    expect(tester.widget<TextField>(field).focusNode!.hasFocus, isTrue);
-    await tester.tap(find.text('连接后开始互传'));
-    await tester.pump();
-    expect(tester.widget<TextField>(field).focusNode!.hasFocus, isFalse);
-    await tester.enterText(field,'测试文字'); await tester.pump();
-    expect(find.byTooltip('发送文本'), findsOneWidget);
-    await tester.enterText(field,''); await tester.pump();
-    await tester.tap(find.byTooltip('添加附件'));
+  testWidgets('select two computers, independent drafts and preserved chat controls', (tester) async {
+    FlutterSecureStorage.setMockInitialValues({DeviceDirectory.key:jsonEncode([a.toJson(),b.toJson()])});
+    await tester.pumpWidget(const LinkBridgeApp(autoCheckUpdates:false,autoConnect:false));
     await tester.pumpAndSettle();
-    for(final label in ['照片','拍摄','位置','收藏','个人名片','文件','音乐','语音']) {
+    expect(find.text('办公室电脑'),findsOneWidget);
+    expect(find.text('家里电脑'),findsOneWidget);
+    await tester.tap(find.text('办公室电脑'));await tester.pumpAndSettle();
+    expect(find.byTooltip('返回电脑列表'),findsOneWidget);
+    final field=find.byType(TextField);
+    await tester.tap(field);await tester.pump();
+    expect(tester.widget<TextField>(field).focusNode!.hasFocus,isTrue);
+    await tester.tap(find.text('连接后开始互传'));await tester.pump();
+    expect(tester.widget<TextField>(field).focusNode!.hasFocus,isFalse);
+    await tester.enterText(field,'给办公室');await tester.pump();
+    expect(find.byTooltip('发送文本'),findsOneWidget);
+    await tester.tap(find.byTooltip('返回电脑列表'));await tester.pumpAndSettle();
+    await tester.tap(find.text('家里电脑'));await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(field).controller!.text,isEmpty);
+    await tester.tap(find.byTooltip('添加附件'));await tester.pumpAndSettle();
+    for(final label in ['照片','拍摄','位置','收藏','个人名片','文件','音乐','语音']){
       expect(find.text(label),findsOneWidget);
     }
+    await tester.tap(find.byTooltip('返回电脑列表'));await tester.pumpAndSettle();
+    await tester.tap(find.text('办公室电脑'));await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(field).controller!.text,'给办公室');
     await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('file card has its own determinate transfer progress and failure state',(tester)async{
+    final item=TransferItem.pending('local-test','data.bin',1000);
+    Widget build(FileTransferProgress p)=>MaterialApp(home:Scaffold(body:ChatMessage(item:item,onOpen:(){},onMenu:(){},progress:p)));
+    await tester.pumpWidget(build(const FileTransferProgress('发送中',400,1000)));
+    expect(find.text('data.bin'),findsOneWidget);
+    expect(find.text('发送中 40%'),findsOneWidget);
+    expect(tester.widget<LinearProgressIndicator>(find.byType(LinearProgressIndicator)).value,.4);
+    await tester.pumpWidget(build(const FileTransferProgress('发送失败 · 点击重试',0,1000,failed:true)));
+    expect(find.textContaining('发送失败'),findsOneWidget);
+    expect(find.byType(LinearProgressIndicator),findsNothing);
   });
 }

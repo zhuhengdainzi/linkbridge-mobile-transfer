@@ -72,3 +72,9 @@ Windows 传输记录改为微信式聊天气泡，电脑发出消息右侧浅绿
 - 输入栏旁的加号展开照片、拍摄、位置、收藏、名片、文件、音乐、语音；手机可拍照/录像、前台录音、明确确认后分享定位、填写独立名片，桌面可导入相机文件、选择音频、填写位置和名片。不读取通讯录或后台位置。
 - 照片和视频由发送端生成有尺寸/字节上限的缩略图，使用原有加密传输通道，接收列表只获取小预览；视频卡片叠加播放和时长，点击先校验下载再在应用内播放，支持可用的系统解码器；图片可放大查看、文件可另存。旧版兼容保存原文件。
 - 本地收藏可重发；音乐和语音为用户自选或录制的文件，不引入网络音乐内容。保留 0.3.6 内置中转及配对。
+
+### 0.3.8 multi-computer conversations
+- The mobile device directory remembers each pinned PC separately (including migration of the existing one-PC credential). Tap a PC to open its own chat; switch while that PC transfers, with isolated connection, draft, favorites, history and downloaded files.
+- Foreground mobile sessions reconnect automatically. The selected conversation polls every 3 seconds; inactive remembered PCs every 15 seconds. Newly arriving PC files are fetched into the private per-device app cache; historical files are downloaded by tapping their card. OS suspension of the app is not an always-on push service.
+- Upload/download status is shown inside the specific file card, with bytes, percentage, completion and retry on failure. Windows tracks pending imports/receives and outgoing stream bytes; it marks verified mobile receipt only after the authenticated digest acknowledgement. Original file bytes and thumbnail hashes are still verified.
+- Pairing remains per-PC; no additional public service, paid plan or public endpoint is required. Free relay quota and existing device activation limits apply.

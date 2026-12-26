@@ -12,6 +12,8 @@ public sealed class TransferStore
     private readonly string root;
     private readonly object gate = new();
     private readonly List<TransferItem> items = new();
+    private readonly Dictionary<string, TransferItem> pending = new();
+    private readonly Dictionary<string, TransferProgress> progress = new();
     public event Action? Changed;
     public string DirectoryPath => root;
     public TransferStore(string path)
@@ -25,6 +27,22 @@ public sealed class TransferStore
         }
     }
     public TransferItem[] List() { lock (gate) return items.OrderByDescending(x => x.Time).Take(500).ToArray(); }
+    public (TransferItem Item, TransferProgress? Progress, bool Pending)[] DisplayList()
+    {
+        lock (gate) return items.Concat(pending.Values).OrderByDescending(x => x.Time).Take(500)
+          .Select(x => (x, progress.GetValueOrDefault(x.Id), pending.ContainsKey(x.Id))).ToArray();
+    }
+    public void Report(string id, string label, long transferred, long total, bool active, bool failed = false)
+    {
+        lock (gate)
+        {
+            var next = new TransferProgress(label, transferred, total, active, failed);
+            if (progress.TryGetValue(id, out var previous) && previous.Active == active && previous.Label == label &&
+                previous.Failed == failed && total > 0 && Math.Abs(transferred - previous.Transferred) < Math.Max(65536, total / 100) && transferred != total) return;
+            progress[id] = next;
+        }
+        Changed?.Invoke();
+    }
     public TransferItem? Find(string id) { lock (gate) return items.FirstOrDefault(x => x.Id == id); }
     public string FilePath(TransferItem item) => Path.Combine(root, item.Id + ".bin");
     public string PreviewPath(TransferItem item) => Path.Combine(root, item.Id + ".preview");
@@ -71,7 +89,7 @@ public sealed class TransferStore
         string final = Path.Combine(root, item.Id + ".json");
         File.WriteAllText(final + ".tmp", JsonSerializer.Serialize(item, Json));
         File.Move(final + ".tmp", final);
-        lock (gate) items.Add(item);
+        lock (gate) { items.Add(item); pending.Remove(item.Id); }
         Changed?.Invoke(); return item;
     }
     public TransferItem AddText(string text, string direction)
@@ -87,6 +105,9 @@ public sealed class TransferStore
         if (string.IsNullOrWhiteSpace(name) || name.Length > 240 || name.Any(char.IsControl)) throw new ArgumentException("Invalid filename");
         var id = Guid.NewGuid().ToString("N"); var temp = Path.Combine(root, id + ".part"); var final = Path.Combine(root, id + ".bin");
         long size = 0; string hash;
+        var started = DateTimeOffset.UtcNow;
+        lock (gate) pending[id] = new(id, "file", direction, "", name, expectedSize ?? 0, "", started);
+        Report(id, direction == "pc" ? "准备文件" : "接收中", 0, expectedSize ?? 0, true);
         try
         {
             using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
@@ -99,15 +120,25 @@ public sealed class TransferStore
                     if (size > MaxFileBytes || (expectedSize.HasValue && size > expectedSize.Value)) throw new ArgumentException("File exceeds declared size");
                     sha.AppendData(buffer, 0, n);
                     await output.WriteAsync(buffer.AsMemory(0, n), cancellation);
+                    Report(id, direction == "pc" ? "准备文件" : "接收中", size, expectedSize ?? 0, true);
                 }
             }
             hash = Convert.ToHexString(sha.GetHashAndReset()).ToLowerInvariant();
             if (expectedSize.HasValue && size != expectedSize.Value) throw new ArgumentException("Incorrect file length");
             if (expectedHash is not null && !string.Equals(hash, expectedHash, StringComparison.OrdinalIgnoreCase)) throw new ArgumentException("SHA256 mismatch");
             File.Move(temp, final);
-            try { return Save(new(id, "file", direction, "", name, size, hash, DateTimeOffset.UtcNow)); }
+            try {
+                var item=Save(new(id, "file", direction, "", name, size, hash, started));
+                Report(id, direction == "pc" ? "等待手机接收" : "已接收", direction == "pc" ? 0 : size, size, false);
+                return item;
+            }
             catch { File.Delete(final); throw; }
         }
-        finally { if (File.Exists(temp)) File.Delete(temp); }
+        finally {
+            if (File.Exists(temp)) File.Delete(temp);
+            bool failed;
+            lock (gate) failed = pending.Remove(id);
+            if (failed) {lock(gate) progress.Remove(id);Changed?.Invoke();}
+        }
     }
 }
