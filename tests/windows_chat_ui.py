@@ -15,7 +15,7 @@ assert not any(button.get("Click") == "CopyText" for button in tree.findall(".//
 assert any(button.get("Click") == "SaveFile" for button in tree.findall(".//w:Button", ns))
 triggers = tree.findall(".//w:DataTemplate.Triggers/w:DataTrigger", ns)
 outgoing = next(t for t in triggers if t.get("Binding") == "{Binding IsOutgoing}")
-assert any(s.get("Property") == "Background" and s.get("Value") == "#A8ED91" for s in outgoing)
+assert any(s.get("Property") == "Background" and s.get("Value") == "#95EC69" for s in outgoing)
 assert any(s.get("Property") == "HorizontalAlignment" and s.get("Value") == "Right" for s in outgoing)
 print("Windows selectable chat and directional bubble structural checks passed.")
 # Original shell palette; only the chat area uses green.
@@ -25,5 +25,10 @@ assert any(b.get("Background") == "#173B68" for b in tree.findall(".//w:Border",
 assert any(b.get("Background") == "#EDF5FF" for b in tree.findall(".//w:Border", ns))
 assert any(b.get("Background") == "#E2ECF7" for b in tree.findall(".//w:Border", ns))
 history = next(b for b in tree.findall(".//w:ListView", ns) if b.get(x+"Name") == "History")
-assert history.get("Background") == "#E8F1E9"
+assert history.get("Background") == "#ECECEC"
 print("Original shell palette and chat-only green palette verified.")
+
+assert any(b.get("Click")=="OpenMedia" for b in tree.findall(".//w:Button",ns))
+assert any(b.get("Click")=="ToggleAttachmentPanel" for b in tree.findall(".//w:Button",ns))
+assert len([b for b in tree.findall(".//w:Button",ns) if b.get("Click")=="AttachmentAction"])==8
+print("Media preview, file cards and attachment panel present.")

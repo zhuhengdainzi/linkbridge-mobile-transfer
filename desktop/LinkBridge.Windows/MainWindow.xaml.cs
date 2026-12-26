@@ -3,6 +3,10 @@ using System.Collections.ObjectModel;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.IO;
+using System.Text;
+using System.Text.Json;
+using System.Globalization;
+using System.Windows.Media.Imaging;
 using System.Windows;
 using Microsoft.Win32;
 using LinkBridge.Core;
@@ -15,6 +19,7 @@ public partial class MainWindow : Window
     private string? pendingUpdate;
     private string startupError = "";
     private readonly ObservableCollection<Row> rows = new();
+    private readonly HashSet<string> favorites = new();
     private readonly System.Windows.Threading.DispatcherTimer remoteStatus = new() { Interval = TimeSpan.FromSeconds(3) };
     public MainWindow()
     {
@@ -43,6 +48,7 @@ public partial class MainWindow : Window
             await candidate.StartAsync(stopping.Token);
             if (closing) { await candidate.DisposeAsync(); return; }
             service = candidate;
+            try { var file = Path.Combine(service.Store.DirectoryPath,"favorites.txt"); if (File.Exists(file)) foreach(var id in File.ReadAllLines(file)) favorites.Add(id); } catch(IOException){}
             if (Uri.TryCreate(RelayHostService.ProductionEndpoint, UriKind.Absolute, out var relayEndpoint))
             {
                 try { if (service.RelayActivated) service.EnableRelay(relayEndpoint); } catch { /* LAN remains available. */ }
@@ -173,7 +179,11 @@ public partial class MainWindow : Window
             if (!ids.Contains(rows[i].Item.Id)) rows.RemoveAt(i);
         var known = rows.Select(x => x.Item.Id).ToHashSet();
         for (int i = 0; i < latest.Length; i++)
-            if (known.Add(latest[i].Id)) rows.Insert(i, new Row(latest[i]));
+        {
+            if (known.Add(latest[i].Id)) rows.Insert(i, MakeRow(latest[i]));
+            else if (i < rows.Count && rows[i].Item.Id == latest[i].Id && rows[i].Item.PreviewSha256 != latest[i].PreviewSha256)
+                rows[i] = MakeRow(latest[i]);
+        }
         if (follow && rows.Count > 0) History.ScrollIntoView(rows[^1]);
     }
     private static T? FindDescendant<T>(DependencyObject parent) where T : DependencyObject
@@ -266,12 +276,111 @@ public partial class MainWindow : Window
         try { if (service is null) return; service.Store.AddText(MessageInput.Text, "pc"); MessageInput.Clear(); }
         catch (Exception e) { MessageBox.Show(e.Message); }
     }
-    private async void SendFile(object sender, RoutedEventArgs args)
+    private Row MakeRow(TransferItem item)
+    {
+        BitmapSource? image = null;
+        if (service is not null && item.Kind=="file") {
+            if (item.PreviewSha256 is not null) image=MediaPreviewService.ReadImage(service.Store.PreviewPath(item));
+            else if (TransferStore.MediaKind(item.Name)=="image") image=MediaPreviewService.ReadImage(service.Store.FilePath(item));
+        }
+        return new Row(item,image);
+    }
+    private async Task AddFile(string sourcePath,string name)
     {
         if (service is null) return;
-        var dialog = new OpenFileDialog(); if (dialog.ShowDialog() != true) return;
-        try { await using var source = File.OpenRead(dialog.FileName); StatusText.Text="正在准备文件…"; await service.Store.AddFileAsync(Path.GetFileName(dialog.FileName), source, "pc", source.Length, null, stopping.Token); StatusText.Text="文件已准备，手机刷新后可下载"; }
-        catch (Exception e) { StatusText.Text="发送失败：" + e.Message; }
+        await using var source=File.OpenRead(sourcePath);StatusText.Text="正在准备文件…";
+        var item=await service.Store.AddFileAsync(name,source,"pc",source.Length,null,stopping.Token);
+        StatusText.Text="文件已准备";
+        try {var preview=await MediaPreviewService.CreateAsync(sourcePath,name);if(preview.HasValue)service.Store.SetPreview(item.Id,preview.Value.Bytes,preview.Value.Duration);}
+        catch { /* Original data remains available. */ }
+    }
+    private async Task PickFiles(string filter, bool camera=false)
+    {
+        if(service is null)return;
+        var dialog=new OpenFileDialog{Filter=filter,Multiselect=true};
+        if(camera){var path=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyPictures),"Camera Roll");if(Directory.Exists(path))dialog.InitialDirectory=path;}
+        if(dialog.ShowDialog()!=true)return;
+        try{foreach(var path in dialog.FileNames)await AddFile(path,Path.GetFileName(path));}
+        catch(Exception e){StatusText.Text="发送失败："+e.Message;}
+    }
+    private async void SendFile(object sender,RoutedEventArgs args)=>await PickFiles("所有文件|*.*");
+    private void ToggleAttachmentPanel(object sender,RoutedEventArgs args)=>AttachmentPanel.Visibility=AttachmentPanel.Visibility==Visibility.Visible?Visibility.Collapsed:Visibility.Visible;
+    private string[]? PromptFields(string title, params string[] labels)
+    {
+        var dialog=new Window{Title=title,Owner=this,Width=390,SizeToContent=SizeToContent.Height,WindowStartupLocation=WindowStartupLocation.CenterOwner,ResizeMode=ResizeMode.NoResize};
+        var panel=new StackPanel{Margin=new Thickness(18)};
+        var fields=new List<TextBox>();
+        foreach(var label in labels){panel.Children.Add(new TextBlock{Text=label,Margin=new Thickness(0,7,0,3)});var box=new TextBox{Padding=new Thickness(7)};fields.Add(box);panel.Children.Add(box);}
+        var send=new Button{Content="发送",IsDefault=true,Padding=new Thickness(10),Margin=new Thickness(0,12,0,0)};
+        send.Click+=(_,_)=>dialog.DialogResult=true;panel.Children.Add(send);dialog.Content=panel;
+        return dialog.ShowDialog()==true?fields.Select(x=>x.Text.Trim()).ToArray():null;
+    }
+    private static string EscapeVCard(string s)=>s.Replace("\\","\\\\").Replace(";","\\;").Replace(",","\\,").Replace("\r\n","\\n").Replace("\n","\\n").Replace("\r","\\n");
+    private async Task SendTextCard(string name,string content)
+    {
+        if(service is null)return;
+        byte[] bytes=Encoding.UTF8.GetBytes(content);
+        await using var input=new MemoryStream(bytes);await service.Store.AddFileAsync(name,input,"pc",bytes.Length,null,stopping.Token);
+    }
+    private async void AttachmentAction(object sender,RoutedEventArgs args)
+    {
+        AttachmentPanel.Visibility=Visibility.Collapsed;
+        if(service is null||sender is not FrameworkElement{Tag:string kind})return;
+        try{
+            switch(kind)
+            {
+                case "photos":await PickFiles("照片与视频|*.jpg;*.jpeg;*.png;*.gif;*.webp;*.bmp;*.heic;*.mp4;*.mov;*.m4v;*.webm|所有文件|*.*");break;
+                case "camera":await PickFiles("相机照片和视频|*.jpg;*.jpeg;*.png;*.mp4;*.mov|所有文件|*.*",true);break;
+                case "music":case "voice":await PickFiles("音频文件|*.mp3;*.aac;*.m4a;*.wav;*.flac;*.ogg|所有文件|*.*");break;
+                case "files":await PickFiles("所有文件|*.*");break;
+                case "location":
+                    var coords=PromptFields("分享位置","纬度（-90 至 90）","经度（-180 至 180）");
+                    if(coords is null)break;
+                    if(!double.TryParse(coords[0],NumberStyles.Float,CultureInfo.InvariantCulture,out var lat)||!double.TryParse(coords[1],NumberStyles.Float,CultureInfo.InvariantCulture,out var lon)||!double.IsFinite(lat)||!double.IsFinite(lon)||Math.Abs(lat)>90||Math.Abs(lon)>180)throw new FormatException("请输入有效坐标");
+                    await SendTextCard("位置.geojson",JsonSerializer.Serialize(new{type="Feature",geometry=new{type="Point",coordinates=new[]{lon,lat}},properties=new{name="分享的位置"}}));break;
+                case "contact":
+                    var card=PromptFields("发送个人名片","姓名","电话","邮箱");
+                    if(card is null)break;
+                    if(string.IsNullOrWhiteSpace(card[0]))throw new FormatException("请输入姓名");
+                    string name=string.Concat(card[0].Select(c=>Path.GetInvalidFileNameChars().Contains(c)?'_':c));
+                    await SendTextCard(name+".vcf","BEGIN:VCARD\r\nVERSION:3.0\r\nFN:"+EscapeVCard(card[0])+"\r\nN:"+EscapeVCard(card[0])+";;;;\r\nTEL;TYPE=CELL:"+EscapeVCard(card[1])+"\r\nEMAIL:"+EscapeVCard(card[2])+"\r\nEND:VCARD\r\n");break;
+                case "favorites":
+                    var list=rows.Where(r=>favorites.Contains(r.Item.Id)).ToArray();
+                    var dlg=new Window{Title="收藏 · 选择重发",Owner=this,Width=420,Height=420,WindowStartupLocation=WindowStartupLocation.CenterOwner};
+                    var stack=new DockPanel{Margin=new Thickness(12)};
+                    var button=new Button{Content="重发选中内容",Padding=new Thickness(10),Margin=new Thickness(0,8,0,0)};
+                    DockPanel.SetDock(button,Dock.Bottom);stack.Children.Add(button);
+                    var box=new ListBox{ItemsSource=list,DisplayMemberPath="Content"};stack.Children.Add(box);
+                    button.Click+=(_,_)=>{if(box.SelectedItem is Row)dlg.DialogResult=true;};
+                    dlg.Content=stack;if(dlg.ShowDialog()==true&&box.SelectedItem is Row row){if(row.IsFile)await AddFile(service.Store.FilePath(row.Item),row.Item.Name);else service.Store.AddText(row.Item.Text,"pc");}break;
+            }
+        }catch(Exception e){StatusText.Text=e.GetBaseException().Message;}
+    }
+    private void ToggleFavorite(object sender,RoutedEventArgs args)
+    {
+        if(service is null||sender is not FrameworkElement{DataContext:Row row})return;
+        bool added=favorites.Add(row.Item.Id);if(!added)favorites.Remove(row.Item.Id);
+        try{File.WriteAllLines(Path.Combine(service.Store.DirectoryPath,"favorites.txt"),favorites);StatusText.Text=added?"已收藏":"已取消收藏";}catch(Exception e){StatusText.Text=e.Message;}
+    }
+    private async void OpenMedia(object sender,RoutedEventArgs args)
+    {
+        if(service is null||sender is not FrameworkElement{DataContext:Row row}||!row.IsFile)return;
+        try{
+            var item=row.Item;var path=service.Store.FilePath(item);var kind=TransferStore.MediaKind(item.Name);
+            if(kind is "image" or "video" or "audio"){await MediaPreviewService.ShowAsync(this,path,item);return;}
+            if(kind=="location"&&item.Size<=4096){
+                using var doc=JsonDocument.Parse(File.ReadAllText(path));
+                var c=doc.RootElement.GetProperty("geometry").GetProperty("coordinates");
+                var lat=c[1].GetDouble();var lon=c[0].GetDouble();
+                if(!double.IsFinite(lat)||!double.IsFinite(lon)||Math.Abs(lat)>90||Math.Abs(lon)>180)throw new FormatException("坐标无效");
+                if(MessageBox.Show(this,$"纬度 {lat:F6}，经度 {lon:F6}。是否在地图中打开？","分享的位置",MessageBoxButton.YesNo)==MessageBoxResult.Yes){
+                    var url="https://maps.google.com/maps?q="+Uri.EscapeDataString(FormattableString.Invariant($"{lat},{lon}"));
+                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(url){UseShellExecute=true});
+                }return;
+            }
+            if(kind=="contact"&&item.Size<=8192){if(MessageBox.Show(this,File.ReadAllText(path)+"\n是否保存名片？","个人名片",MessageBoxButton.YesNo)!=MessageBoxResult.Yes)return;}
+            SaveFile(sender,args);
+        }catch(Exception e){MessageBox.Show(this,"无法预览："+e.GetBaseException().Message);}
     }
     private void SaveFile(object sender, RoutedEventArgs args)
     {
@@ -297,5 +406,18 @@ public partial class MainWindow : Window
         catch (Exception e) { if (pendingUpdate is not null) MessageBox.Show(this, "新版不能自动启动。请手动运行：" + pendingUpdate + "\n" + e.Message); }
         finally { closed = true; Close(); }
     }
-    public sealed record Row(TransferItem Item) { public bool IsOutgoing => Item.Direction == "pc"; public bool IsFile => Item.Kind == "file"; public string Time => Item.Time.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss"); public string Direction=>Item.Direction=="pc"?"电脑":"手机"; public string Kind=>Item.Kind=="file"?"文件":"文字"; public string Content=>Item.Kind=="file"?Item.Name:Item.Text; public string Size=>Item.Kind=="file"?$"{Item.Size:N0} B":""; }
+    public sealed record Row(TransferItem Item, BitmapSource? Preview = null)
+    {
+        public bool IsOutgoing=>Item.Direction=="pc";
+        public bool IsFile=>Item.Kind=="file";
+        public string MediaKind=>TransferStore.MediaKind(Item.Name);
+        public bool IsVisualMedia=>IsFile&&(MediaKind=="image"||MediaKind=="video");
+        public bool IsVideo=>MediaKind=="video";
+        public string Duration=>Item.DurationSeconds is int d?$"{d/60}:{d%60:00}":"";
+        public string Time=>Item.Time.ToLocalTime().ToString("MM-dd HH:mm");
+        public string Direction=>IsOutgoing?"电脑":"手机";
+        public string Content=>IsFile?Item.Name:Item.Text;
+        public string Size=>!IsFile?"":Item.Size<1024?$"{Item.Size} B":Item.Size<1048576?$"{Item.Size/1024.0:F1} KB":$"{Item.Size/1048576.0:F1} MB";
+        public string Icon=>MediaKind switch{"audio"=>"♫","contact"=>"♙","location"=>"⬤","image"=>"▧","video"=>"▶",_=>"▤"};
+    }
 }

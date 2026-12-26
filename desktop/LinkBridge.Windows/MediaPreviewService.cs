@@ -1,0 +1,117 @@
+using System.IO;
+using System.Windows;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using LinkBridge.Core;
+
+namespace LinkBridge.Windows;
+
+/// <summary>Creates bounded derived previews without modifying original media.</summary>
+public static class MediaPreviewService
+{
+    public static BitmapSource? ReadImage(string path, int width = 320)
+    {
+        try
+        {
+            using var stream = File.OpenRead(path);
+            if (stream.Length > 32 * 1024 * 1024) return null;
+            var image = new BitmapImage();
+            image.BeginInit();
+            image.CacheOption = BitmapCacheOption.OnLoad;
+            image.DecodePixelWidth = width;
+            image.StreamSource = stream;
+            image.EndInit(); image.Freeze();
+            return image;
+        }
+        catch { return null; }
+    }
+    private static byte[] Jpeg(BitmapSource source)
+    {
+        var encoder = new JpegBitmapEncoder { QualityLevel = 76 };
+        encoder.Frames.Add(BitmapFrame.Create(source));
+        using var stream = new MemoryStream(); encoder.Save(stream);
+        return stream.ToArray();
+    }
+    public static async Task<(byte[] Bytes, int? Duration)?> CreateAsync(string source, string name)
+    {
+        var kind = TransferStore.MediaKind(name);
+        if (kind == "image")
+        {
+            var img = ReadImage(source);
+            if (img is null) return null;
+            BitmapSource thumbnail=img;
+            if(Math.Max(img.PixelWidth,img.PixelHeight)>320)
+            {
+                var factor=320d/Math.Max(img.PixelWidth,img.PixelHeight);
+                thumbnail=new TransformedBitmap(img,new ScaleTransform(factor,factor));
+            }
+            var bytes = Jpeg(thumbnail);
+            return bytes.Length <= TransferStore.MaxPreviewBytes ? (bytes,null) : null;
+        }
+        if (kind != "video") return null;
+        // MediaPlayer decodes locally, on the WPF dispatcher. Unsupported codecs
+        // must not prevent the original file from being transferred.
+        var player = new MediaPlayer { Volume = 0 };
+        var opened = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        player.MediaOpened += (_,_)=>opened.TrySetResult(true);
+        player.MediaFailed += (_,_)=>opened.TrySetResult(false);
+        try
+        {
+            player.Open(new Uri(source));
+            if (!await opened.Task.WaitAsync(TimeSpan.FromSeconds(5)) || player.NaturalVideoWidth<=0 || player.NaturalVideoHeight<=0) return null;
+            var hold = Math.Min(1d, 320d / Math.Max(player.NaturalVideoWidth, player.NaturalVideoHeight));
+            int width = Math.Max(1,(int)(player.NaturalVideoWidth*hold)),height=Math.Max(1,(int)(player.NaturalVideoHeight*hold));
+            player.Position = TimeSpan.FromMilliseconds(300);player.Play();
+            await Task.Delay(500);player.Pause();
+            var visual=new DrawingVisual();
+            using(var ctx=visual.RenderOpen())ctx.DrawVideo(player,new Rect(0,0,width,height));
+            var bmp=new RenderTargetBitmap(width,height,96,96,PixelFormats.Pbgra32);bmp.Render(visual);
+            var bytes=Jpeg(bmp);
+            int? duration=player.NaturalDuration.HasTimeSpan ? (int)Math.Clamp(player.NaturalDuration.TimeSpan.TotalSeconds,0,86400):null;
+            return bytes.Length<=TransferStore.MaxPreviewBytes ? (bytes,duration):null;
+        }
+        catch {return null;}
+        finally {player.Close();}
+    }
+
+    public static async Task ShowAsync(Window owner,string storedPath,TransferItem item)
+    {
+        var kind=TransferStore.MediaKind(item.Name);
+        var win=new Window{Title=item.Name,Owner=owner,Width=760,Height=560,WindowStartupLocation=WindowStartupLocation.CenterOwner,Background=Brushes.Black};
+        if(kind=="image")
+        {
+            // No app is launched for arbitrary file types. A bounded decoder is used for the image viewer.
+            var img=ReadImage(storedPath,1600);
+            if(img is null){MessageBox.Show(owner,"此图片格式无法预览，请保存原文件。");return;}
+            win.Content=new System.Windows.Controls.ScrollViewer{HorizontalScrollBarVisibility=System.Windows.Controls.ScrollBarVisibility.Auto,VerticalScrollBarVisibility=System.Windows.Controls.ScrollBarVisibility.Auto,
+                Content=new System.Windows.Controls.Image{Source=img,Stretch=Stretch.Uniform}};
+            win.ShowDialog();return;
+        }
+        if(kind is not ("video" or "audio"))return;
+        string directory=Path.Combine(Path.GetTempPath(),"LinkBridge-Media",Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        string media=Path.Combine(directory,"media"+Path.GetExtension(item.Name));
+        var element=new System.Windows.Controls.MediaElement{LoadedBehavior=System.Windows.Controls.MediaState.Manual,UnloadedBehavior=System.Windows.Controls.MediaState.Close,Stretch=Stretch.Uniform};
+        var timer=new System.Windows.Threading.DispatcherTimer{Interval=TimeSpan.FromMilliseconds(350)};
+        try
+        {
+            await Task.Run(()=>File.Copy(storedPath,media));
+            var layout=new System.Windows.Controls.DockPanel();
+            var controls=new System.Windows.Controls.StackPanel{Orientation=System.Windows.Controls.Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Center,Margin=new Thickness(8)};
+            var play=new System.Windows.Controls.Button{Content="播放",Padding=new Thickness(12,6,12,6)};
+            var pause=new System.Windows.Controls.Button{Content="暂停",Padding=new Thickness(12,6,12,6),Margin=new Thickness(8,0,0,0)};
+            var scrub=new System.Windows.Controls.Slider{Width=230,Minimum=0,Maximum=1,Margin=new Thickness(14,0,8,0)};
+            var label=new System.Windows.Controls.TextBlock{Foreground=Brushes.White,VerticalAlignment=VerticalAlignment.Center,Text="0:00",Margin=new Thickness(5)};
+            controls.Children.Add(play);controls.Children.Add(pause);controls.Children.Add(scrub);controls.Children.Add(label);
+            System.Windows.Controls.DockPanel.SetDock(controls,System.Windows.Controls.Dock.Bottom);layout.Children.Add(controls);layout.Children.Add(element);
+            win.Content=layout;play.Click+=(_,_)=>element.Play();pause.Click+=(_,_)=>element.Pause();
+            element.MediaOpened+=(_,_)=>{if(element.NaturalDuration.HasTimeSpan)scrub.Maximum=Math.Max(1,element.NaturalDuration.TimeSpan.TotalSeconds);};
+            element.MediaFailed+=(_,_)=>MessageBox.Show(win,"此电脑缺少对应媒体解码器，请保存原文件后使用其他播放器。");
+            scrub.PreviewMouseLeftButtonUp+=(_,_)=>{try{element.Position=TimeSpan.FromSeconds(scrub.Value);}catch{}};
+            timer.Tick+=(_,_)=>{if(!scrub.IsMouseCaptureWithin){scrub.Value=Math.Min(scrub.Maximum,element.Position.TotalSeconds);label.Text=element.Position.ToString(@"m\:ss");}};
+            win.Loaded+=(_,_)=>{element.Source=new Uri(media);element.Play();timer.Start();};
+            win.ShowDialog();
+        }
+        finally{timer.Stop();element.Close();try{Directory.Delete(directory,true);}catch{}}
+    }
+}

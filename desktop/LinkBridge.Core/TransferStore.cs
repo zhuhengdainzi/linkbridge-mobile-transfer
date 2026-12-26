@@ -3,9 +3,10 @@ using System.Text.Json;
 
 namespace LinkBridge.Core;
 public sealed record TransferItem(string Id, string Kind, string Direction, string Text, string Name,
-    long Size, string Sha256, DateTimeOffset Time);
+    long Size, string Sha256, DateTimeOffset Time, string? PreviewSha256 = null, int? DurationSeconds = null);
 public sealed class TransferStore
 {
+    public const int MaxPreviewBytes = 512 * 1024;
     public const long MaxFileBytes = 512L * 1024 * 1024;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private readonly string root;
@@ -26,6 +27,45 @@ public sealed class TransferStore
     public TransferItem[] List() { lock (gate) return items.OrderByDescending(x => x.Time).Take(500).ToArray(); }
     public TransferItem? Find(string id) { lock (gate) return items.FirstOrDefault(x => x.Id == id); }
     public string FilePath(TransferItem item) => Path.Combine(root, item.Id + ".bin");
+    public string PreviewPath(TransferItem item) => Path.Combine(root, item.Id + ".preview");
+    public static string MediaKind(string name) => Path.GetExtension(name).ToLowerInvariant() switch
+    {
+        ".jpg" or ".jpeg" or ".png" or ".gif" or ".webp" or ".bmp" or ".heic" or ".heif" => "image",
+        ".mp4" or ".mov" or ".m4v" or ".webm" or ".avi" or ".mkv" => "video",
+        ".mp3" or ".m4a" or ".aac" or ".wav" or ".ogg" or ".flac" => "audio",
+        ".vcf" => "contact", ".geojson" => "location", _ => "file"
+    };
+    public TransferItem SetPreview(string id, byte[] bytes, int? durationSeconds)
+    {
+        if (bytes.Length < 8 || bytes.Length > MaxPreviewBytes || id.Length != 32 || !id.All(Uri.IsHexDigit))
+            throw new ArgumentException("Invalid preview");
+        if (!PreviewValidator.IsBoundedImage(bytes)) throw new ArgumentException("Invalid or oversized JPEG/PNG thumbnail");
+        if (durationSeconds is < 0 or > 86400) throw new ArgumentException("Invalid duration");
+        TransferItem updated;
+        lock (gate)
+        {
+            var i = items.FindIndex(x => x.Id == id);
+            if (i < 0 || items[i].Kind != "file" || MediaKind(items[i].Name) is not ("image" or "video"))
+                throw new ArgumentException("Preview target is not a media item");
+            var item = items[i];
+            var final = PreviewPath(item);
+            var hash = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+            updated = item with { PreviewSha256 = hash, DurationSeconds = durationSeconds };
+            var temp = final + ".tmp";
+            var metadata = Path.Combine(root, id + ".json");
+            try {
+                File.WriteAllBytes(temp, bytes); File.Move(temp, final, true);
+                File.WriteAllText(metadata + ".tmp", JsonSerializer.Serialize(updated, Json));
+                File.Move(metadata + ".tmp", metadata, true);
+                items[i] = updated;
+            } finally {
+                if (File.Exists(temp)) File.Delete(temp);
+                if (File.Exists(metadata + ".tmp")) File.Delete(metadata + ".tmp");
+            }
+        }
+        Changed?.Invoke();
+        return updated;
+    }
     private TransferItem Save(TransferItem item)
     {
         string final = Path.Combine(root, item.Id + ".json");

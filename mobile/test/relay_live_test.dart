@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:convert';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:linkbridge/services/connection_router.dart';
 import 'package:linkbridge/services/pairing.dart';
@@ -24,7 +25,13 @@ void main() {
       final file = await File('${dir.path}/phone.bin').writeAsBytes(bytes);
       await peer.service.sendText('mobile-relay');
       await peer.service.sendFile(file,'phone-live.bin',(_, second){});
+      final png=base64Decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVQIHWP4DwABAQEAG7buVgAAAABJRU5ErkJggg==');
+      final photo=await File('${dir.path}/thumb.png').writeAsBytes(png);
+      final media=await peer.service.sendFile(photo,'relay-preview.png',(_,second){});
+      await peer.service.sendPreview(media,png,null);
       final items = await peer.service.items();
+      final mediaItem=items.firstWhere((x)=>x.id==media.id);
+      expect(await peer.service.receivePreview(mediaItem),png);
       expect(items.any((x)=>x.text == 'pc-message'), isTrue);
       expect(items.any((x)=>x.text == 'mobile-relay'),isTrue);
       final incoming = items.firstWhere((x)=>x.name == 'pc.bin');

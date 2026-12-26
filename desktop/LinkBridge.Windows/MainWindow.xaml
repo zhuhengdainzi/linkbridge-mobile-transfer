@@ -10,7 +10,7 @@
   <Grid Margin="24">
     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
     <Border Padding="20,16" Background="#173B68" CornerRadius="15" Margin="0,0,0,18">
-      <DockPanel LastChildFill="True"><Button x:Name="UpdateButton" DockPanel.Dock="Right" Content="检查更新" Click="CheckUpdate" Margin="10,0,0,0" VerticalAlignment="Center"/><Border DockPanel.Dock="Right" CornerRadius="12" Background="#305B8A" Padding="14,8" VerticalAlignment="Center"><TextBlock Text="HTTPS 加密 · v0.3.6" Foreground="#E5F3FF" FontWeight="SemiBold"/></Border>
+      <DockPanel LastChildFill="True"><Button x:Name="UpdateButton" DockPanel.Dock="Right" Content="检查更新" Click="CheckUpdate" Margin="10,0,0,0" VerticalAlignment="Center"/><Border DockPanel.Dock="Right" CornerRadius="12" Background="#305B8A" Padding="14,8" VerticalAlignment="Center"><TextBlock Text="HTTPS 加密 · v0.3.7" Foreground="#E5F3FF" FontWeight="SemiBold"/></Border>
         <StackPanel><TextBlock Text="LinkBridge" FontSize="29" FontWeight="Bold" Foreground="White"/><TextBlock Text="手机 ↔ 电脑  ·  跨设备互传" Foreground="#C3D9F4" FontSize="13" Margin="0,4,0,0"/></StackPanel>
       </DockPanel>
     </Border>
@@ -35,7 +35,7 @@
         <Grid>
           <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
           <StackPanel Margin="0,0,0,12"><TextBlock Text="传输工作台" FontSize="20" FontWeight="Bold"/><TextBlock Text="双向收发文字和文件 · 鼠标选中文字后 Ctrl+C" Foreground="#64748B" Margin="0,5,0,0"/></StackPanel>
-          <ListView x:Name="History" Grid.Row="1" Background="#E8F1E9" BorderThickness="0"
+          <ListView x:Name="History" Grid.Row="1" Background="#ECECEC" BorderThickness="0"
                     ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                     ScrollViewer.VerticalScrollBarVisibility="Auto"
                     VirtualizingPanel.IsVirtualizing="True" VirtualizingPanel.VirtualizationMode="Recycling">
@@ -58,44 +58,79 @@
             <ListView.ItemTemplate>
               <DataTemplate>
                 <Grid Margin="0,2">
-                  <Border x:Name="Bubble" HorizontalAlignment="Left" MaxWidth="390" CornerRadius="12"
-                          Background="White" Padding="12,9" Margin="6,0,54,0">
+                  <Border x:Name="Avatar" Width="36" Height="36" HorizontalAlignment="Left" VerticalAlignment="Top" Background="#DCE8F7" CornerRadius="6" Margin="4,4,0,0">
+                    <TextBlock Text="{Binding Direction}" FontSize="11" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="#315A82"/>
+                  </Border>
+                  <Border x:Name="Bubble" HorizontalAlignment="Left" MaxWidth="370" CornerRadius="7" Background="White" Padding="12,9" Margin="50,0,50,0">
                     <StackPanel>
-                      <TextBlock Text="{Binding Direction}" FontSize="11" Foreground="#586E60"/>
-                      <!-- A read-only TextBox enables native mouse selection, context menu and Ctrl+C.
-                           Keep the actual text, not a clipped or abbreviated TextBlock. -->
+                      <!-- Native read-only TextBox preserves mouse selection, Ctrl+C and right-click copy. -->
                       <TextBox x:Name="MessageText" Text="{Binding Content, Mode=OneWay}" IsReadOnly="True"
                                IsReadOnlyCaretVisible="True" TextWrapping="Wrap" AcceptsReturn="True"
-                               Background="Transparent" BorderThickness="0" Padding="0" Margin="0,5,0,3"
+                               Background="Transparent" BorderThickness="0" Padding="0" Margin="0,3,0,3"
                                Foreground="#152B1C" FontSize="15" MaxHeight="260"
                                VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
                                SelectionBrush="#88BEEB" AutomationProperties.Name="消息文字"/>
-                      <StackPanel x:Name="FileDetails" Visibility="Collapsed" Orientation="Horizontal">
-                        <TextBlock Text="{Binding Size}" Foreground="#526759" FontSize="11" VerticalAlignment="Center"/>
-                        <Button Content="另存文件" Click="SaveFile" ToolTip="保存该文件"
-                                Padding="8,4" Margin="10,0,0,0"/>
+                      <StackPanel x:Name="FileDetails" Visibility="Collapsed" Width="270">
+                        <Button x:Name="MediaCard" Click="OpenMedia" Background="#DAE0E5" Padding="0" Visibility="Collapsed" ToolTip="打开预览">
+                          <Grid Width="250" Height="142">
+                            <Image Source="{Binding Preview}" Stretch="Uniform"/>
+                            <Border x:Name="VideoBadge" Visibility="Collapsed" Background="#88000000" CornerRadius="22" Width="44" Height="44">
+                              <TextBlock Text="▶" Foreground="White" FontSize="24" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                            </Border>
+                            <TextBlock Text="{Binding Duration}" Foreground="White" Background="#88000000" HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="5" Padding="4,2"/>
+                          </Grid>
+                        </Button>
+                        <Button Click="OpenMedia" Background="White" Padding="0" HorizontalContentAlignment="Stretch" Margin="0,3,0,0" ToolTip="查看文件内容或媒体">
+                          <Grid Width="270">
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="50"/></Grid.ColumnDefinitions>
+                            <StackPanel><TextBlock Text="{Binding Item.Name}" FontSize="15" Foreground="#252525" TextWrapping="Wrap"/><TextBlock Text="{Binding Size}" Foreground="#888888" FontSize="12" Margin="0,6,0,0"/></StackPanel>
+                            <Border Grid.Column="1" Height="46" Background="#E7ECF4" CornerRadius="6" Margin="5,0,0,0"><TextBlock Text="{Binding Icon}" FontSize="24" HorizontalAlignment="Center" VerticalAlignment="Center"/></Border>
+                          </Grid>
+                        </Button>
+                        <Button Content="另存文件" Click="SaveFile" ToolTip="保存原文件" Padding="8,4" HorizontalAlignment="Right" Margin="0,5,0,0"/>
                       </StackPanel>
-                      <TextBlock Text="{Binding Time}" FontSize="10" Margin="0,5,0,0" Foreground="#64746A"/>
+                      <DockPanel Margin="0,5,0,0">
+                        <Button DockPanel.Dock="Right" Content="☆" Padding="3,0" Background="Transparent" Click="ToggleFavorite" ToolTip="收藏或取消收藏"/>
+                        <TextBlock Text="{Binding Time}" FontSize="10" Foreground="#888888"/>
+                      </DockPanel>
                     </StackPanel>
                   </Border>
                 </Grid>
                 <DataTemplate.Triggers>
                   <DataTrigger Binding="{Binding IsOutgoing}" Value="True">
                     <Setter TargetName="Bubble" Property="HorizontalAlignment" Value="Right"/>
-                    <Setter TargetName="Bubble" Property="Background" Value="#A8ED91"/>
-                    <Setter TargetName="Bubble" Property="Margin" Value="54,0,6,0"/>
+                    <Setter TargetName="Bubble" Property="Background" Value="#95EC69"/>
+                    <Setter TargetName="Bubble" Property="Margin" Value="50,0,50,0"/>
+                    <Setter TargetName="Avatar" Property="HorizontalAlignment" Value="Right"/>
+                    <Setter TargetName="Avatar" Property="Margin" Value="0,4,4,0"/>
+                    <Setter TargetName="Avatar" Property="Background" Value="#D6ECD2"/>
                   </DataTrigger>
                   <DataTrigger Binding="{Binding IsFile}" Value="True">
+                    <Setter TargetName="MessageText" Property="Visibility" Value="Collapsed"/>
                     <Setter TargetName="FileDetails" Property="Visibility" Value="Visible"/>
+                    <Setter TargetName="Bubble" Property="Background" Value="White"/>
                   </DataTrigger>
+                  <DataTrigger Binding="{Binding IsVisualMedia}" Value="True"><Setter TargetName="MediaCard" Property="Visibility" Value="Visible"/></DataTrigger>
+                  <DataTrigger Binding="{Binding IsVideo}" Value="True"><Setter TargetName="VideoBadge" Property="Visibility" Value="Visible"/></DataTrigger>
                 </DataTemplate.Triggers>
               </DataTemplate>
             </ListView.ItemTemplate>
           </ListView>
           <DockPanel Grid.Row="2" Margin="0,14,0,0"><Button DockPanel.Dock="Right" Click="SendText" ToolTip="发送文字" AutomationProperties.Name="发送文字" Style="{StaticResource Primary}" Margin="10,0,0,0" MinWidth="60">
             <Path Width="24" Height="24" Stretch="Uniform" Fill="White" Data="M 2,3 L 23,12 L 2,21 L 2,14 L 16,12 L 2,10 Z"/>
-          </Button><TextBox x:Name="MessageInput" AcceptsReturn="True" MinHeight="64" MaxHeight="88" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" Padding="10" Background="#F7F9FC" BorderBrush="#CBD8E8" FontSize="14"/></DockPanel>
-          <StackPanel Grid.Row="3" Orientation="Horizontal" Margin="0,12,0,0"><Button Click="SendFile" Content="＋ 发送文件" Style="{StaticResource Primary}"/></StackPanel>
+          </Button><Button DockPanel.Dock="Right" Content="＋" Click="ToggleAttachmentPanel" ToolTip="展开附件功能" Width="44" FontSize="22" Padding="4" Margin="10,0,0,0"/><TextBox x:Name="MessageInput" AcceptsReturn="True" MinHeight="64" MaxHeight="88" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" Padding="10" Background="#F7F9FC" BorderBrush="#CBD8E8" FontSize="14"/></DockPanel>
+          <StackPanel Grid.Row="3" Margin="0,8,0,0">
+            <UniformGrid x:Name="AttachmentPanel" Rows="2" Columns="4" Visibility="Collapsed" Background="#F4F4F4" Margin="0,8,0,0">
+              <Button Tag="photos" Click="AttachmentAction" Content="▧  照片" Margin="5" Background="White"/>
+              <Button Tag="camera" Click="AttachmentAction" Content="▣  拍摄/导入" Margin="5" Background="White"/>
+              <Button Tag="location" Click="AttachmentAction" Content="⬤  位置" Margin="5" Background="White"/>
+              <Button Tag="favorites" Click="AttachmentAction" Content="☆  收藏" Margin="5" Background="White"/>
+              <Button Tag="contact" Click="AttachmentAction" Content="♙  名片" Margin="5" Background="White"/>
+              <Button Tag="files" Click="AttachmentAction" Content="▤  文件" Margin="5" Background="White"/>
+              <Button Tag="music" Click="AttachmentAction" Content="♫  音乐" Margin="5" Background="White"/>
+              <Button Tag="voice" Click="AttachmentAction" Content="♪  语音文件" Margin="5" Background="White"/>
+            </UniformGrid>
+          </StackPanel>
         </Grid>
       </Border>
     </Grid>

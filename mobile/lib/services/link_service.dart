@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
 import 'package:path_provider/path_provider.dart';
 import 'pairing.dart';
@@ -11,6 +12,8 @@ class TransferItem {
   final String id, kind, direction, text, name, sha256;
   final int size;
   final DateTime time;
+  final String? previewSha256;
+  final int? durationSeconds;
   TransferItem.fromJson(Map<String, dynamic> j)
       : id = j['id'] as String,
         kind = j['kind'] as String,
@@ -19,7 +22,9 @@ class TransferItem {
         name = j['name'] as String,
         sha256 = j['sha256'] as String,
         size = j['size'] as int,
-        time = DateTime.parse(j['time'] as String);
+        time = DateTime.parse(j['time'] as String),
+        previewSha256 = j['previewSha256'] as String?,
+        durationSeconds = j['durationSeconds'] as int?;
 }
 
 class LinkService {
@@ -85,7 +90,7 @@ class LinkService {
     await _json(request);
   }
 
-  Future<void> sendFile(File file, String name, Progress progress) async {
+  Future<TransferItem> sendFile(File file, String name, Progress progress) async {
     final length = await file.length();
     if (length > maxBytes) throw const FormatException('第一版文件上限 512 MB');
     final hash = await sha256.bind(file.openRead()).first;
@@ -100,11 +105,37 @@ class LinkService {
         progress(sent, length);
         return chunk;
       }).timeout(const Duration(seconds: 30)));
-      await _json(request);
+      return TransferItem.fromJson(Map<String, dynamic>.from(await _json(request) as Map));
     } catch (_) {
       request.abort();
       rethrow;
     }
+  }
+
+  Future<void> sendPreview(TransferItem item, Uint8List bytes, int? duration) async {
+    if (bytes.length > 512 * 1024 || bytes.isEmpty) return;
+    final request = await _request('POST', '/api/items/${item.id}/preview',
+      query: {if (duration != null) 'duration': duration.toString()});
+    request.contentLength = bytes.length;
+    request.headers.contentType = ContentType.binary;
+    request.add(bytes);
+    await _json(request);
+  }
+
+  Future<Uint8List?> receivePreview(TransferItem item) async {
+    final digest = item.previewSha256;
+    if (digest == null || !RegExp(r'^[0-9a-f]{64}$').hasMatch(digest)) return null;
+    final req = await _request('GET','/api/items/${item.id}/preview');
+    final response = await req.close().timeout(const Duration(seconds:12));
+    if (response.statusCode != 200) { await response.drain<void>(); return null; }
+    final data = BytesBuilder(copy:false);
+    await for (final chunk in response.timeout(const Duration(seconds:12))) {
+      if (data.length + chunk.length > 512*1024) { throw const FormatException('预览过大'); }
+      data.add(chunk);
+    }
+    final bytes=data.takeBytes();
+    if (sha256.convert(bytes).toString()!=digest) throw const FormatException('预览完整性校验失败');
+    return bytes;
   }
 
   Future<File> receiveFile(TransferItem item, Progress progress, {Directory? baseDirectory}) async {
@@ -118,6 +149,10 @@ class LinkService {
     final dir = Directory('${base.path}/LinkBridge/${item.id}');
     await dir.create(recursive: true);
     final target = File('${dir.path}/$safe');
+    if (await target.exists() && await target.length() == item.size &&
+        (await sha256.bind(target.openRead()).first).toString() == item.sha256.toLowerCase()) {
+      progress(item.size, item.size); return target;
+    }
     final temp = File('${target.path}.part');
     final request = await _request('GET', '/api/files/${item.id}');
     final response = await request.close().timeout(const Duration(seconds: 25));

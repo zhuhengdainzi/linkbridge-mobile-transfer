@@ -97,7 +97,7 @@ public sealed class LinkService : IAsyncDisposable
             if (!CryptographicOperations.FixedTimeEquals(a, b)) { context.Response.StatusCode = 401; return; }
             await next();
         });
-        server.MapGet("/api/health", () => Results.Ok(new { version = 2, device = Environment.MachineName, addresses = LocalAddresses().Where(IsPrivateOrMesh).OrderByDescending(IsMesh).Take(8).ToArray() }));
+        server.MapGet("/api/health", () => Results.Ok(new { version = 2, mediaPreviews = true, device = Environment.MachineName, addresses = LocalAddresses().Where(IsPrivateOrMesh).OrderByDescending(IsMesh).Take(8).ToArray() }));
         server.MapGet("/api/items", () => Results.Ok(Store.List()));
         server.MapPost("/api/text", async (HttpContext context) =>
         {
@@ -120,6 +120,28 @@ public sealed class LinkService : IAsyncDisposable
                     "phone", size, hash, context.RequestAborted);
                 return Results.Ok(item);
             } catch (ArgumentException e) { return Results.BadRequest(e.Message); }
+        });
+        server.MapPost("/api/items/{id}/preview", async (string id, HttpContext ctx) =>
+        {
+            try
+            {
+                var length = ctx.Request.ContentLength;
+                if (!length.HasValue || length < 8 || length > TransferStore.MaxPreviewBytes)
+                    return Results.BadRequest("Invalid thumbnail size");
+                int? duration = int.TryParse(ctx.Request.Query["duration"], out int value) ? value : null;
+                using var data = new MemoryStream();
+                await ctx.Request.Body.CopyToAsync(data, ctx.RequestAborted);
+                if (data.Length != length) return Results.BadRequest("Incomplete thumbnail");
+                return Results.Ok(Store.SetPreview(id, data.ToArray(), duration));
+            }
+            catch (ArgumentException e) { return Results.BadRequest(e.Message); }
+        });
+        server.MapGet("/api/items/{id}/preview", (string id) =>
+        {
+            var item = Store.Find(id);
+            if (item is null || item.PreviewSha256 is null || !File.Exists(Store.PreviewPath(item)))
+                return Results.NotFound();
+            return Results.File(Store.PreviewPath(item), "application/octet-stream", enableRangeProcessing: false);
         });
         server.MapGet("/api/files/{id}", (string id) =>
         {
