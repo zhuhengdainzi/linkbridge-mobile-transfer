@@ -24,17 +24,17 @@ jobs:
       - uses: actions/checkout@v6
         with:
           ref: main
-      - name: Import verified 0.3.3 chat source once
+      - name: Import verified 0.3.4 updater source once
         id: source
         run: |
-          if [ ! -f tests/windows_chat_ui.py ]; then
-            grep -q "^version: 0.3.2+7$" mobile/pubspec.yaml
-            echo "ae8d9bf0b103220456c04fcd6371616d164eda7b35c83847f877e06bea331238  linkbridge-v033-chat.zip" | sha256sum -c -
-            unzip -oq linkbridge-v033-chat.zip
+          if [ ! -f desktop/LinkBridge.Core/UpdateDownloadService.cs ]; then
+            grep -q "^version: 0.3.3+8$" mobile/pubspec.yaml
+            echo "d5fe822bc2975ca6c5aba7f0adfab7106b0d9d6c41c1db44e4d11deff6c31b2c  linkbridge-v034-updater.zip" | sha256sum -c -
+            unzip -oq linkbridge-v034-updater.zip
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add desktop mobile tests README.md
-            git commit -m "Use selectable green Windows chat bubbles"
+            git commit -m "Download verified updates in app and diagnose QR startup"
             git push origin HEAD:main
           fi
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
@@ -42,8 +42,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ! gh release view v0.3.3-preview >/dev/null 2>&1; then
-            gh release create v0.3.3-preview --target "${{ steps.source.outputs.sha }}" --prerelease --title 'LinkBridge 0.3.3 Preview' --notes 'Selectable green Windows chat bubbles, camera/photos/files, keyboard dismissal, send icon and improved LAN/Tailscale diagnostics. Personal-device test version. Android APK uses debug signing; iOS IPA is unsigned and requires your own signing. Windows portable EXE is unsigned. Use only on trusted LAN or Tailscale networks, not public Internet ports. No physical-device testing yet.'
+          if ! gh release view v0.3.4-preview >/dev/null 2>&1; then
+            gh release create v0.3.4-preview --target "${{ steps.source.outputs.sha }}" --prerelease --title 'LinkBridge 0.3.4 Preview' --notes 'In-app verified downloads, fallback copyable links, QR startup retry, green Windows chat, camera/photos/files and improved LAN/Tailscale diagnostics. Personal-device test version. Android APK uses debug signing; iOS IPA is unsigned and requires your own signing. Windows portable EXE is unsigned. Use only on trusted LAN or Tailscale networks, not public Internet ports. No physical-device testing yet.'
           fi
   windows:
     needs: prepare-release
@@ -65,6 +65,8 @@ jobs:
           dotnet build desktop/LinkBridge.Host -c Release
           python tests/smoke.py
           python tests/windows_chat_ui.py
+          dotnet run --project desktop/LinkBridge.Host -c Release --no-build -- --test-update-download
+          dotnet run --project desktop/LinkBridge.Windows -c Release -- --smoke-qr
           dotnet run --project desktop/LinkBridge.Host -c Release --no-build -- --test-updates "$env:GITHUB_WORKSPACE/tests/update-fixture.json"
       - name: Build Windows standalone EXE
         run: |
@@ -80,7 +82,7 @@ jobs:
       - name: Publish EXE directly
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload v0.3.3-preview LinkBridge-Windows-x64.exe --clobber
+        run: gh release upload v0.3.4-preview LinkBridge-Windows-x64.exe --clobber
   android:
     needs: prepare-release
     if: inputs.platform == 'all' || inputs.platform == 'android'
@@ -149,7 +151,7 @@ jobs:
       - name: Publish APK directly
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload v0.3.3-preview LinkBridge-Android-arm64.apk --clobber
+        run: gh release upload v0.3.4-preview LinkBridge-Android-arm64.apk --clobber
   ios:
     needs: prepare-release
     if: inputs.platform == 'all' || inputs.platform == 'ios'
@@ -194,7 +196,7 @@ jobs:
       - name: Publish IPA directly
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload v0.3.3-preview LinkBridge-iOS-unsigned.ipa --clobber
+        run: gh release upload v0.3.4-preview LinkBridge-iOS-unsigned.ipa --clobber
   publish-update-manifest:
     needs: [prepare-release, windows, android, ios]
     if: ${{ always() && needs.prepare-release.result == 'success' && (needs.windows.result == 'success' || needs.windows.result == 'skipped') && (needs.android.result == 'success' || needs.android.result == 'skipped') && (needs.ios.result == 'success' || needs.ios.result == 'skipped') }}
@@ -208,7 +210,7 @@ jobs:
       - name: Publish only complete verified release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: v0.3.3-preview
+          TAG: v0.3.4-preview
         run: |
           gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" > "$RUNNER_TEMP/release.json"
           python3 - <<'PY'
