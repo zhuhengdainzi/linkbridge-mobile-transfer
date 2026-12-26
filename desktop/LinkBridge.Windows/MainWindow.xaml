@@ -10,7 +10,7 @@
   <Grid Margin="24">
     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
     <Border Padding="20,16" Background="#173B68" CornerRadius="15" Margin="0,0,0,18">
-      <DockPanel LastChildFill="True"><Button x:Name="UpdateButton" DockPanel.Dock="Right" Content="检查更新" Click="CheckUpdate" Margin="10,0,0,0" VerticalAlignment="Center"/><Border DockPanel.Dock="Right" CornerRadius="12" Background="#305B8A" Padding="14,8" VerticalAlignment="Center"><TextBlock Text="HTTPS 加密 · v0.3.1" Foreground="#E5F3FF" FontWeight="SemiBold"/></Border>
+      <DockPanel LastChildFill="True"><Button x:Name="UpdateButton" DockPanel.Dock="Right" Content="检查更新" Click="CheckUpdate" Margin="10,0,0,0" VerticalAlignment="Center"/><Border DockPanel.Dock="Right" CornerRadius="12" Background="#305B8A" Padding="14,8" VerticalAlignment="Center"><TextBlock Text="HTTPS 加密 · v0.3.2" Foreground="#E5F3FF" FontWeight="SemiBold"/></Border>
         <StackPanel><TextBlock Text="LinkBridge" FontSize="29" FontWeight="Bold" Foreground="White"/><TextBlock Text="手机 ↔ 电脑  ·  跨设备互传" Foreground="#C3D9F4" FontSize="13" Margin="0,4,0,0"/></StackPanel>
       </DockPanel>
     </Border>
@@ -26,7 +26,7 @@
           <ComboBox x:Name="Addresses" SelectionChanged="AddressChanged" Height="34" Padding="6"/>
           <Grid Margin="0,10,0,12"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="8"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><Button Click="CopyPairing" Content="复制链接" Style="{StaticResource Primary}"/><Button Grid.Column="2" Click="RefreshAddresses" Content="刷新网络"/></Grid>
           <Border Background="#EDF5FF" CornerRadius="9" Padding="11"><StackPanel><TextBlock Text="局域网 / 远程连接" FontWeight="SemiBold" Foreground="#2766D2"/><TextBlock Text="首次配对前，两端连接同一 Tailscale 网络；扫码会记住局域网和组网地址，手机切换网络后自动重连。请允许可信网络的防火墙访问。" Foreground="#45617E" Margin="0,5,0,0" FontSize="12"/></StackPanel></Border>
-          <TextBlock Text="二维码包含配对密钥，请勿截图公开。" Foreground="#64748B" FontSize="11" Margin="0,10,0,0"/>
+          <TextBlock x:Name="MeshHint" Foreground="#45617E" FontSize="12" Margin="0,8,0,0"/><TextBlock Text="二维码包含配对密钥，请勿截图公开。" Foreground="#64748B" FontSize="11" Margin="0,10,0,0"/>
         </StackPanel></ScrollViewer>
       </Border>
       <Border Grid.Column="2" Background="White" CornerRadius="15" Padding="20">
@@ -37,7 +37,9 @@
             <ListView.ItemContainerStyle><Style TargetType="ListViewItem"><Setter Property="Padding" Value="9,10"/><Setter Property="HorizontalContentAlignment" Value="Stretch"/></Style></ListView.ItemContainerStyle>
             <ListView.ItemTemplate><DataTemplate><Grid><Grid.ColumnDefinitions><ColumnDefinition Width="85"/><ColumnDefinition Width="*"/><ColumnDefinition Width="90"/></Grid.ColumnDefinitions><Border Background="#E2ECFB" CornerRadius="9" Padding="9,5" VerticalAlignment="Center" Margin="0,0,10,0"><TextBlock Text="{Binding Direction}" TextAlignment="Center" Foreground="#23559A" FontWeight="SemiBold"/></Border><StackPanel Grid.Column="1" Margin="0,0,10,0"><TextBlock Text="{Binding Content}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" MaxHeight="38"/><TextBlock Text="{Binding Time}" FontSize="11" Foreground="#71849A" Margin="0,3,0,0"/></StackPanel><StackPanel Grid.Column="2" VerticalAlignment="Center"><TextBlock Text="{Binding Kind}" HorizontalAlignment="Right"/><TextBlock Text="{Binding Size}" Foreground="#71849A" FontSize="10" HorizontalAlignment="Right"/></StackPanel></Grid></DataTemplate></ListView.ItemTemplate>
           </ListView>
-          <DockPanel Grid.Row="2" Margin="0,14,0,0"><Button DockPanel.Dock="Right" Click="SendText" Content="发送文字" Style="{StaticResource Primary}" Margin="10,0,0,0"/><TextBox x:Name="MessageInput" AcceptsReturn="True" MinHeight="64" MaxHeight="88" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" Padding="10" Background="#F7F9FC" BorderBrush="#CBD8E8" FontSize="14"/></DockPanel>
+          <DockPanel Grid.Row="2" Margin="0,14,0,0"><Button DockPanel.Dock="Right" Click="SendText" ToolTip="发送文字" AutomationProperties.Name="发送文字" Style="{StaticResource Primary}" Margin="10,0,0,0" MinWidth="60">
+            <Path Width="24" Height="24" Stretch="Uniform" Fill="White" Data="M 2,3 L 23,12 L 2,21 L 2,14 L 16,12 L 2,10 Z"/>
+          </Button><TextBox x:Name="MessageInput" AcceptsReturn="True" MinHeight="64" MaxHeight="88" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" Padding="10" Background="#F7F9FC" BorderBrush="#CBD8E8" FontSize="14"/></DockPanel>
           <StackPanel Grid.Row="3" Orientation="Horizontal" Margin="0,12,0,0"><Button Click="SendFile" Content="＋ 发送文件" Style="{StaticResource Primary}"/><Button Click="SaveFile" Content="保存选中文件" Margin="10,0,0,0"/><Button Click="CopyText" Content="复制选中文字" Margin="10,0,0,0"/></StackPanel>
         </Grid>
       </Border>

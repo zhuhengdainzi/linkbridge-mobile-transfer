@@ -14,7 +14,8 @@ plist=root/'ios/Runner/Info.plist'
 with plist.open('rb') as f: data=plistlib.load(f)
 data['NSLocalNetworkUsageDescription']='连接同一网络中的已配对电脑，安全传输文字和文件。'
 data['CFBundleDisplayName']='LinkBridge'
-data['NSCameraUsageDescription']='扫描电脑上的配对二维码，建立安全连接。'
+data['NSCameraUsageDescription']='扫描配对二维码或拍摄需要发送的照片。'
+data['NSPhotoLibraryUsageDescription']='选择你想发送到已配对电脑的照片。'
 with plist.open('wb') as f: plistlib.dump(data,f,sort_keys=False)
 generated=root/'test/widget_test.dart'
 if generated.exists() and 'MyApp' in generated.read_text(): generated.unlink()

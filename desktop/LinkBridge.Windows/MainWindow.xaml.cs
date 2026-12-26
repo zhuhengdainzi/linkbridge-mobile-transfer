@@ -58,6 +58,10 @@ public partial class MainWindow : Window
         var old = Addresses.Text;
         var list = LinkService.LocalAddresses();
         Addresses.ItemsSource = list;
+        var mesh = list.Where(LinkService.IsMesh).ToArray();
+        MeshHint.Text = mesh.Length == 0
+            ? "未发现组网地址：请先连接 Tailscale，再刷新网络，手机扫码。"
+            : "已发现组网地址：" + string.Join("、", mesh) + "。请确认手机 Tailscale 同样在线。";
         if (list.Contains(old)) Addresses.SelectedItem = old; else if (list.Length > 0) Addresses.SelectedIndex = 0;
         UpdateQr();
     }

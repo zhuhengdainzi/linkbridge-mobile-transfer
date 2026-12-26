@@ -7,7 +7,7 @@ namespace LinkBridge.Core;
 public sealed record UpdateInfo(Version Version, Uri Download, string Sha256, long Size);
 public static class UpdateService
 {
-    public const string CurrentVersion = "0.3.1";
+    public const string CurrentVersion = "0.3.2";
     private const string Repo = "https://github.com/zhuhengdainzi/linkbridge-mobile-transfer";
     private const string Api = "https://api.github.com/repos/zhuhengdainzi/linkbridge-mobile-transfer/releases?per_page=20";
     private static readonly string[] Names = ["LinkBridge-Windows-x64.exe", "LinkBridge-Android-arm64.apk", "LinkBridge-iOS-unsigned.ipa"];

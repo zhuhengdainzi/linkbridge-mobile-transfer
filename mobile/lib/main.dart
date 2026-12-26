@@ -1,6 +1,6 @@
 import 'dart:async';
 import 'dart:io';
-import 'package:file_picker/file_picker.dart';
+import 'services/attachment_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'services/link_service.dart';
@@ -32,8 +32,10 @@ class TransferPage extends StatefulWidget {
   State<TransferPage> createState() => _TransferPageState();
 }
 
-class _TransferPageState extends State<TransferPage> {
+class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver {
   final _message = TextEditingController();
+  final _inputFocus = FocusNode();
+  final _attachments = AttachmentPicker();
   final _storage = const FlutterSecureStorage();
   LinkService? _service;
   Pairing? _remembered;
@@ -53,11 +55,17 @@ class _TransferPageState extends State<TransferPage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _restore();
     _timer = Timer.periodic(const Duration(seconds: 3), (_) => _refresh());
     if (widget.autoCheckUpdates) WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _checkUpdate(false);
     });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _refresh();
   }
 
   Future<void> _checkUpdate(bool manual) async {
@@ -152,9 +160,24 @@ class _TransferPageState extends State<TransferPage> {
   }
 
   String _friendlyError(Object e) {
-    if (e is HandshakeException) return '加密连接失败。请更新电脑端至 0.2 版并重新扫码。若仍失败，检查电脑端服务自检。';
-    if (e is SocketException || e is TimeoutException) return '无法访问电脑。检查同一 Wi-Fi、手机本地网络权限、电脑防火墙，异地连接时检查 Tailscale。';
+    if (e is HandshakeException) return '加密连接失败。请确认两端版本和电脑身份，必要时重新扫码。';
+    if (e is SocketException || e is TimeoutException) return _networkHelp;
     return '操作失败：$e';
+  }
+
+  String get _networkHelp {
+    if (_remembered != null && !_remembered!.hasOverlayRoute) {
+      return '未记住电脑组网地址。两端先连接同一 Tailscale 网络，电脑刷新网络，手机在同一 Wi-Fi 下连接或重新扫码后再切换网络。';
+    }
+    return '无法访问电脑。确认电脑保持开机并打开 LinkBridge；跨网时两端 Tailscale 必须在线，并允许 Windows 防火墙的可信组网访问。';
+  }
+
+  String get _remoteHint {
+    final pair = _remembered;
+    if (pair == null) return '';
+    return pair.hasOverlayRoute
+      ? '已记住组网地址：${pair.candidates.where(Pairing.isOverlay).join("、")}（两端 Tailscale 在线才可跨网）'
+      : '未发现电脑组网地址 · 当前仅支持局域网；安装并连接 Tailscale 后刷新网络。';
   }
 
   Future<void> _pair() async {
@@ -179,7 +202,7 @@ class _TransferPageState extends State<TransferPage> {
     await _task(() => _connect(value), requireConnection: false);
   }
 
-  Future<void> _refresh() async {
+  Future<void> _refresh({bool forceHealth = false}) async {
     if (_refreshing || _connecting || _busy || !mounted) return;
     _refreshing = true;
     LinkService? service = _service;
@@ -190,7 +213,8 @@ class _TransferPageState extends State<TransferPage> {
         service = _service;
       }
       if (service == null || !mounted) return;
-      final data = await service.items();
+      // Bound disconnected Wi-Fi polling so the next retry reaches the mesh quickly.
+      final data = await service.items().timeout(const Duration(seconds: 6));
       if (mounted && identical(service, _service)) {
         setState(() {
           _items = data;
@@ -199,20 +223,23 @@ class _TransferPageState extends State<TransferPage> {
         });
       }
       if (mounted && identical(service, _service) &&
-          DateTime.now().difference(_lastHealth) > const Duration(seconds: 30)) {
+          (forceHealth || DateTime.now().difference(_lastHealth) > const Duration(seconds: 15))) {
         final info = await service.healthDetails().timeout(const Duration(seconds: 5));
         _lastHealth = DateTime.now();
         if (mounted && identical(service, _service) && _remembered != null) {
-          await _persist(_remembered!.withAddresses(info.addresses));
+          final updated = _remembered!.withAddresses(info.addresses);
+          final changed = updated.encoded != _remembered!.encoded;
+          await _persist(updated);
+          if (changed && mounted) setState(() {});
         }
       }
-    } catch (_) {
+    } catch (e) {
       if (mounted && !_busy && identical(service, _service)) {
         _service?.close();
         _service = null;
         setState(() {
           _status = '连接中断，正在自动重连…';
-          _connectionError = '电脑需保持开机并打开 LinkBridge；异地请确认两端 Tailscale 在线。';
+          _connectionError = _friendlyError(e);
         });
       }
     } finally {
@@ -236,7 +263,10 @@ class _TransferPageState extends State<TransferPage> {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
       }
     } finally {
-      if (mounted) setState(() { _busy = false; _progress = null; });
+      if (mounted) {
+        setState(() { _busy = false; _progress = null; });
+        if (requireConnection) await _refresh();
+      }
     }
   }
 
@@ -244,20 +274,41 @@ class _TransferPageState extends State<TransferPage> {
     if (mounted) setState(() => _progress = total == 0 ? 1 : (count / total).clamp(0.0, 1.0).toDouble());
   }
 
-  Future<void> _sendText() => _task(() async {
-    await _service!.sendText(_message.text);
-    _message.clear();
-    await _refresh();
-  });
+  Future<void> _sendText() async {
+    _inputFocus.unfocus();
+    await _task(() async {
+      await _service!.sendText(_message.text);
+      _message.clear();
+    });
+  }
 
-  Future<void> _sendFile() => _task(() async {
-    final picked = await FilePicker.platform.pickFiles(withData: false, allowMultiple: false);
-    if (picked == null) return;
-    final file = picked.files.single;
-    if (file.path == null) throw const FileSystemException('无法读取文件路径');
-    await _service!.sendFile(File(file.path!), file.name, _showProgress);
-    await _refresh();
-  });
+  Future<void> _sendFile() async {
+    _inputFocus.unfocus();
+    final source = await showModalBottomSheet<AttachmentSource>(
+      context: context,
+      showDragHandle: true,
+      builder: (context) => SafeArea(child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Padding(padding: EdgeInsets.all(12), child: Text('选择上传方式',
+            style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold))),
+          ListTile(leading: const Icon(Icons.photo_camera_outlined),
+            title: const Text('拍照'), onTap: () => Navigator.pop(context, AttachmentSource.camera)),
+          ListTile(leading: const Icon(Icons.photo_library_outlined),
+            title: const Text('相册照片'), onTap: () => Navigator.pop(context, AttachmentSource.photos)),
+          ListTile(leading: const Icon(Icons.folder_open_outlined),
+            title: const Text('文件'), onTap: () => Navigator.pop(context, AttachmentSource.files)),
+        ],
+      )),
+    );
+    if (!mounted || source == null) return;
+    await _task(() async {
+      final picked = await _attachments.pick(source);
+      for (final attachment in picked) {
+        await _service!.sendFile(attachment.file, attachment.name, _showProgress);
+      }
+    });
+  }
 
   Future<void> _openFile(TransferItem item) => _task(() async {
     final file = await _service!.receiveFile(item, _showProgress);
@@ -271,7 +322,9 @@ class _TransferPageState extends State<TransferPage> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _timer?.cancel();
+    _inputFocus.dispose();
     _service?.close();
     _message.dispose();
     super.dispose();
@@ -287,7 +340,7 @@ class _TransferPageState extends State<TransferPage> {
       ]),
       actions: [
         IconButton(onPressed: _busy ? null : _scan, icon: const Icon(Icons.qr_code_scanner), tooltip: '扫码连接'),
-        IconButton(onPressed: _refresh, icon: const Icon(Icons.refresh), tooltip: '刷新'),
+        IconButton(onPressed: () => _refresh(forceHealth: true), icon: const Icon(Icons.refresh), tooltip: '刷新'),
         IconButton(onPressed: _checkingUpdate ? null : () => _checkUpdate(true), icon: Icon(_availableUpdate == null ? Icons.system_update_alt : Icons.new_releases), tooltip: '检查更新'),
       ],
     ),
@@ -307,6 +360,7 @@ class _TransferPageState extends State<TransferPage> {
             ])),
             Container(width: 9, height: 9, decoration: BoxDecoration(color: _connected ? const Color(0xFF22A06B) : const Color(0xFFFFAE48), shape: BoxShape.circle)),
           ]),
+          if (_remembered != null) Padding(padding: const EdgeInsets.only(top: 8), child: Text(_remoteHint, style: const TextStyle(fontSize: 11, color: Color(0xFF64748B)))),
           if (_connectionError != null) Padding(padding: const EdgeInsets.only(top: 12), child: Text(_connectionError!, style: const TextStyle(color: Color(0xFFB33A39), fontSize: 12))),
           const SizedBox(height: 14),
           Row(children: [
@@ -329,6 +383,7 @@ class _TransferPageState extends State<TransferPage> {
           const Text('文字、文件和数据都可以发送', style: TextStyle(color: Color(0xFF64748B))),
         ]))
         : ListView.separated(
+            keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
             padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
             itemCount: _items.length,
             separatorBuilder: (_, index) => const SizedBox(height: 8),
@@ -360,9 +415,9 @@ class _TransferPageState extends State<TransferPage> {
             },
           )),
       Container(color: Colors.white, padding: const EdgeInsets.fromLTRB(14, 10, 14, 10), child: Row(children: [
-        IconButton.filledTonal(onPressed: _busy ? null : _sendFile, icon: const Icon(Icons.attach_file), tooltip: '发送文件'),
+        IconButton.filledTonal(onPressed: _busy ? null : _sendFile, icon: const Icon(Icons.attach_file), tooltip: '添加附件'),
         const SizedBox(width: 8),
-        Expanded(child: TextField(controller: _message, maxLines: 3, minLines: 1, decoration: const InputDecoration(hintText: '输入文字或 JSON…', isDense: true))),
+        Expanded(child: TextField(controller: _message, focusNode: _inputFocus, onTapOutside: (_) => _inputFocus.unfocus(), maxLines: 3, minLines: 1, decoration: const InputDecoration(hintText: '输入文字或 JSON…', isDense: true))),
         const SizedBox(width: 8),
         IconButton.filled(onPressed: _busy ? null : _sendText, icon: const Icon(Icons.send_rounded), tooltip: '发送文本'),
       ])),

@@ -17,6 +17,13 @@ void main() {
     expect(mesh.candidates.first, '192.168.0.8');
   });
 
+  test('detects when a remote route is missing and when it is learned', () {
+    final local = Pairing.parse('linkbridge://192.168.0.8:17443?pin=$pin&key=$key');
+    expect(local.hasOverlayRoute, isFalse);
+    expect(local.withAddresses(['100.72.8.9']).hasOverlayRoute, isTrue);
+    expect(pairing.hasOverlayRoute, isTrue);
+  });
+
   test('same Wi-Fi wins without a mesh probe', () async {
     final calls = <String>[];
     final result = await ConnectionRouter.firstReachable(pairing, (p) async {

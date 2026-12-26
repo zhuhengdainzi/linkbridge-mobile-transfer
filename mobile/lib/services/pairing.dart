@@ -73,6 +73,8 @@ class Pairing {
     return [...local.take(1), ...mesh, ...local.skip(1)];
   }
 
+  bool get hasOverlayRoute => candidates.any(isOverlay);
+
   String get encoded => Uri(
     scheme: 'linkbridge', host: uri.host, port: uri.port,
     queryParameters: {'pin': pin, 'key': key, if (alternateHosts.isNotEmpty) 'alt': alternateHosts.join(',')},
