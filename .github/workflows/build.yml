@@ -24,17 +24,17 @@ jobs:
       - uses: actions/checkout@v6
         with:
           ref: main
-      - name: Import verified 0.3.7 media chat source once
+      - name: Import verified 0.3.8 multi-computer source once
         id: source
         run: |
-          if [ ! -f desktop/LinkBridge.Core/PreviewValidator.cs ]; then
-            grep -q "^version: 0.3.6+11$" mobile/pubspec.yaml
-            echo "0cfd8ab3584fdb2b197394f6638bf501cae2578588c4ac2ee20b566eadd13d63  linkbridge-v037-media.zip" | sha256sum -c -
-            unzip -oq linkbridge-v037-media.zip
+          if [ ! -f mobile/lib/services/device_directory.dart ]; then
+            grep -q "^version: 0.3.7+12$" mobile/pubspec.yaml
+            echo "24848b867f2342fc0bb12e8c10842ab4917e9438cd8d57a2af323c5ae1ec7304  linkbridge-v038-multi.zip" | sha256sum -c -
+            unzip -oq linkbridge-v038-multi.zip
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add desktop mobile relay tests README.md
-            git commit -m "Implement unified media chat cards and attachment actions"
+            git commit -m "Implement independent computer conversations and authenticated file progress"
             git push origin HEAD:main
           fi
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
@@ -42,8 +42,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ! gh release view v0.3.7-preview >/dev/null 2>&1; then
-            gh release create v0.3.7-preview --target "${{ steps.source.outputs.sha }}" --prerelease --title 'LinkBridge 0.3.7 Preview' --notes 'Unified chat attachment panel, file cards, photo and video previews and integrity-checked media downloads for playback. Preserves LAN-first and private Cloudflare relay; one-time PC activation and free quota apply. iOS IPA is unsigned, Android debug-signed, Windows portable EXE unsigned. No physical-device testing yet.'
+          if ! gh release view v0.3.8-preview >/dev/null 2>&1; then
+            gh release create v0.3.8-preview --target "${{ steps.source.outputs.sha }}" --prerelease --title 'LinkBridge 0.3.8 Preview' --notes 'Remember multiple PCs with individual conversations, isolated history and files, automatic foreground reconnection, and per-file upload/download progress and verified receipts. Preserves LAN-first and private Cloudflare relay; one-time PC activation and free quota apply. iOS IPA is unsigned, Android debug-signed, Windows portable EXE unsigned. No physical-device testing yet.'
           fi
   prepare-ios-deps:
     needs: prepare-release
@@ -95,6 +95,7 @@ jobs:
         run: |
           dotnet build desktop/LinkBridge.Host -c Release
           python tests/smoke.py
+          dotnet run --project desktop/LinkBridge.Host -c Release --no-build -- --test-transfer-progress
           python tests/windows_chat_ui.py
           dotnet run --project desktop/LinkBridge.Host -c Release --no-build -- --test-update-download
           dotnet run --project desktop/LinkBridge.Host -c Release --no-build -- --test-addresses
@@ -114,7 +115,7 @@ jobs:
       - name: Publish EXE directly
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload v0.3.7-preview LinkBridge-Windows-x64.exe --clobber
+        run: gh release upload v0.3.8-preview LinkBridge-Windows-x64.exe --clobber
   android:
     needs: prepare-release
     if: inputs.platform == 'all' || inputs.platform == 'android' || inputs.platform == 'mobile' || inputs.platform == 'desktop-android'
@@ -171,6 +172,11 @@ jobs:
       - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: '10.0.x'
+      - name: Two independent computers and concurrent transfers
+        timeout-minutes: 6
+        run: |
+          dotnet build desktop/LinkBridge.Host -c Release
+          python3 tests/two_computers.py
       - name: Real isolated routed-network HTTPS transfer
         timeout-minutes: 8
         run: bash tests/cross_network.sh
@@ -195,7 +201,7 @@ jobs:
       - name: Publish APK directly
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload v0.3.7-preview LinkBridge-Android-arm64.apk --clobber
+        run: gh release upload v0.3.8-preview LinkBridge-Android-arm64.apk --clobber
   ios:
     needs: [prepare-release, prepare-ios-deps]
     if: inputs.platform == 'all' || inputs.platform == 'ios' || inputs.platform == 'mobile'
@@ -251,7 +257,7 @@ jobs:
       - name: Publish IPA directly
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload v0.3.7-preview LinkBridge-iOS-unsigned.ipa --clobber
+        run: gh release upload v0.3.8-preview LinkBridge-iOS-unsigned.ipa --clobber
   publish-update-manifest:
     needs: [prepare-release, windows, android, ios]
     if: ${{ always() && needs.prepare-release.result == 'success' && (needs.windows.result == 'success' || needs.windows.result == 'skipped') && (needs.android.result == 'success' || needs.android.result == 'skipped') && (needs.ios.result == 'success' || needs.ios.result == 'skipped') }}
@@ -265,7 +271,7 @@ jobs:
       - name: Publish only complete verified release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: v0.3.7-preview
+          TAG: v0.3.8-preview
         run: |
           gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" > "$RUNNER_TEMP/release.json"
           python3 - <<'PY'
