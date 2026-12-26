@@ -23,7 +23,12 @@ def test(directory):
             status, body=r.status,r.read()
             conn.close()
             return status,body
-        assert req("GET","/api/health")[0]==200
+        status, health = req("GET","/api/health")
+        assert status == 200
+        health = json.loads(health)
+        assert health["version"] == 2 and isinstance(health["addresses"], list)
+        assert all(isinstance(x, str) and len(x.split(".")) == 4 for x in health["addresses"])
+        assert "alt" in uri.query # QR carries alternative routes, even when no mesh is installed
         assert req("GET","/api/items",token="bad")[0]==401
         assert req("POST","/api/text","手机测试".encode())[0]==200
         proc.stdin.write("电脑测试\n");proc.stdin.flush()

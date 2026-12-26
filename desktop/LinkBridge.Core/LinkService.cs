@@ -44,7 +44,28 @@ public sealed class LinkService : IAsyncDisposable
         certificate = X509CertificateLoader.LoadPkcs12FromFile(certPath, token, flags);
         Store = new TransferStore(Path.Combine(directory, "Transfers"));
     }
-    public string Pairing(string host) => $"linkbridge://{host}:{Port}?pin={Fingerprint}&key={token}";
+    public string Pairing(string host)
+    {
+        var all = LocalAddresses();
+        var alternatives = all.Where(x => x != host && IsPrivateOrMesh(x))
+            .OrderByDescending(IsMesh).Take(7);
+        var alt = Uri.EscapeDataString(string.Join(",", alternatives));
+        return $"linkbridge://{host}:{Port}?pin={Fingerprint}&key={token}&alt={alt}";
+    }
+    public static bool IsMesh(string host)
+    {
+        if (!IPAddress.TryParse(host, out var ip)) return false;
+        var b = ip.GetAddressBytes();
+        return b.Length == 4 && b[0] == 100 && b[1] >= 64 && b[1] <= 127;
+    }
+    public static bool IsPrivateOrMesh(string host)
+    {
+        if (!IPAddress.TryParse(host, out var ip)) return false;
+        var b = ip.GetAddressBytes();
+        return b.Length == 4 && (IsMesh(host) || b[0] == 10 ||
+            (b[0] == 172 && b[1] >= 16 && b[1] <= 31) ||
+            (b[0] == 192 && b[1] == 168));
+    }
     public async Task StartAsync(CancellationToken ct = default)
     {
         if (app is not null) throw new InvalidOperationException("Already started");
@@ -63,7 +84,7 @@ public sealed class LinkService : IAsyncDisposable
             if (!CryptographicOperations.FixedTimeEquals(a, b)) { context.Response.StatusCode = 401; return; }
             await next();
         });
-        server.MapGet("/api/health", () => Results.Ok(new { version = 1, device = Environment.MachineName }));
+        server.MapGet("/api/health", () => Results.Ok(new { version = 2, device = Environment.MachineName, addresses = LocalAddresses().Where(IsPrivateOrMesh).OrderByDescending(IsMesh).Take(8).ToArray() }));
         server.MapGet("/api/items", () => Results.Ok(Store.List()));
         server.MapPost("/api/text", async (HttpContext context) =>
         {

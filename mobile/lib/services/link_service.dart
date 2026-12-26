@@ -57,8 +57,13 @@ class LinkService {
     return jsonDecode(text);
   }
 
-  Future<String> health() async =>
-      (await _json(await _request('GET', '/api/health')) as Map<String, dynamic>)['device'] as String;
+  Future<({String device, List<String> addresses})> healthDetails() async {
+    final data = await _json(await _request('GET', '/api/health')) as Map<String, dynamic>;
+    final addresses = data['addresses'];
+    return (device: data['device'] as String, addresses: addresses is List ? addresses.whereType<String>().toList() : <String>[]);
+  }
+
+  Future<String> health() async => (await healthDetails()).device;
 
   Future<List<TransferItem>> items() async {
     final data = await _json(await _request('GET', '/api/items')) as List;

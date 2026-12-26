@@ -42,3 +42,7 @@ Mobile received files can be saved through the native system folder/file dialog.
 Windows 和手机在启动时检查 GitHub Releases，发现版本号更高、三个平台原包均发布的版本后提示；也可手动检查。下载只打开该仓库对应平台的原始包地址，不自动执行未签名程序。不发送配对密钥或客户数据。Windows 关闭旧版后运行新 EXE；Android 确认系统安装（签名不同先卸载旧版）；iPhone 下载未签名 IPA 后使用本人 Apple ID/Sideloadly 重新签名安装。
 
 Update manifest: the CI publishes update.json only when all platform packages have been built and verified, to avoid shared API rate limits. GitHub REST is a fallback.
+
+
+## 0.3.1 自动跨网络重连
+手机和电脑安装并连接同一可信 Tailscale Tailnet。第一次同 Wi-Fi 扫码时，二维码同时记住电脑局域网和 Tailscale 组网 IP；已配对的 App 在前台重连、无需重复扫码。连接后从已认证的健康接口定期学习电脑新增的私有/组网地址。无需开放公网端口。手机网络切换时，连接失败后依次尝试已知地址，匹配同一个证书指纹和配对密钥；不会将文本/文件发给其他电脑。电脑关机/软件退出、手机系统后台限制或 Tailscale 掉线时不能持续传输。

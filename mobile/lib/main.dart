@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'services/link_service.dart';
 import 'services/pairing.dart';
+import 'services/connection_router.dart';
 import 'scan_page.dart';
 import 'services/transfer_actions.dart';
 import 'services/update_service.dart';
@@ -35,12 +36,17 @@ class _TransferPageState extends State<TransferPage> {
   final _message = TextEditingController();
   final _storage = const FlutterSecureStorage();
   LinkService? _service;
+  Pairing? _remembered;
+  bool _connecting = false, _storageDirty = false;
+  DateTime _lastHealth = DateTime.fromMillisecondsSinceEpoch(0);
+  String _deviceName = '';
   Timer? _timer;
   bool _busy = false, _refreshing = false, _checkingUpdate = false;
   UpdateInfo? _availableUpdate;
   String _status = '尚未连接电脑';
   String? _connectionError;
   bool get _connected => _service != null && !_status.startsWith('连接中断');
+  String get _route => _service == null ? '' : Pairing.isOverlay(_service!.pairing.uri.host) ? '外网组网' : '局域网直连';
   List<TransferItem> _items = [];
   double? _progress;
 
@@ -90,26 +96,50 @@ class _TransferPageState extends State<TransferPage> {
   Future<void> _restore() async {
     try {
       final saved = await _storage.read(key: 'pairing');
-      if (saved != null && mounted) await _connect(saved, save: false);
+      if (saved != null && mounted) {
+        _remembered = Pairing.parse(saved);
+        setState(() => _status = '已配对 · 正在自动连接');
+        await _refresh();
+      }
     } catch (_) {
       if (mounted) setState(() => _status = '请重新配对电脑');
     }
   }
 
-  Future<void> _connect(String value, {bool save = true}) async {
+  Future<void> _persist(Pairing pairing) async {
+    final changed = _remembered?.encoded != pairing.encoded || _storageDirty;
+    _remembered = pairing;
+    if (changed) {
+      try { await _storage.write(key: 'pairing', value: pairing.encoded); _storageDirty = false; }
+      catch (_) { _storageDirty = true; }
+    }
+  }
+
+  Future<void> _connect(String value) async {
+    if (_connecting) return;
     final pairing = Pairing.parse(value);
-    final next = LinkService(pairing);
+    await _connectPeer(pairing, clearHistory: true);
+    await _refresh();
+  }
+
+  Future<void> _connectPeer(Pairing pairing, {bool clearHistory = false}) async {
+    if (_connecting) return;
+    _connecting = true;
     try {
-      final name = await next.health();
-      if (save) await _storage.write(key: 'pairing', value: value.trim());
-      if (!mounted) { next.close(); return; }
+      final peer = await ConnectionRouter.connect(pairing);
+      if (!mounted) { peer.service.close(); return; }
       _service?.close();
-      _service = next;
-      setState(() { _items = []; _status = '已连接 · $name'; _connectionError = null; });
-      await _refresh();
-    } catch (_) {
-      next.close();
-      rethrow;
+      _service = peer.service;
+      _deviceName = peer.name;
+      _lastHealth = DateTime.now();
+      await _persist(peer.pairing);
+      if (mounted) setState(() {
+        if (clearHistory) _items = [];
+        _status = '已连接 · $_deviceName';
+        _connectionError = null;
+      });
+    } finally {
+      _connecting = false;
     }
   }
 
@@ -150,26 +180,52 @@ class _TransferPageState extends State<TransferPage> {
   }
 
   Future<void> _refresh() async {
-    final service = _service;
-    if (service == null || _refreshing) return;
+    if (_refreshing || _connecting || _busy || !mounted) return;
     _refreshing = true;
+    LinkService? service = _service;
     try {
+      if (service == null && _remembered != null) {
+        setState(() => _status = '已配对 · 正在自动连接');
+        await _connectPeer(_remembered!);
+        service = _service;
+      }
+      if (service == null || !mounted) return;
       final data = await service.items();
       if (mounted && identical(service, _service)) {
-        setState(() { _items = data; if (_status.startsWith('连接中断')) { _status = '已重新连接'; _connectionError = null; } });
+        setState(() {
+          _items = data;
+          _status = '已连接 · $_deviceName';
+          _connectionError = null;
+        });
+      }
+      if (mounted && identical(service, _service) &&
+          DateTime.now().difference(_lastHealth) > const Duration(seconds: 30)) {
+        final info = await service.healthDetails().timeout(const Duration(seconds: 5));
+        _lastHealth = DateTime.now();
+        if (mounted && identical(service, _service) && _remembered != null) {
+          await _persist(_remembered!.withAddresses(info.addresses));
+        }
       }
     } catch (_) {
-      if (mounted && identical(service, _service)) setState(() => _status = '连接中断，正在重试…');
+      if (mounted && !_busy && identical(service, _service)) {
+        _service?.close();
+        _service = null;
+        setState(() {
+          _status = '连接中断，正在自动重连…';
+          _connectionError = '电脑需保持开机并打开 LinkBridge；异地请确认两端 Tailscale 在线。';
+        });
+      }
     } finally {
       _refreshing = false;
     }
   }
 
   Future<void> _task(Future<void> Function() action, {bool requireConnection = true}) async {
-    if (_busy) return;
+    if (_busy || _connecting) return;
     if (requireConnection && _service == null) {
-      await _scan();
-      return;
+      if (_remembered == null) { await _scan(); }
+      else { await _refresh(); }
+      if (_service == null) return;
     }
     setState(() { _busy = true; _progress = null; });
     try { await action(); }
@@ -247,7 +303,7 @@ class _TransferPageState extends State<TransferPage> {
             Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
               Text(_status, style: const TextStyle(fontSize: 17, fontWeight: FontWeight.bold)),
               const SizedBox(height: 3),
-              Text(_connected ? 'HTTPS 加密传输' : '扫码即可建立安全连接', style: const TextStyle(fontSize: 12, color: Color(0xFF64748B))),
+              Text(_connected ? '$_route · HTTPS 加密' : _remembered != null ? '已记住电脑，在线后自动连接' : '扫码即可建立安全连接', style: const TextStyle(fontSize: 12, color: Color(0xFF64748B))),
             ])),
             Container(width: 9, height: 9, decoration: BoxDecoration(color: _connected ? const Color(0xFF22A06B) : const Color(0xFFFFAE48), shape: BoxShape.circle)),
           ]),
@@ -261,7 +317,7 @@ class _TransferPageState extends State<TransferPage> {
         ])),
       )),
       if (_availableUpdate != null) TextButton.icon(onPressed: _checkingUpdate ? null : () => _checkUpdate(true), icon: const Icon(Icons.system_update_alt), label: Text('发现新版本 ${_availableUpdate!.version} · 下载新版')),
-      if (_busy) LinearProgressIndicator(value: _progress),
+      if (_busy || _connecting) LinearProgressIndicator(value: _progress),
       const Padding(padding: EdgeInsets.fromLTRB(22, 12, 22, 8), child: Align(alignment: Alignment.centerLeft, child: Text('传输记录', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)))),
       Expanded(child: _items.isEmpty
         ? Center(child: Column(mainAxisSize: MainAxisSize.min, children: [
