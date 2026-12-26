@@ -18,32 +18,46 @@ jobs:
     timeout-minutes: 5
     outputs:
       source_sha: ${{ steps.source.outputs.sha }}
+      version: ${{ steps.source.outputs.version }}
+      tag: ${{ steps.source.outputs.tag }}
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v6
         with:
           ref: main
-      - name: Import verified 0.3.8 multi-computer source once
+      - name: Import verified 0.3.9 application source once
         id: source
         run: |
-          if [ ! -f mobile/lib/services/device_directory.dart ]; then
-            grep -q "^version: 0.3.7+12$" mobile/pubspec.yaml
-            echo "24848b867f2342fc0bb12e8c10842ab4917e9438cd8d57a2af323c5ae1ec7304  linkbridge-v038-multi.zip" | sha256sum -c -
-            unzip -oq linkbridge-v038-multi.zip
+          if [ ! -f mobile/lib/services/local_attachment_store.dart ]; then
+            grep -q "^version: 0.3.8+13$" mobile/pubspec.yaml
+            echo "92b709d5df00dd304846d993224e3b97aaf4c80823c5a432c540f9f1e24ec94d  linkbridge-v039-local-share.zip" | sha256sum -c -
+            unzip -oq linkbridge-v039-local-share.zip
+            echo "1b824e8b575c8aa12458194a408d1ec783568533c3894b7107ae74d355715282  linkbridge-v039-reveal.patch" | sha256sum -c -
+            git apply --check linkbridge-v039-reveal.patch
+            git apply linkbridge-v039-reveal.patch
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add desktop mobile relay tests README.md
-            git commit -m "Implement independent computer conversations and authenticated file progress"
+            git commit -m "Local-first attachments, history management, branded UI and native file sharing"
             git push origin HEAD:main
           fi
+          version=$(sed -nE 's/^version: ([0-9]+\.[0-9]+\.[0-9]+)\+[0-9]+$/\1/p' mobile/pubspec.yaml)
+          test "$version" = "0.3.9"
+          grep -q "CurrentVersion = \"$version\"" desktop/LinkBridge.Core/UpdateService.cs
+          grep -q "currentVersion = '$version'" mobile/lib/services/update_service.dart
+          grep -q "<Version>$version</Version>" desktop/LinkBridge.Windows/LinkBridge.Windows.csproj
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version-preview" >> "$GITHUB_OUTPUT"
       - name: Create preview release
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.source.outputs.version }}
+          TAG: ${{ steps.source.outputs.tag }}
         run: |
-          if ! gh release view v0.3.8-preview >/dev/null 2>&1; then
-            gh release create v0.3.8-preview --target "${{ steps.source.outputs.sha }}" --prerelease --title 'LinkBridge 0.3.8 Preview' --notes 'Remember multiple PCs with individual conversations, isolated history and files, automatic foreground reconnection, and per-file upload/download progress and verified receipts. Preserves LAN-first and private Cloudflare relay; one-time PC activation and free quota apply. iOS IPA is unsigned, Android debug-signed, Windows portable EXE unsigned. No physical-device testing yet.'
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --target "${{ steps.source.outputs.sha }}" --prerelease --title "LinkBridge $VERSION Preview" --notes 'Local-first verified attachments, branded icon/About, drag and drop, synchronized record deletion and clear, Android share target, iOS document Open In import, Windows Explorer Send To and reveal file location. Use versioned package names; unversioned aliases preserve upgrades from previous releases. iOS IPA unsigned, Android debug-signed, Windows portable EXE unsigned. Device-specific sharing and installation require physical testing.'
           fi
   prepare-ios-deps:
     needs: prepare-release
@@ -65,6 +79,7 @@ jobs:
           flutter --version
           cd mobile
           python3 bootstrap.py
+          python3 ../tests/native_share.py
           flutter pub get
           tar -czf "$RUNNER_TEMP/lb-pub-cache.tar.gz" -C "$PUB_CACHE" hosted hosted-hashes
           cp pubspec.lock "$RUNNER_TEMP/lb-pubspec.lock"
@@ -79,6 +94,9 @@ jobs:
   windows:
     needs: prepare-release
     if: inputs.platform == 'all' || inputs.platform == 'windows' || inputs.platform == 'desktop-android'
+    env:
+      VERSION: ${{ needs.prepare-release.outputs.version }}
+      TAG: ${{ needs.prepare-release.outputs.tag }}
     runs-on: windows-2025
     timeout-minutes: 20
     permissions:
@@ -97,6 +115,8 @@ jobs:
           python tests/smoke.py
           dotnet run --project desktop/LinkBridge.Host -c Release --no-build -- --test-transfer-progress
           python tests/windows_chat_ui.py
+          dotnet run --project desktop/LinkBridge.Host -c Release --no-build -- --test-record-deletion
+          dotnet run --project desktop/LinkBridge.Host -c Release --no-build -- --test-versioned-updates "$env:GITHUB_WORKSPACE/tests/versioned-update-fixture.json"
           dotnet run --project desktop/LinkBridge.Host -c Release --no-build -- --test-update-download
           dotnet run --project desktop/LinkBridge.Host -c Release --no-build -- --test-addresses
           dotnet run --project desktop/LinkBridge.Windows -c Release -- --smoke-qr
@@ -104,21 +124,25 @@ jobs:
       - name: Build Windows standalone EXE
         run: |
           dotnet publish desktop/LinkBridge.Windows -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=None -o out
-          Copy-Item out/LinkBridge.Windows.exe LinkBridge-Windows-x64.exe
-          if (!(Test-Path LinkBridge-Windows-x64.exe)) { throw "Missing Windows EXE" }
+          Copy-Item out/LinkBridge.Windows.exe "LinkBridge-Windows-x64-v${env:VERSION}.exe"
+          Copy-Item "LinkBridge-Windows-x64-v${env:VERSION}.exe" LinkBridge-Windows-x64.exe
+          if (!(Test-Path "LinkBridge-Windows-x64-v${env:VERSION}.exe")) { throw "Missing Windows EXE" }
       - uses: actions/upload-artifact@v7
         with:
           name: windows-exe
-          path: LinkBridge-Windows-x64.exe
+          path: LinkBridge-Windows-x64-v${{ env.VERSION }}.exe
           if-no-files-found: error
           retention-days: 7
       - name: Publish EXE directly
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload v0.3.8-preview LinkBridge-Windows-x64.exe --clobber
+        run: gh release upload "$env:TAG" "LinkBridge-Windows-x64-v${env:VERSION}.exe" LinkBridge-Windows-x64.exe --clobber
   android:
     needs: prepare-release
     if: inputs.platform == 'all' || inputs.platform == 'android' || inputs.platform == 'mobile' || inputs.platform == 'desktop-android'
+    env:
+      VERSION: ${{ needs.prepare-release.outputs.version }}
+      TAG: ${{ needs.prepare-release.outputs.tag }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     permissions:
@@ -166,6 +190,7 @@ jobs:
         run: |
           cd mobile
           python bootstrap.py
+          python3 ../tests/native_share.py
           flutter pub get
           flutter analyze --no-fatal-infos
           flutter test
@@ -190,21 +215,25 @@ jobs:
         run: |
           cd mobile
           flutter build apk --debug --target-platform android-arm64
-          cp build/app/outputs/flutter-apk/app-debug.apk ../LinkBridge-Android-arm64.apk
-          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose ../LinkBridge-Android-arm64.apk
+          cp build/app/outputs/flutter-apk/app-debug.apk "../LinkBridge-Android-arm64-v$VERSION.apk"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose "../LinkBridge-Android-arm64-v$VERSION.apk"
+          cp "../LinkBridge-Android-arm64-v$VERSION.apk" ../LinkBridge-Android-arm64.apk
       - uses: actions/upload-artifact@v7
         with:
           name: android-apk
-          path: LinkBridge-Android-arm64.apk
+          path: LinkBridge-Android-arm64-v${{ env.VERSION }}.apk
           if-no-files-found: error
           retention-days: 7
       - name: Publish APK directly
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload v0.3.8-preview LinkBridge-Android-arm64.apk --clobber
+        run: gh release upload "$TAG" "LinkBridge-Android-arm64-v$VERSION.apk" LinkBridge-Android-arm64.apk --clobber
   ios:
     needs: [prepare-release, prepare-ios-deps]
     if: inputs.platform == 'all' || inputs.platform == 'ios' || inputs.platform == 'mobile'
+    env:
+      VERSION: ${{ needs.prepare-release.outputs.version }}
+      TAG: ${{ needs.prepare-release.outputs.tag }}
     runs-on: macos-26-intel
     timeout-minutes: 35
     permissions:
@@ -235,6 +264,7 @@ jobs:
           xcodebuild -version
           cd mobile
           python3 bootstrap.py
+          python3 ../tests/native_share.py
           cp "$RUNNER_TEMP/lb-ios-deps/lb-pubspec.lock" pubspec.lock
           flutter pub get --offline
           flutter analyze --no-fatal-infos
@@ -246,18 +276,19 @@ jobs:
           mkdir -p "$RUNNER_TEMP/ipa/Payload"
           ditto build/ios/iphoneos/Runner.app "$RUNNER_TEMP/ipa/Payload/Runner.app"
           cd "$RUNNER_TEMP/ipa"
-          zip -qr "$GITHUB_WORKSPACE/LinkBridge-iOS-unsigned.ipa" Payload
-          unzip -t "$GITHUB_WORKSPACE/LinkBridge-iOS-unsigned.ipa"
+          zip -qr "$GITHUB_WORKSPACE/LinkBridge-iOS-v$VERSION-unsigned.ipa" Payload
+          unzip -t "$GITHUB_WORKSPACE/LinkBridge-iOS-v$VERSION-unsigned.ipa"
+          cp "$GITHUB_WORKSPACE/LinkBridge-iOS-v$VERSION-unsigned.ipa" "$GITHUB_WORKSPACE/LinkBridge-iOS-unsigned.ipa"
       - uses: actions/upload-artifact@v7
         with:
           name: ios-ipa
-          path: LinkBridge-iOS-unsigned.ipa
+          path: LinkBridge-iOS-v${{ env.VERSION }}-unsigned.ipa
           if-no-files-found: error
           retention-days: 7
       - name: Publish IPA directly
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload v0.3.8-preview LinkBridge-iOS-unsigned.ipa --clobber
+        run: gh release upload "$TAG" "LinkBridge-iOS-v$VERSION-unsigned.ipa" LinkBridge-iOS-unsigned.ipa --clobber
   publish-update-manifest:
     needs: [prepare-release, windows, android, ios]
     if: ${{ always() && needs.prepare-release.result == 'success' && (needs.windows.result == 'success' || needs.windows.result == 'skipped') && (needs.android.result == 'success' || needs.android.result == 'skipped') && (needs.ios.result == 'success' || needs.ios.result == 'skipped') }}
@@ -271,7 +302,7 @@ jobs:
       - name: Publish only complete verified release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: v0.3.8-preview
+          TAG: ${{ needs.prepare-release.outputs.tag }}
         run: |
           gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" > "$RUNNER_TEMP/release.json"
           python3 - <<'PY'
@@ -280,7 +311,9 @@ jobs:
           tag = os.environ['TAG']
           data = json.loads((Path(os.environ['RUNNER_TEMP']) / 'release.json').read_text())
           assert data['tag_name'] == tag and not data['draft']
-          names = {'LinkBridge-Windows-x64.exe','LinkBridge-Android-arm64.apk','LinkBridge-iOS-unsigned.ipa'}
+          v = tag.removeprefix('v').removesuffix('-preview')
+          pairs = {'LinkBridge-Windows-x64.exe':f'LinkBridge-Windows-x64-v{v}.exe','LinkBridge-Android-arm64.apk':f'LinkBridge-Android-arm64-v{v}.apk','LinkBridge-iOS-unsigned.ipa':f'LinkBridge-iOS-v{v}-unsigned.ipa'}
+          names = set(pairs) | set(pairs.values())
           prefix = 'https://github.com/' + os.environ['GITHUB_REPOSITORY'] + '/releases/download/' + tag + '/'
           selected = []
           for asset in data['assets']:
@@ -289,6 +322,9 @@ jobs:
           if {x['name'] for x in selected} != names:
               print('Release incomplete: do not change update manifest.')
               raise SystemExit(0)
+          byname = {x['name']: x for x in selected}
+          for legacy,new in pairs.items():
+              assert (byname[legacy]['size'],byname[legacy]['digest']) == (byname[new]['size'],byname[new]['digest']), 'Legacy alias does not match versioned bytes'
           p = Path('update.json')
           def version(v): return tuple(map(int, v.removeprefix('v').split('-')[0].split('.')))
           if p.exists() and version(json.loads(p.read_text())[0]['tag_name']) > version(tag):
