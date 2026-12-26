@@ -1,0 +1,105 @@
+--- a/README.md
++++ b/README.md
+@@ -84,3 +84,5 @@
+ - Windows 支持文件拖拽、可选资源管理器“发送到 LinkBridge”；安卓接收系统文件分享，iOS 声明文档打开导入（非 Share Extension，是否出现在第三方 App 菜单取决于来源 App）。导入后选择电脑再发送。
+ - 记录删除和清空需确认、电脑在线；仅同步删除当前会话的聊天记录，保留传输副本、源文件及另存文件；正在传输的记录不删除。
+ - 三端统一图标与关于页面。安装包使用版本化文件名，暂保留旧版更新器所需的无版本兼容别名；两种名称必须拥有相同 SHA-256 和字节数。
++
++- Windows 文件卡片右键“打开文件所在位置”，资源管理器选中经过校验的原名副本；已有被编辑的副本不覆盖。
+--- a/desktop/LinkBridge.Core/TransferStore.cs
++++ b/desktop/LinkBridge.Core/TransferStore.cs
+@@ -47,6 +47,36 @@
+     public TransferItem? Find(string id) { lock (gate) return items.FirstOrDefault(x => x.Id == id); }
+     public string FilePath(TransferItem item) => Path.Combine(root, item.Id + ".bin");
+     public string PreviewPath(TransferItem item) => Path.Combine(root, item.Id + ".preview");
++    // The store uses opaque .bin names internally. Explorer opens a verified,
++    // human-readable copy without exposing or renaming the internal payload.
++    public async Task<string> RevealNamedFileAsync(string id, CancellationToken cancellation)
++    {
++        var item = Find(id);
++        if (item is null || item.Kind != "file") throw new InvalidOperationException("文件记录不存在");
++        string name = string.Concat(item.Name.Select(c => Path.GetInvalidFileNameChars().Contains(c) || "\\/:*?\"<>|".Contains(c) || char.IsControl(c) ? '_' : c)).Trim().TrimEnd('.');
++        if (string.IsNullOrWhiteSpace(name)) name="文件";
++        string stem=Path.GetFileNameWithoutExtension(name).ToUpperInvariant();
++        if (stem is "CON" or "PRN" or "AUX" or "NUL" || System.Text.RegularExpressions.Regex.IsMatch(stem, @"^(COM|LPT)[1-9]$")) name="_"+name;
++        string destination=Path.Combine(root,"Received",item.Id,name);
++        if (File.Exists(destination))
++        {
++            await using var existing=File.OpenRead(destination);
++            if(existing.Length==item.Size && Convert.ToHexString(await SHA256.HashDataAsync(existing,cancellation)).Equals(item.Sha256,StringComparison.OrdinalIgnoreCase)) return destination;
++            // A previously opened copy may have been edited; never overwrite it.
++            destination=Path.Combine(root,"Received",item.Id,Guid.NewGuid().ToString("N"),name);
++        }
++        Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
++        string temp=destination+"."+Guid.NewGuid().ToString("N")+".part";
++        try {
++            File.Copy(FilePath(item),temp);
++            await using(var read=File.OpenRead(temp))
++                if(read.Length!=item.Size || !Convert.ToHexString(await SHA256.HashDataAsync(read,cancellation)).Equals(item.Sha256,StringComparison.OrdinalIgnoreCase))
++                    throw new InvalidDataException("文件校验失败");
++            File.Move(temp,destination);
++            return destination;
++        } finally { if(File.Exists(temp))File.Delete(temp); }
++    }
++
+     public static string MediaKind(string name) => Path.GetExtension(name).ToLowerInvariant() switch
+     {
+         ".jpg" or ".jpeg" or ".png" or ".gif" or ".webp" or ".bmp" or ".heic" or ".heif" => "image",
+--- a/desktop/LinkBridge.Host/Program.cs
++++ b/desktop/LinkBridge.Host/Program.cs
+@@ -33,6 +33,12 @@
+         var text=store.AddText("remove me","pc");
+         var file=await store.AddFileAsync("original.txt",new MemoryStream(new byte[]{1,2,3}),"phone",3,null,CancellationToken.None);
+         var storedPath=store.FilePath(file);
++        var namedPath=await store.RevealNamedFileAsync(file.Id,CancellationToken.None);
++        if(Path.GetFileName(namedPath)!="original.txt"||!File.ReadAllBytes(namedPath).SequenceEqual(new byte[]{1,2,3}))throw new Exception("Named file location mismatch");
++        File.WriteAllText(namedPath,"user edit");
++        var secondPath=await store.RevealNamedFileAsync(file.Id,CancellationToken.None);
++        if(secondPath==namedPath||File.ReadAllText(namedPath)!="user edit"||!File.ReadAllBytes(secondPath).SequenceEqual(new byte[]{1,2,3}))throw new Exception("Named file must not overwrite edited copy");
++        Console.WriteLine("PASS: Explorer reveals verified original-name file; edited local copy preserved.");
+         if(!store.DeleteRecord(text.Id)||store.List().Length!=1||store.Find(text.Id)!=null)throw new Exception("Single record deletion failed");
+         if(new TransferStore(root).List().Length!=1)throw new Exception("Deleted record resurrected");
+         store.Report(file.Id,"active",0,3,true);
+--- a/desktop/LinkBridge.Windows/MainWindow.xaml
++++ b/desktop/LinkBridge.Windows/MainWindow.xaml
+@@ -71,6 +71,12 @@
+                                VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                                SelectionBrush="#88BEEB" AutomationProperties.Name="消息文字"/>
+                       <StackPanel x:Name="FileDetails" Visibility="Collapsed" Width="270">
++                        <StackPanel.ContextMenu>
++                          <ContextMenu DataContext="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource Self}}">
++                            <MenuItem Header="打开文件所在位置" Click="OpenFileLocation"/>
++                            <MenuItem Header="另存文件" Click="SaveFile"/>
++                          </ContextMenu>
++                        </StackPanel.ContextMenu>
+                         <Button x:Name="MediaCard" Click="OpenMedia" Background="#DAE0E5" Padding="0" Visibility="Collapsed" ToolTip="打开预览">
+                           <Grid Width="250" Height="142">
+                             <Image Source="{Binding Preview}" Stretch="Uniform"/>
+--- a/desktop/LinkBridge.Windows/MainWindow.xaml.cs
++++ b/desktop/LinkBridge.Windows/MainWindow.xaml.cs
+@@ -459,6 +459,16 @@
+             SaveFile(sender,args);
+         }catch(Exception e){MessageBox.Show(this,"无法预览："+e.GetBaseException().Message);}
+     }
++    private async void OpenFileLocation(object sender,RoutedEventArgs args)
++    {
++        if(service is null || sender is not FrameworkElement { DataContext: Row row } || !row.IsFile || row.IsPending)return;
++        try{
++            var path=await service.Store.RevealNamedFileAsync(row.Item.Id,stopping.Token);
++            var explorer=new System.Diagnostics.ProcessStartInfo("explorer.exe"){UseShellExecute=true};
++            explorer.Arguments="/select,\""+path+"\"";
++            System.Diagnostics.Process.Start(explorer);
++        }catch(Exception e){StatusText.Text="无法打开文件位置："+e.GetBaseException().Message;}
++    }
+     private void SaveFile(object sender, RoutedEventArgs args)
+     {
+         if (service is null || sender is not FrameworkElement { DataContext: Row row } || !row.IsFile || row.IsPending) return;
+--- a/tests/windows_chat_ui.py
++++ b/tests/windows_chat_ui.py
+@@ -42,3 +42,6 @@
+ about=ET.parse(root/"desktop/LinkBridge.Windows/AboutWindow.xaml")
+ assert "zhuhengdianzi@gmail.com" in ET.tostring(about.getroot(),encoding="unicode")
+ print("Window drag/drop, chat deletion and branded About controls verified.")
++
++assert any(m.get('Click')=='OpenFileLocation' and m.get('Header')=='打开文件所在位置' for m in tree.findall('.//w:MenuItem',ns))
++print('PASS: file context menu opens file location.')
