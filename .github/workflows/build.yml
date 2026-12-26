@@ -34,6 +34,29 @@ jobs:
             git commit -m "Add online version checking and update notification"
             git push origin HEAD:main
           fi
+          if ! grep -q 'raw.githubusercontent.com' mobile/lib/services/update_service.dart; then
+            python3 - <<'PY'
+          from pathlib import Path
+          origin = 'https://raw.githubusercontent.com/zhuhengdainzi/linkbridge-mobile-transfer/main/update.json'
+          p = Path('desktop/LinkBridge.Core/UpdateService.cs')
+          s = p.read_text(encoding='utf-8')
+          assert 'var json = await client.GetStringAsync(Api, ct);' in s
+          s = s.replace('var json = await client.GetStringAsync(Api, ct);', 'string json;\n        try { json = await client.GetStringAsync("' + origin + '", ct); }\n        catch when (!ct.IsCancellationRequested) { json = await client.GetStringAsync(Api, ct); }')
+          p.write_text(s, encoding='utf-8')
+          p = Path('mobile/lib/services/update_service.dart')
+          s = p.read_text(encoding='utf-8')
+          assert 'Future<UpdateInfo?> check() async {' in s
+          s = s.replace('Future<UpdateInfo?> check() async {', 'Future<UpdateInfo?> check() async {\n    try { return await _fetch("' + origin + '"); }\n    catch (_) { return await _fetch(api); }\n  }\n\n  Future<UpdateInfo?> _fetch(String feed) async {').replace('client.getUrl(Uri.parse(api))', 'client.getUrl(Uri.parse(feed))')
+          p.write_text(s, encoding='utf-8')
+          p = Path('README.md')
+          p.write_text(p.read_text(encoding='utf-8') + '\nUpdate manifest: the CI publishes update.json only when all platform packages have been built and verified, to avoid shared API rate limits. GitHub REST is a fallback.\n', encoding='utf-8')
+          PY
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add desktop mobile README.md
+            git commit -m "Use published static update manifest with API fallback"
+            git push origin HEAD:main
+          fi
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - name: Create preview release
         env:
@@ -191,3 +214,50 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload v0.3.0-preview LinkBridge-iOS-unsigned.ipa --clobber
+  publish-update-manifest:
+    needs: [prepare-release, windows, android, ios]
+    if: ${{ always() && needs.prepare-release.result == 'success' && (needs.windows.result == 'success' || needs.windows.result == 'skipped') && (needs.android.result == 'success' || needs.android.result == 'skipped') && (needs.ios.result == 'success' || needs.ios.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+      - name: Publish only complete verified release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v0.3.0-preview
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" > "$RUNNER_TEMP/release.json"
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          tag = os.environ['TAG']
+          data = json.loads((Path(os.environ['RUNNER_TEMP']) / 'release.json').read_text())
+          assert data['tag_name'] == tag and not data['draft']
+          names = {'LinkBridge-Windows-x64.exe','LinkBridge-Android-arm64.apk','LinkBridge-iOS-unsigned.ipa'}
+          prefix = 'https://github.com/' + os.environ['GITHUB_REPOSITORY'] + '/releases/download/' + tag + '/'
+          selected = []
+          for asset in data['assets']:
+              if asset['name'] in names and asset['state'] == 'uploaded' and asset['size'] > 0 and asset['browser_download_url'] == prefix + asset['name'] and re.fullmatch(r'sha256:[0-9a-fA-F]{64}', asset.get('digest') or ''):
+                  selected.append({k:asset[k] for k in ('name','browser_download_url','digest','size')})
+          if {x['name'] for x in selected} != names:
+              print('Release incomplete: do not change update manifest.')
+              raise SystemExit(0)
+          p = Path('update.json')
+          def version(v): return tuple(map(int, v.removeprefix('v').split('-')[0].split('.')))
+          if p.exists() and version(json.loads(p.read_text())[0]['tag_name']) > version(tag):
+              raise SystemExit(0)
+          p.write_text(json.dumps([{'tag_name':tag,'draft':False,'assets':sorted(selected,key=lambda x:x['name'])}], indent=2) + '\n')
+          print('Validated complete public update manifest.')
+          PY
+          if [ -f update.json ]; then
+            git add update.json
+            if ! git diff --cached --quiet; then
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git commit -m "Publish verified LinkBridge update manifest"
+              git push origin HEAD:main
+            fi
+          fi
