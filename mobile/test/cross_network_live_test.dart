@@ -20,17 +20,17 @@ void main() {
       final data = List<int>.generate(8192, (i) => i % 251);
       final upload = await File('${dir.path}/phone.bin').writeAsBytes(data);
       await peer.service.sendText('phone-$phase');
-      await peer.service.sendFile(upload, 'phone-$phase.bin', (_, _) {});
+      await peer.service.sendFile(upload, 'phone-$phase.bin', (_, second) {});
       final items = await peer.service.items();
       expect(items.any((i) => i.direction == 'phone' && i.text == 'phone-$phase'), isTrue);
       final outgoing = items.firstWhere((i) => i.direction == 'phone' && i.name == 'phone-$phase.bin');
       expect(outgoing.size, data.length);
       expect(items.any((i) => i.direction == 'pc' && i.text == 'pc-message'), isTrue);
       final incoming = items.firstWhere((i) => i.direction == 'pc' && i.name == 'pc-source.bin');
-      final received = await peer.service.receiveFile(incoming, (_, _) {}, baseDirectory: dir);
+      final received = await peer.service.receiveFile(incoming, (_, second) {}, baseDirectory: dir);
       expect(await received.readAsBytes(), data);
       // Verify the uploaded bytes via the actual authenticated download path.
-      final roundtrip = await peer.service.receiveFile(outgoing, (_, _) {}, baseDirectory: dir);
+      final roundtrip = await peer.service.receiveFile(outgoing, (_, second) {}, baseDirectory: dir);
       expect(await roundtrip.readAsBytes(), data);
     } finally {
       peer.service.close();
