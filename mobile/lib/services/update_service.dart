@@ -60,9 +60,14 @@ class UpdateService {
   }
 
   Future<UpdateInfo?> check() async {
+    try { return await _fetch("https://raw.githubusercontent.com/zhuhengdainzi/linkbridge-mobile-transfer/main/update.json"); }
+    catch (_) { return await _fetch(api); }
+  }
+
+  Future<UpdateInfo?> _fetch(String feed) async {
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
     try {
-      final request = await client.getUrl(Uri.parse(api)).timeout(const Duration(seconds: 12));
+      final request = await client.getUrl(Uri.parse(feed)).timeout(const Duration(seconds: 12));
       request.headers.set(HttpHeaders.userAgentHeader, 'LinkBridge/$currentVersion');
       request.headers.set(HttpHeaders.acceptHeader, 'application/vnd.github+json');
       request.followRedirects = false;

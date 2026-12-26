@@ -17,7 +17,9 @@ public static class UpdateService
         using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(12) };
         client.DefaultRequestHeaders.UserAgent.ParseAdd("LinkBridge/" + CurrentVersion);
         client.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
-        var json = await client.GetStringAsync(Api, ct);
+        string json;
+        try { json = await client.GetStringAsync("https://raw.githubusercontent.com/zhuhengdainzi/linkbridge-mobile-transfer/main/update.json", ct); }
+        catch when (!ct.IsCancellationRequested) { json = await client.GetStringAsync(Api, ct); }
         return Select(json, Version.Parse(CurrentVersion), Names[0]);
     }
 
