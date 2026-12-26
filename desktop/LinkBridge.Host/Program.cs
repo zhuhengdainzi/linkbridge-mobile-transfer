@@ -13,6 +13,34 @@ if (args.Length == 2 && args[0] == "--test-updates")
     Console.WriteLine("PASS: correct upgrade, incomplete/draft/untrusted releases rejected, no downgrade.");
     return;
 }
+if (args.Length == 1 && args[0] == "--test-update-download")
+{
+    var temp = Path.Combine(Path.GetTempPath(), "linkbridge-test-" + Guid.NewGuid().ToString("N"));
+    var bytes = System.Text.Encoding.UTF8.GetBytes("fake package test");
+    var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes));
+    const string name = "LinkBridge-Windows-x64.exe";
+    try
+    {
+        var file = await UpdateDownloadService.WriteVerifiedAsync(new MemoryStream(bytes), temp, name, bytes.Length, digest, null, CancellationToken.None);
+        if (!File.ReadAllBytes(file).SequenceEqual(bytes)) throw new Exception("Verified package mismatch");
+        foreach (var invalid in new[] { (bytes, bytes.Length, new string('0', 64)), (bytes[..^1], bytes.Length, digest), (bytes, bytes.Length - 1, digest) })
+        {
+            try {
+                await UpdateDownloadService.WriteVerifiedAsync(new MemoryStream(invalid.Item1), temp, name, invalid.Item2, invalid.Item3, null, CancellationToken.None);
+                throw new Exception("Invalid package was accepted");
+            } catch (InvalidDataException) { }
+            if (!File.ReadAllBytes(file).SequenceEqual(bytes) || Directory.EnumerateFiles(temp, "*.part").Any())
+                throw new Exception("Partial update changed verified package");
+        }
+        if (UpdateDownloadService.IsTrustedDownloadUri(new Uri("http://github.com/test")) ||
+            UpdateDownloadService.IsTrustedDownloadUri(new Uri("https://github.com.example.org/test")) ||
+            !UpdateDownloadService.IsTrustedDownloadUri(new Uri("https://release-assets.githubusercontent.com/test")))
+            throw new Exception("Redirect trust test failed");
+        Console.WriteLine("PASS: verified package bytes; partial/oversize/SHA reject; preserve good file; redirect validation.");
+    }
+    finally { if (Directory.Exists(temp)) Directory.Delete(temp, true); }
+    return;
+}
 string path = args.Length > 0 ? args[0] : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LinkBridge");
 int port = args.Length > 1 ? int.Parse(args[1]) : 17443;
 await using var service = new LinkService(path, port);

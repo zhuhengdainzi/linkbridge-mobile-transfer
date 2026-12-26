@@ -9,6 +9,7 @@ import 'services/connection_router.dart';
 import 'scan_page.dart';
 import 'services/transfer_actions.dart';
 import 'services/update_service.dart';
+import 'services/update_download_service.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 void main() => runApp(const LinkBridgeApp());
@@ -45,6 +46,7 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
   Timer? _timer;
   bool _busy = false, _refreshing = false, _checkingUpdate = false;
   UpdateInfo? _availableUpdate;
+  double? _updateProgress;
   String _status = '尚未连接电脑';
   String? _connectionError;
   bool get _connected => _service != null && !_status.startsWith('连接中断');
@@ -84,20 +86,83 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
         context: context,
         builder: (context) => AlertDialog(
           title: Text('发现新版本 ${update.version}'),
-          content: Text('当前版本 ${UpdateService.currentVersion} · ${(update.size / 1048576).toStringAsFixed(1)} MB\n${Platform.isIOS ? 'iPhone 需下载 IPA，并通过 Sideloadly 签名安装。' : '下载 APK 后确认系统安装提示。若签名不同，需要先卸载旧版。'}'),
+          content: Text('当前版本 ${UpdateService.currentVersion} · ${(update.size / 1048576).toStringAsFixed(1)} MB\n${Platform.isIOS ? 'App 内下载 IPA，保存到文件后仍需 Sideloadly 签名安装。' : 'App 内下载 APK，保存到文件后由系统确认安装。若签名不同，需要先卸载旧版。'}'),
           actions: [
             TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('稍后')),
-            FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('下载新版')),
+            FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('立即更新')),
           ],
         ),
       );
       if (download == true && mounted) {
-        if (!await launchUrl(update.download, mode: LaunchMode.externalApplication)) throw const FormatException('无法打开官方更新链接');
+        await _downloadUpdate(update);
       }
     } catch (e) {
       if (manual && mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('检查更新失败，请稍后重试：$e')));
     } finally {
       if (mounted) setState(() => _checkingUpdate = false);
+    }
+  }
+
+  Future<void> _downloadUpdate(UpdateInfo update) async {
+    setState(() => _updateProgress = 0);
+    File downloaded;
+    try {
+      downloaded = await UpdateDownloadService().download(update, (progress) {
+        if (mounted) setState(() => _updateProgress = progress);
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _updateProgress = null);
+      final action = await showDialog<String>(
+        context: context,
+        builder: (dialog) => AlertDialog(
+          title: const Text('更新下载失败'),
+          content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text('未保存不完整安装包。可复制官方地址到浏览器手动下载。\n$e'),
+            const SizedBox(height: 12),
+            SelectableText(update.download.toString()),
+          ]),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(dialog), child: const Text('取消')),
+            TextButton(onPressed: () => Navigator.pop(dialog, 'copy'), child: const Text('复制地址')),
+            FilledButton(onPressed: () => Navigator.pop(dialog, 'browser'), child: const Text('浏览器下载')),
+          ],
+        ),
+      );
+      if (!mounted) return;
+      if (action == 'copy') {
+        await TransferActions.copyText(update.download.toString());
+        if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('下载地址已复制')));
+      } else if (action == 'browser') {
+        if (!await launchUrl(update.download, mode: LaunchMode.externalApplication) && mounted) {
+          await TransferActions.copyText(update.download.toString());
+          if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('无法打开浏览器，已复制下载地址')));
+        }
+      }
+      return;
+    }
+    if (!mounted) return;
+    setState(() => _updateProgress = null);
+    final save = await showDialog<bool>(
+      context: context,
+      builder: (dialog) => AlertDialog(
+        title: const Text('安装包下载完成'),
+        content: Text(Platform.isIOS
+          ? '已通过完整性校验。请保存 IPA 到文件，再使用 Sideloadly 签名安装。'
+          : '已通过完整性校验。请保存 APK 到下载文件夹，再打开并确认系统安装。'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(dialog, false), child: const Text('稍后')),
+          FilledButton(onPressed: () => Navigator.pop(dialog, true), child: const Text('保存安装包')),
+        ],
+      ),
+    );
+    if (save == true && mounted) {
+      try {
+        final saved = await TransferActions.saveToFolder(downloaded.path);
+        if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(saved ? '安装包已保存' : '已取消保存，安装包仍在 App 中')));
+      } catch (_) {
+        if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('保存未完成，安装包仍在 App 中；可以重新点击更新保存。')));
+      }
     }
   }
 
@@ -370,7 +435,11 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
           ]),
         ])),
       )),
-      if (_availableUpdate != null) TextButton.icon(onPressed: _checkingUpdate ? null : () => _checkUpdate(true), icon: const Icon(Icons.system_update_alt), label: Text('发现新版本 ${_availableUpdate!.version} · 下载新版')),
+      if (_updateProgress != null) Padding(padding: const EdgeInsets.fromLTRB(16, 4, 16, 6), child: Column(children: [
+        Text('正在下载新版 ${(_updateProgress! * 100).toStringAsFixed(0)}%'),
+        LinearProgressIndicator(value: _updateProgress),
+      ])),
+      if (_availableUpdate != null && _updateProgress == null) TextButton.icon(onPressed: _checkingUpdate ? null : () => _checkUpdate(true), icon: const Icon(Icons.system_update_alt), label: Text('发现新版本 ${_availableUpdate!.version} · 下载新版')),
       if (_busy || _connecting) LinearProgressIndicator(value: _progress),
       const Padding(padding: EdgeInsets.fromLTRB(22, 12, 22, 8), child: Align(alignment: Alignment.centerLeft, child: Text('传输记录', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)))),
       Expanded(child: _items.isEmpty

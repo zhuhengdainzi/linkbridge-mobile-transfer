@@ -10,7 +10,7 @@ class UpdateInfo {
 }
 
 class UpdateService {
-  static const currentVersion = '0.3.3';
+  static const currentVersion = '0.3.4';
   static const repo = 'https://github.com/zhuhengdainzi/linkbridge-mobile-transfer';
   static const api = 'https://api.github.com/repos/zhuhengdainzi/linkbridge-mobile-transfer/releases?per_page=20';
   static const names = [

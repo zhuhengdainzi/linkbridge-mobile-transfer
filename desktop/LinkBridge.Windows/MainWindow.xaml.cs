@@ -11,7 +11,9 @@ public partial class MainWindow : Window
 {
     private LinkService? service;
     private readonly CancellationTokenSource stopping = new();
-    private bool closed, ready, checkingUpdate;
+    private bool closed, closing, ready, starting, checkingUpdate;
+    private string? pendingUpdate;
+    private string startupError = "";
     private readonly ObservableCollection<Row> rows = new();
     public MainWindow()
     {
@@ -20,16 +22,53 @@ public partial class MainWindow : Window
     }
     private async void OnLoaded(object sender, RoutedEventArgs args)
     {
+        await StartServiceAsync();
+        await CheckUpdateAsync(false);
+    }
+    private async void RetryService(object sender, RoutedEventArgs args) => await StartServiceAsync();
+    private async Task StartServiceAsync()
+    {
+        if (starting || ready || closing) return;
+        starting = true;
+        RetryButton.IsEnabled = false;
+        StatusText.Text = "正在启动 HTTPS 传输服务…";
+        startupError = "";
+        LinkService? candidate = null;
         try
         {
-            service = new LinkService(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LinkBridge"));
+            candidate = new LinkService(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LinkBridge"));
+            await candidate.StartAsync(stopping.Token);
+            if (closing) { await candidate.DisposeAsync(); return; }
+            service = candidate;
             service.Store.Changed += () => Dispatcher.InvokeAsync(RefreshHistory);
-            await service.StartAsync(stopping.Token);
-            ready = true; StatusText.Text = $"连接服务正常 · HTTPS {service.Port}";
-            RefreshAddresses(sender, args); RefreshHistory();
+            ready = true;
+            RetryButton.Visibility = Visibility.Collapsed;
+            StatusText.Text = $"连接服务正常 · HTTPS {service.Port}";
+
         }
-        catch (Exception e) { StatusText.Text = "启动失败：" + e.Message; }
-        await CheckUpdateAsync(false);
+        catch (Exception e)
+        {
+            if (candidate is not null) { try { await candidate.DisposeAsync(); } catch { } }
+            service = null;
+            ready = false;
+            if (!closing)
+            {
+                startupError = "传输服务未启动：" + e.GetBaseException().Message;
+                StatusText.Text = startupError + "。请确认旧版已退出，再点击重试服务。";
+                PairingQr.Source = null;
+                PairingHint.Text = "服务未启动，二维码暂不可用";
+                RetryButton.Visibility = Visibility.Visible;
+            }
+        }
+        finally { starting = false; if (!closing) RetryButton.IsEnabled = true; }
+        // A QR or history rendering failure must not shut down a working listener.
+        if (ready && !closing)
+        {
+            try { RefreshNetwork(); }
+            catch (Exception e) { PairingHint.Text = "网络地址刷新失败，请重试"; StatusText.Text = e.GetBaseException().Message; }
+            try { RefreshHistory(); }
+            catch (Exception e) { StatusText.Text = "历史加载失败：" + e.GetBaseException().Message; }
+        }
     }
     private async void CheckUpdate(object sender, RoutedEventArgs args) => await CheckUpdateAsync(true);
     private async Task CheckUpdateAsync(bool manual)
@@ -48,13 +87,69 @@ public partial class MainWindow : Window
             }
             UpdateButton.Content = "新版 " + update.Version;
             var result = MessageBox.Show(this,
-                $"当前版本 {UpdateService.CurrentVersion}\n发现新版本 {update.Version}（{update.Size / 1048576.0:F1} MB）。\n是否打开官方下载？下载后关闭旧程序并运行新版 EXE，原数据会保留。",
+                $"当前版本 {UpdateService.CurrentVersion}\n发现新版本 {update.Version}（{update.Size / 1048576.0:F1} MB）。\n是否立即下载新版？下载完成后可自动关闭旧版并启动新版，原数据保留。",
                 "发现新版本", MessageBoxButton.YesNo, MessageBoxImage.Information);
             if (result == MessageBoxResult.Yes)
-                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(update.Download.AbsoluteUri) { UseShellExecute = true });
+                await DownloadUpdateAsync(update);
         }
         catch (Exception e) { if (manual && !closed) MessageBox.Show(this, "检查更新失败，请稍后重试：" + e.Message, "检查更新"); }
-        finally { checkingUpdate = false; if (!closed) UpdateButton.IsEnabled = true; }
+        finally { checkingUpdate = false; if (!closed && !closing) { UpdateButton.IsEnabled = true; UpdateButton.Content = "检查更新"; } }
+    }
+    private async Task DownloadUpdateAsync(UpdateInfo update)
+    {
+        string path;
+        try
+        {
+            var root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LinkBridge", "Updates");
+            var progress = new Progress<double>(value =>
+            {
+                if (!closing) UpdateButton.Content = $"下载中 {value:P0}";
+            });
+            path = await UpdateDownloadService.DownloadAsync(update, root, progress, stopping.Token);
+        }
+        catch (Exception e)
+        {
+            if (!closing) ShowDownloadFallback(update.Download, e.GetBaseException().Message);
+            return;
+        }
+        if (closing) return;
+        UpdateButton.Content = "下载完成";
+        var answer = MessageBox.Show(this,
+            $"新版已下载并通过 SHA-256 完整性校验。\n{path}\n\n是否关闭旧程序、立即运行新版？",
+            "更新下载成功", MessageBoxButton.YesNo, MessageBoxImage.Information);
+        if (answer == MessageBoxResult.Yes)
+        {
+            pendingUpdate = path;
+            Close();
+        }
+        else
+        {
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", "/select,\"" + path + "\"") { UseShellExecute = true });
+        }
+    }
+    private void ShowDownloadFallback(Uri address, string error)
+    {
+        var dialog = new Window
+        {
+            Title = "更新下载失败", Owner = this, Width = 560, SizeToContent = SizeToContent.Height,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner, ResizeMode = ResizeMode.NoResize,
+            Background = System.Windows.Media.Brushes.White
+        };
+        var panel = new StackPanel { Margin = new Thickness(18) };
+        panel.Children.Add(new TextBlock { Text = "下载失败，未保留不完整安装包。请复制地址到浏览器下载。\n" + error,
+            TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 10) });
+        panel.Children.Add(new TextBox { Text = address.AbsoluteUri, IsReadOnly = true, TextWrapping = TextWrapping.Wrap,
+            AcceptsReturn = true, Padding = new Thickness(8) });
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right,
+            Margin = new Thickness(0, 14, 0, 0) };
+        var copy = new Button { Content = "复制地址", Padding = new Thickness(12, 7) };
+        copy.Click += (_, _) => { try { Clipboard.SetText(address.AbsoluteUri); copy.Content = "已复制"; } catch { MessageBox.Show(dialog, "请鼠标选择地址后 Ctrl+C。"); } };
+        var browser = new Button { Content = "浏览器下载", Padding = new Thickness(12, 7), Margin = new Thickness(8, 0, 0, 0) };
+        browser.Click += (_, _) => { try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(address.AbsoluteUri) { UseShellExecute = true }); } catch { MessageBox.Show(dialog, "请复制地址到浏览器。"); } };
+        var close = new Button { Content = "关闭", Padding = new Thickness(12, 7), Margin = new Thickness(8, 0, 0, 0) };
+        close.Click += (_, _) => dialog.Close();
+        buttons.Children.Add(copy); buttons.Children.Add(browser); buttons.Children.Add(close);
+        panel.Children.Add(buttons); dialog.Content = panel; dialog.ShowDialog();
     }
     private void RefreshHistory()
     {
@@ -84,7 +179,12 @@ public partial class MainWindow : Window
         }
         return null;
     }
-    private void RefreshAddresses(object sender, RoutedEventArgs args)
+    private async void RefreshAddresses(object sender, RoutedEventArgs args)
+    {
+        if (!ready) { await StartServiceAsync(); return; }
+        RefreshNetwork();
+    }
+    private void RefreshNetwork()
     {
         var old = Addresses.Text;
         var list = LinkService.LocalAddresses();
@@ -100,10 +200,21 @@ public partial class MainWindow : Window
         Dispatcher.InvokeAsync(UpdateQr);
     private void UpdateQr()
     {
-        if (!ready || service is null || Addresses.SelectedItem is not string address)
-        { PairingQr.Source = null; PairingHint.Text = "等待可用的网络地址"; return; }
-        PairingQr.Source = PairingQrService.Render(service.Pairing(address));
-        PairingHint.Text = $"在手机 App 中扫码 · {address}:{service.Port}";
+        if (!ready || service is null)
+        { PairingQr.Source = null; PairingHint.Text = startupError.Length == 0 ? "正在准备服务…" : "服务未启动，请重试服务"; return; }
+        if (Addresses.SelectedItem is not string address)
+        { PairingQr.Source = null; PairingHint.Text = "无可用网络地址，请连接网络后刷新"; return; }
+        try
+        {
+            PairingQr.Source = PairingQrService.Render(service.Pairing(address));
+            PairingHint.Text = $"在手机 App 中扫码 · {address}:{service.Port}";
+        }
+        catch (Exception e)
+        {
+            PairingQr.Source = null;
+            PairingHint.Text = "二维码生成失败，可先复制链接，或刷新网络重试";
+            StatusText.Text = "二维码生成失败：" + e.GetBaseException().Message;
+        }
     }
     private void CopyPairing(object sender, RoutedEventArgs args)
     {
@@ -130,7 +241,20 @@ public partial class MainWindow : Window
     }
     private async void OnClosing(object? sender, CancelEventArgs args)
     {
-        if (closed) return; args.Cancel = true; stopping.Cancel(); try { if (service is not null) await service.DisposeAsync(); } finally { closed = true; Close(); }
+        if (closed) return;
+        args.Cancel = true;
+        if (closing) return;
+        closing = true;
+        stopping.Cancel();
+        try
+        {
+            if (service is not null) { await service.DisposeAsync(); service = null; }
+            // Launch only after the listener is closed, so the new version can bind 17443.
+            if (pendingUpdate is not null)
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(pendingUpdate) { UseShellExecute = true });
+        }
+        catch (Exception e) { if (pendingUpdate is not null) MessageBox.Show(this, "新版不能自动启动。请手动运行：" + pendingUpdate + "\n" + e.Message); }
+        finally { closed = true; Close(); }
     }
     public sealed record Row(TransferItem Item) { public bool IsOutgoing => Item.Direction == "pc"; public bool IsFile => Item.Kind == "file"; public string Time => Item.Time.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss"); public string Direction=>Item.Direction=="pc"?"电脑":"手机"; public string Kind=>Item.Kind=="file"?"文件":"文字"; public string Content=>Item.Kind=="file"?Item.Name:Item.Text; public string Size=>Item.Kind=="file"?$"{Item.Size:N0} B":""; }
 }
