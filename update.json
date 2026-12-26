@@ -1,0 +1,26 @@
+[
+  {
+    "tag_name": "v0.3.0-preview",
+    "draft": false,
+    "assets": [
+      {
+        "name": "LinkBridge-Android-arm64.apk",
+        "browser_download_url": "https://github.com/zhuhengdainzi/linkbridge-mobile-transfer/releases/download/v0.3.0-preview/LinkBridge-Android-arm64.apk",
+        "digest": "sha256:5d320825eecb7841a21906603e605644cffb0bd2b5b86ed43b0af9be2bb17cfc",
+        "size": 104926975
+      },
+      {
+        "name": "LinkBridge-Windows-x64.exe",
+        "browser_download_url": "https://github.com/zhuhengdainzi/linkbridge-mobile-transfer/releases/download/v0.3.0-preview/LinkBridge-Windows-x64.exe",
+        "digest": "sha256:32ed06ec2e91a02bf71567f223e2abb4623ef1d0ea67b06ec9006d1a07ac36d5",
+        "size": 167839978
+      },
+      {
+        "name": "LinkBridge-iOS-unsigned.ipa",
+        "browser_download_url": "https://github.com/zhuhengdainzi/linkbridge-mobile-transfer/releases/download/v0.3.0-preview/LinkBridge-iOS-unsigned.ipa",
+        "digest": "sha256:dcdf323e0437cdd35018f0fc1e2c17a06fc93e2f61479db0440bb32c1d575b34",
+        "size": 8283136
+      }
+    ]
+  }
+]
