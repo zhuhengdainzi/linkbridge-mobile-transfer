@@ -1,0 +1,20 @@
+"""Static structural regression for the WPF chat view. WPF compiler separately validates the XAML."""
+from pathlib import Path
+from xml.etree import ElementTree as ET
+root = Path(__file__).resolve().parents[1]
+ns = {"w": "http://schemas.microsoft.com/winfx/2006/xaml/presentation"}
+x = "{http://schemas.microsoft.com/winfx/2006/xaml}"
+tree = ET.parse(root / "desktop/LinkBridge.Windows/MainWindow.xaml")
+boxes = tree.findall(".//w:DataTemplate//w:TextBox", ns)
+assert len(boxes) == 1
+box = boxes[0]
+assert box.attrib["IsReadOnly"] == "True"
+assert box.attrib["Text"] == "{Binding Content, Mode=OneWay}"
+assert box.attrib["TextWrapping"] == "Wrap"
+assert not any(button.get("Click") == "CopyText" for button in tree.findall(".//w:Button", ns))
+assert any(button.get("Click") == "SaveFile" for button in tree.findall(".//w:Button", ns))
+triggers = tree.findall(".//w:DataTemplate.Triggers/w:DataTrigger", ns)
+outgoing = next(t for t in triggers if t.get("Binding") == "{Binding IsOutgoing}")
+assert any(s.get("Property") == "Background" and s.get("Value") == "#A8ED91" for s in outgoing)
+assert any(s.get("Property") == "HorizontalAlignment" and s.get("Value") == "Right" for s in outgoing)
+print("Windows selectable chat and directional bubble structural checks passed.")

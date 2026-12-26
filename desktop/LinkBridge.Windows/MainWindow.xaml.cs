@@ -1,4 +1,7 @@
 using System.ComponentModel;
+using System.Collections.ObjectModel;
+using System.Windows.Controls;
+using System.Windows.Media;
 using System.IO;
 using System.Windows;
 using Microsoft.Win32;
@@ -9,7 +12,12 @@ public partial class MainWindow : Window
     private LinkService? service;
     private readonly CancellationTokenSource stopping = new();
     private bool closed, ready, checkingUpdate;
-    public MainWindow() => InitializeComponent();
+    private readonly ObservableCollection<Row> rows = new();
+    public MainWindow()
+    {
+        InitializeComponent();
+        History.ItemsSource = rows;
+    }
     private async void OnLoaded(object sender, RoutedEventArgs args)
     {
         try
@@ -51,7 +59,30 @@ public partial class MainWindow : Window
     private void RefreshHistory()
     {
         if (service is null) return;
-        History.ItemsSource = service.Store.List().Select(x => new Row(x)).ToArray();
+        // Preserve existing row controls so newly arriving messages do not
+        // destroy text selection/focus. Display chronologically like a chat.
+        var scroll = FindDescendant<ScrollViewer>(History);
+        bool follow = rows.Count == 0 || scroll is null ||
+            scroll.VerticalOffset >= scroll.ScrollableHeight - 1;
+        var latest = service.Store.List().OrderBy(x => x.Time)
+            .ThenBy(x => x.Id).ToArray();
+        var ids = latest.Select(x => x.Id).ToHashSet();
+        for (int i = rows.Count - 1; i >= 0; i--)
+            if (!ids.Contains(rows[i].Item.Id)) rows.RemoveAt(i);
+        var known = rows.Select(x => x.Item.Id).ToHashSet();
+        for (int i = 0; i < latest.Length; i++)
+            if (known.Add(latest[i].Id)) rows.Insert(i, new Row(latest[i]));
+        if (follow && rows.Count > 0) History.ScrollIntoView(rows[^1]);
+    }
+    private static T? FindDescendant<T>(DependencyObject parent) where T : DependencyObject
+    {
+        for (int i = 0; i < VisualTreeHelper.GetChildrenCount(parent); i++)
+        {
+            var child = VisualTreeHelper.GetChild(parent, i);
+            if (child is T match) return match;
+            if (FindDescendant<T>(child) is T nested) return nested;
+        }
+        return null;
     }
     private void RefreshAddresses(object sender, RoutedEventArgs args)
     {
@@ -91,16 +122,9 @@ public partial class MainWindow : Window
         try { await using var source = File.OpenRead(dialog.FileName); StatusText.Text="正在准备文件…"; await service.Store.AddFileAsync(Path.GetFileName(dialog.FileName), source, "pc", source.Length, null, stopping.Token); StatusText.Text="文件已准备，手机刷新后可下载"; }
         catch (Exception e) { StatusText.Text="发送失败：" + e.Message; }
     }
-    private void CopyText(object sender, RoutedEventArgs args)
-    {
-        if (History.SelectedItem is not Row row || row.Item.Kind == "file")
-        { StatusText.Text = "请选择一条文字记录"; return; }
-        try { Clipboard.SetText(row.Item.Text); StatusText.Text = "文字已复制"; }
-        catch (Exception e) { StatusText.Text = "复制失败：" + e.Message; }
-    }
     private void SaveFile(object sender, RoutedEventArgs args)
     {
-        if (service is null || History.SelectedItem is not Row row || row.Item.Kind != "file") return;
+        if (service is null || sender is not FrameworkElement { DataContext: Row row } || !row.IsFile) return;
         var dialog = new SaveFileDialog { FileName = row.Item.Name }; if (dialog.ShowDialog() != true) return;
         try { File.Copy(service.Store.FilePath(row.Item), dialog.FileName, true); StatusText.Text="已保存文件"; } catch(Exception e) { MessageBox.Show(e.Message); }
     }
@@ -108,5 +132,5 @@ public partial class MainWindow : Window
     {
         if (closed) return; args.Cancel = true; stopping.Cancel(); try { if (service is not null) await service.DisposeAsync(); } finally { closed = true; Close(); }
     }
-    public sealed record Row(TransferItem Item) { public string Time => Item.Time.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss"); public string Direction=>Item.Direction=="pc"?"电脑":"手机"; public string Kind=>Item.Kind=="file"?"文件":"文字"; public string Content=>Item.Kind=="file"?Item.Name:Item.Text; public string Size=>Item.Kind=="file"?$"{Item.Size:N0} B":""; }
+    public sealed record Row(TransferItem Item) { public bool IsOutgoing => Item.Direction == "pc"; public bool IsFile => Item.Kind == "file"; public string Time => Item.Time.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss"); public string Direction=>Item.Direction=="pc"?"电脑":"手机"; public string Kind=>Item.Kind=="file"?"文件":"文字"; public string Content=>Item.Kind=="file"?Item.Name:Item.Text; public string Size=>Item.Kind=="file"?$"{Item.Size:N0} B":""; }
 }

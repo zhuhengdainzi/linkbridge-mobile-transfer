@@ -50,3 +50,6 @@ Update manifest: the CI publishes update.json only when all platform packages ha
 
 ## 0.3.2 上传与跨网诊断
 手机附件菜单支持拍照、系统相册（可多选）、文件（可多选）；点击输入框以外的区域或滚动记录收起键盘。Windows 发送文字采用纸飞机图标。连接卡片标明是否已记住组网地址；Windows 刷新网络后显示组网地址。断网后轮询最长等待 6 秒，再重试已知地址；App 回到前台立即尝试刷新。手机和电脑须连接同一可信 Tailscale Tailnet，且 Windows 允许该网络访问 17443，不开放公网端口。
+
+## 0.3.3 Windows 聊天样式
+Windows 传输记录改为微信式聊天气泡，电脑发出消息右侧浅绿色，手机发来左侧白色；鼠标直接拖选文字、Ctrl+C 或右键复制，无需复制按钮。文件消息单独显示“另存文件”入口。新增消息增量插入，保留已有消息选择。
