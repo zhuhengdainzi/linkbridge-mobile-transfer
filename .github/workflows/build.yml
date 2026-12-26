@@ -45,6 +45,37 @@ jobs:
           if ! gh release view v0.3.6-preview >/dev/null 2>&1; then
             gh release create v0.3.6-preview --target "${{ steps.source.outputs.sha }}" --prerelease --title 'LinkBridge 0.3.6 Preview' --notes 'Private Cloudflare relay with one-time PC activation and automatic fallback to a pinned end-to-end TLS connection; LAN remains preferred. No separate VPN app. Free quota applies. iOS IPA is unsigned, Android debug-signed, Windows portable EXE unsigned. No physical-device testing yet.'
           fi
+  prepare-ios-deps:
+    needs: prepare-release
+    if: inputs.platform == 'all' || inputs.platform == 'ios' || inputs.platform == 'mobile'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      PUB_CACHE: ${{ runner.temp }}/lb-pub-cache
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          ref: ${{ needs.prepare-release.outputs.source_sha }}
+      - name: Resolve Flutter application dependencies on Linux
+        run: |
+          git clone --depth 1 --branch 3.50.4 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          test "$(git -C "$RUNNER_TEMP/flutter" rev-parse HEAD)" = fd84ba6db81a704a5cc59ea539c3ecc244c930b3
+          export PATH="$RUNNER_TEMP/flutter/bin:$PATH"
+          flutter --version
+          cd mobile
+          python3 bootstrap.py
+          flutter pub get
+          tar -czf "$RUNNER_TEMP/lb-pub-cache.tar.gz" -C "$PUB_CACHE" hosted hosted-hashes
+          cp pubspec.lock "$RUNNER_TEMP/lb-pubspec.lock"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ios-pub-cache
+          path: |
+            ${{ runner.temp }}/lb-pub-cache.tar.gz
+            ${{ runner.temp }}/lb-pubspec.lock
+          retention-days: 1
+          if-no-files-found: error
   windows:
     needs: prepare-release
     if: inputs.platform == 'all' || inputs.platform == 'windows' || inputs.platform == 'desktop-android'
@@ -166,10 +197,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload v0.3.6-preview LinkBridge-Android-arm64.apk --clobber
   ios:
-    needs: prepare-release
+    needs: [prepare-release, prepare-ios-deps]
     if: inputs.platform == 'all' || inputs.platform == 'ios' || inputs.platform == 'mobile'
     runs-on: macos-26-intel
     timeout-minutes: 35
+    env:
+      PUB_CACHE: ${{ runner.temp }}/lb-pub-cache
     permissions:
       contents: write
     steps:
@@ -177,6 +210,14 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ needs.prepare-release.outputs.source_sha }}
+      - uses: actions/download-artifact@v6
+        with:
+          name: ios-pub-cache
+          path: ${{ runner.temp }}/lb-ios-deps
+      - name: Restore verified dependency source cache
+        run: |
+          mkdir -p "$PUB_CACHE"
+          tar -xzf "$RUNNER_TEMP/lb-ios-deps/lb-pub-cache.tar.gz" -C "$PUB_CACHE"
       - name: Install Flutter
         run: |
           git clone --depth 1 --branch 3.50.4 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
@@ -188,13 +229,14 @@ jobs:
           xcodebuild -version
           cd mobile
           python3 bootstrap.py
-          flutter pub get
+          cp "$RUNNER_TEMP/lb-ios-deps/lb-pubspec.lock" pubspec.lock
+          flutter pub get --offline
           flutter analyze --no-fatal-infos
           flutter test
       - name: Compile unsigned iOS IPA
         run: |
           cd mobile
-          flutter build ios --release --no-codesign
+          flutter build ios --release --no-codesign --no-pub
           mkdir -p "$RUNNER_TEMP/ipa/Payload"
           ditto build/ios/iphoneos/Runner.app "$RUNNER_TEMP/ipa/Payload/Runner.app"
           cd "$RUNNER_TEMP/ipa"
