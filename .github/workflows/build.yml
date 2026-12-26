@@ -22,39 +22,16 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v6
-      - name: Import verified online-update source once
+      - name: Import verified cross-network source once
         id: source
         run: |
-          if [ ! -f mobile/lib/services/update_service.dart ]; then
-            echo "88416264ff972df04335955e55f5a0a5b4fa266f4c82ae3301703e7e61ed0b89  linkbridge-v030-update.zip" | sha256sum -c -
-            unzip -oq linkbridge-v030-update.zip
+          if [ ! -f mobile/lib/services/connection_router.dart ]; then
+            echo "002ceb6d5be1228f1e37a934bf334412b10a721c930f068cd1ab555d9774e6a7  linkbridge-v031-remote.zip" | sha256sum -c -
+            unzip -oq linkbridge-v031-remote.zip
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add desktop mobile tests README.md
-            git commit -m "Add online version checking and update notification"
-            git push origin HEAD:main
-          fi
-          if ! grep -q 'raw.githubusercontent.com' mobile/lib/services/update_service.dart; then
-            python3 - <<'PY'
-          from pathlib import Path
-          origin = 'https://raw.githubusercontent.com/zhuhengdainzi/linkbridge-mobile-transfer/main/update.json'
-          p = Path('desktop/LinkBridge.Core/UpdateService.cs')
-          s = p.read_text(encoding='utf-8')
-          assert 'var json = await client.GetStringAsync(Api, ct);' in s
-          s = s.replace('var json = await client.GetStringAsync(Api, ct);', 'string json;\n        try { json = await client.GetStringAsync("' + origin + '", ct); }\n        catch when (!ct.IsCancellationRequested) { json = await client.GetStringAsync(Api, ct); }')
-          p.write_text(s, encoding='utf-8')
-          p = Path('mobile/lib/services/update_service.dart')
-          s = p.read_text(encoding='utf-8')
-          assert 'Future<UpdateInfo?> check() async {' in s
-          s = s.replace('Future<UpdateInfo?> check() async {', 'Future<UpdateInfo?> check() async {\n    try { return await _fetch("' + origin + '"); }\n    catch (_) { return await _fetch(api); }\n  }\n\n  Future<UpdateInfo?> _fetch(String feed) async {').replace('client.getUrl(Uri.parse(api))', 'client.getUrl(Uri.parse(feed))')
-          p.write_text(s, encoding='utf-8')
-          p = Path('README.md')
-          p.write_text(p.read_text(encoding='utf-8') + '\nUpdate manifest: the CI publishes update.json only when all platform packages have been built and verified, to avoid shared API rate limits. GitHub REST is a fallback.\n', encoding='utf-8')
-          PY
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add desktop mobile README.md
-            git commit -m "Use published static update manifest with API fallback"
+            git commit -m "Remember paired computer across LAN and Tailscale"
             git push origin HEAD:main
           fi
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
@@ -62,8 +39,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ! gh release view v0.3.0-preview >/dev/null 2>&1; then
-            gh release create v0.3.0-preview --target "${{ steps.source.outputs.sha }}" --prerelease --title 'LinkBridge 0.3.0 Preview' --notes 'QR pairing, refreshed UI, Windows TLS compatibility, native file saving, text copy and online update notifications. Personal-device test version. Android APK uses debug signing; iOS IPA is unsigned and requires your own signing. Windows portable EXE is unsigned. Use only on trusted LAN or Tailscale networks, not public Internet ports. No physical-device testing yet.'
+          if ! gh release view v0.3.1-preview >/dev/null 2>&1; then
+            gh release create v0.3.1-preview --target "${{ steps.source.outputs.sha }}" --prerelease --title 'LinkBridge 0.3.1 Preview' --notes 'QR pairing, refreshed UI, Windows TLS compatibility, native file saving, text copy and online update notifications, remembered LAN/Tailscale routes and automatic reconnect. Personal-device test version. Android APK uses debug signing; iOS IPA is unsigned and requires your own signing. Windows portable EXE is unsigned. Use only on trusted LAN or Tailscale networks, not public Internet ports. No physical-device testing yet.'
           fi
   windows:
     needs: prepare-release
@@ -99,7 +76,7 @@ jobs:
       - name: Publish EXE directly
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload v0.3.0-preview LinkBridge-Windows-x64.exe --clobber
+        run: gh release upload v0.3.1-preview LinkBridge-Windows-x64.exe --clobber
   android:
     needs: prepare-release
     if: inputs.platform == 'all' || inputs.platform == 'android'
@@ -168,7 +145,7 @@ jobs:
       - name: Publish APK directly
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload v0.3.0-preview LinkBridge-Android-arm64.apk --clobber
+        run: gh release upload v0.3.1-preview LinkBridge-Android-arm64.apk --clobber
   ios:
     needs: prepare-release
     if: inputs.platform == 'all' || inputs.platform == 'ios'
@@ -213,7 +190,7 @@ jobs:
       - name: Publish IPA directly
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload v0.3.0-preview LinkBridge-iOS-unsigned.ipa --clobber
+        run: gh release upload v0.3.1-preview LinkBridge-iOS-unsigned.ipa --clobber
   publish-update-manifest:
     needs: [prepare-release, windows, android, ios]
     if: ${{ always() && needs.prepare-release.result == 'success' && (needs.windows.result == 'success' || needs.windows.result == 'skipped') && (needs.android.result == 'success' || needs.android.result == 'skipped') && (needs.ios.result == 'success' || needs.ios.result == 'skipped') }}
@@ -227,7 +204,7 @@ jobs:
       - name: Publish only complete verified release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: v0.3.0-preview
+          TAG: v0.3.1-preview
         run: |
           gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" > "$RUNNER_TEMP/release.json"
           python3 - <<'PY'
