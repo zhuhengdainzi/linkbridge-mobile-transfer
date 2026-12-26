@@ -24,17 +24,17 @@ jobs:
       - uses: actions/checkout@v6
         with:
           ref: main
-      - name: Import verified 0.3.6 embedded relay source once
+      - name: Import verified 0.3.7 media chat source once
         id: source
         run: |
-          if [ ! -f desktop/LinkBridge.Core/RelayHostService.cs ]; then
-            grep -q "^version: 0.3.5+10$" mobile/pubspec.yaml
-            echo "9ab43366ca746ca4150e92228e7c768da4775f3d3cf1b7be5b0fec042c9c4f18  linkbridge-v036-relay.zip" | sha256sum -c -
-            unzip -oq linkbridge-v036-relay.zip
+          if [ ! -f desktop/LinkBridge.Core/PreviewValidator.cs ]; then
+            grep -q "^version: 0.3.6+11$" mobile/pubspec.yaml
+            echo "0cfd8ab3584fdb2b197394f6638bf501cae2578588c4ac2ee20b566eadd13d63  linkbridge-v037-media.zip" | sha256sum -c -
+            unzip -oq linkbridge-v037-media.zip
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add desktop mobile relay tests README.md
-            git commit -m "Implement embedded private relay and preserve LAN connection"
+            git commit -m "Implement unified media chat cards and attachment actions"
             git push origin HEAD:main
           fi
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
@@ -42,8 +42,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ! gh release view v0.3.6-preview >/dev/null 2>&1; then
-            gh release create v0.3.6-preview --target "${{ steps.source.outputs.sha }}" --prerelease --title 'LinkBridge 0.3.6 Preview' --notes 'Private Cloudflare relay with one-time PC activation and automatic fallback to a pinned end-to-end TLS connection; LAN remains preferred. No separate VPN app. Free quota applies. iOS IPA is unsigned, Android debug-signed, Windows portable EXE unsigned. No physical-device testing yet.'
+          if ! gh release view v0.3.7-preview >/dev/null 2>&1; then
+            gh release create v0.3.7-preview --target "${{ steps.source.outputs.sha }}" --prerelease --title 'LinkBridge 0.3.7 Preview' --notes 'Unified chat attachment panel, file cards, photo and video previews and integrity-checked media downloads for playback. Preserves LAN-first and private Cloudflare relay; one-time PC activation and free quota apply. iOS IPA is unsigned, Android debug-signed, Windows portable EXE unsigned. No physical-device testing yet.'
           fi
   prepare-ios-deps:
     needs: prepare-release
@@ -114,7 +114,7 @@ jobs:
       - name: Publish EXE directly
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload v0.3.6-preview LinkBridge-Windows-x64.exe --clobber
+        run: gh release upload v0.3.7-preview LinkBridge-Windows-x64.exe --clobber
   android:
     needs: prepare-release
     if: inputs.platform == 'all' || inputs.platform == 'android' || inputs.platform == 'mobile' || inputs.platform == 'desktop-android'
@@ -195,7 +195,7 @@ jobs:
       - name: Publish APK directly
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload v0.3.6-preview LinkBridge-Android-arm64.apk --clobber
+        run: gh release upload v0.3.7-preview LinkBridge-Android-arm64.apk --clobber
   ios:
     needs: [prepare-release, prepare-ios-deps]
     if: inputs.platform == 'all' || inputs.platform == 'ios' || inputs.platform == 'mobile'
@@ -251,7 +251,7 @@ jobs:
       - name: Publish IPA directly
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload v0.3.6-preview LinkBridge-iOS-unsigned.ipa --clobber
+        run: gh release upload v0.3.7-preview LinkBridge-iOS-unsigned.ipa --clobber
   publish-update-manifest:
     needs: [prepare-release, windows, android, ios]
     if: ${{ always() && needs.prepare-release.result == 'success' && (needs.windows.result == 'success' || needs.windows.result == 'skipped') && (needs.android.result == 'success' || needs.android.result == 'skipped') && (needs.ios.result == 'success' || needs.ios.result == 'skipped') }}
@@ -265,7 +265,7 @@ jobs:
       - name: Publish only complete verified release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: v0.3.6-preview
+          TAG: v0.3.7-preview
         run: |
           gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" > "$RUNNER_TEMP/release.json"
           python3 - <<'PY'
