@@ -18,3 +18,12 @@ outgoing = next(t for t in triggers if t.get("Binding") == "{Binding IsOutgoing}
 assert any(s.get("Property") == "Background" and s.get("Value") == "#A8ED91" for s in outgoing)
 assert any(s.get("Property") == "HorizontalAlignment" and s.get("Value") == "Right" for s in outgoing)
 print("Windows selectable chat and directional bubble structural checks passed.")
+# Original shell palette; only the chat area uses green.
+assert tree.getroot().get("Background") == "#EEF3F9"
+assert tree.getroot().get("Foreground") == "#18334C"
+assert any(b.get("Background") == "#173B68" for b in tree.findall(".//w:Border", ns))
+assert any(b.get("Background") == "#EDF5FF" for b in tree.findall(".//w:Border", ns))
+assert any(b.get("Background") == "#E2ECF7" for b in tree.findall(".//w:Border", ns))
+history = next(b for b in tree.findall(".//w:ListView", ns) if b.get(x+"Name") == "History")
+assert history.get("Background") == "#E8F1E9"
+print("Original shell palette and chat-only green palette verified.")
