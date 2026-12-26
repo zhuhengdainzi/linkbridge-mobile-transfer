@@ -7,6 +7,7 @@ void main() {
   final encoded = Platform.environment['LINKBRIDGE_TEST_PAIRING'];
   final phase = Platform.environment['LINKBRIDGE_TEST_PHASE'];
   test('real HTTPS transfer through isolated routed network ($phase)', () async {
+    HttpOverrides.global = null; // Use the real HTTPS connection in this integration fixture.
     final pairing = Pairing.parse(encoded!);
     // Actual authenticated TLS probe and data plane, not a mocked probe.
     final peer = await ConnectionRouter.connect(pairing);
