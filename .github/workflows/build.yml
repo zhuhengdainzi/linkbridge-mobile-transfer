@@ -6,7 +6,7 @@ on:
         description: Select platform to build
         type: choice
         default: all
-        options: [all, windows, android, ios]
+        options: [all, windows, android, ios, mobile]
 permissions:
   contents: read
 concurrency:
@@ -86,7 +86,7 @@ jobs:
         run: gh release upload v0.3.5-preview LinkBridge-Windows-x64.exe --clobber
   android:
     needs: prepare-release
-    if: inputs.platform == 'all' || inputs.platform == 'android'
+    if: inputs.platform == 'all' || inputs.platform == 'android' || inputs.platform == 'mobile'
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     permissions:
@@ -161,7 +161,7 @@ jobs:
         run: gh release upload v0.3.5-preview LinkBridge-Android-arm64.apk --clobber
   ios:
     needs: prepare-release
-    if: inputs.platform == 'all' || inputs.platform == 'ios'
+    if: inputs.platform == 'all' || inputs.platform == 'ios' || inputs.platform == 'mobile'
     runs-on: macos-26-intel
     timeout-minutes: 35
     permissions:
