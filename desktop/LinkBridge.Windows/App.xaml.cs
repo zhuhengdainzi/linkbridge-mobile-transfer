@@ -27,6 +27,10 @@ public partial class App : Application
             }
             return;
         }
-        new MainWindow().Show();
+        var files=ExplorerShare.Files(e.Args);
+        if(files.Length>0 && await ExplorerShare.Forward(files)){Shutdown();return;}
+        ExplorerShare.RefreshShortcut();
+        var window=new MainWindow(files);
+        window.Show();
     }
 }

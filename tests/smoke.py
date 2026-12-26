@@ -26,7 +26,7 @@ def test(directory):
         status, health = req("GET","/api/health")
         assert status == 200
         health = json.loads(health)
-        assert health["version"] == 2 and isinstance(health["addresses"], list)
+        assert health["version"] == 3 and health["recordDeletion"] is True and isinstance(health["addresses"], list)
         assert all(isinstance(x, str) and len(x.split(".")) == 4 for x in health["addresses"])
         assert "alt" in uri.query # QR carries alternative routes, even when no mesh is installed
         assert req("GET","/api/items",token="bad")[0]==401
@@ -94,6 +94,17 @@ def test(directory):
         print("PASS: authenticated bounded thumbnail, original intact, invalid/oversized/wrong-target previews rejected.")
         assert not list((Path(directory)/"Transfers").glob("*.part"))
         print("PASS: certificate pin, rejected wrong token, bidirectional text, file upload/download, SHA256 mismatch rejected, HTTP range.")
+        # Only authenticated clients can remove records; payload stays in private storage.
+        delete_path="/api/items/"+item["id"]
+        assert req("DELETE",delete_path,token="bad")[0]==401
+        assert req("DELETE","/api/items",token="bad")[0]==401
+        assert req("DELETE","/api/items/invalid")[0]==400
+        assert req("DELETE",delete_path)[0]==200
+        assert req("GET","/api/files/"+item["id"])[0]==404
+        assert (Path(directory)/"Transfers"/(item["id"]+".bin")).read_bytes()==payload
+        assert not any(x["id"]==item["id"] for x in json.loads(req("GET","/api/items")[1]))
+        assert req("DELETE",delete_path)[0]==200 # idempotent
+        print("PASS: authenticated single-record deletion, invalid credential denied, bytes preserved.")
         return key,pin
     finally:
         if proc.poll() is None:
@@ -101,5 +112,5 @@ def test(directory):
 with tempfile.TemporaryDirectory() as d:
     first=test(d); second=test(d)
     assert first==second
-    assert len(list((Path(d)/"Transfers").glob("*.json")))==10
+    assert len(list((Path(d)/"Transfers").glob("*.json")))==8
     print("PASS: certificate, pairing key and transfer history survive restart.")

@@ -97,8 +97,19 @@ public sealed class LinkService : IAsyncDisposable
             if (!CryptographicOperations.FixedTimeEquals(a, b)) { context.Response.StatusCode = 401; return; }
             await next();
         });
-        server.MapGet("/api/health", () => Results.Ok(new { version = 2, mediaPreviews = true, device = Environment.MachineName, addresses = LocalAddresses().Where(IsPrivateOrMesh).OrderByDescending(IsMesh).Take(8).ToArray() }));
+        server.MapGet("/api/health", () => Results.Ok(new { version = 3, mediaPreviews = true, recordDeletion = true, device = Environment.MachineName, addresses = LocalAddresses().Where(IsPrivateOrMesh).OrderByDescending(IsMesh).Take(8).ToArray() }));
         server.MapGet("/api/items", () => Results.Ok(Store.List()));
+        server.MapDelete("/api/items/{id}", IResult (string id) =>
+        {
+            try { return Results.Ok(new { deleted = Store.DeleteRecord(id) }); }
+            catch (ArgumentException e) { return Results.BadRequest(e.Message); }
+            catch (InvalidOperationException e) { return Results.Conflict(e.Message); }
+        });
+        server.MapDelete("/api/items", IResult () =>
+        {
+            try { return Results.Ok(new { deleted = Store.ClearRecords() }); }
+            catch (InvalidOperationException e) { return Results.Conflict(e.Message); }
+        });
         server.MapPost("/api/text", async (HttpContext context) =>
         {
             try

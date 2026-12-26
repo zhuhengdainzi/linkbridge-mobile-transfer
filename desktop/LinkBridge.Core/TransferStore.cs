@@ -36,6 +36,7 @@ public sealed class TransferStore
     {
         lock (gate)
         {
+            if (!pending.ContainsKey(id) && !items.Any(x => x.Id == id)) return;
             var next = new TransferProgress(label, transferred, total, active, failed);
             if (progress.TryGetValue(id, out var previous) && previous.Active == active && previous.Label == label &&
                 previous.Failed == failed && total > 0 && Math.Abs(transferred - previous.Transferred) < Math.Max(65536, total / 100) && transferred != total) return;
@@ -46,6 +47,36 @@ public sealed class TransferStore
     public TransferItem? Find(string id) { lock (gate) return items.FirstOrDefault(x => x.Id == id); }
     public string FilePath(TransferItem item) => Path.Combine(root, item.Id + ".bin");
     public string PreviewPath(TransferItem item) => Path.Combine(root, item.Id + ".preview");
+    // The store uses opaque .bin names internally. Explorer opens a verified,
+    // human-readable copy without exposing or renaming the internal payload.
+    public async Task<string> RevealNamedFileAsync(string id, CancellationToken cancellation)
+    {
+        var item = Find(id);
+        if (item is null || item.Kind != "file") throw new InvalidOperationException("文件记录不存在");
+        string name = string.Concat(item.Name.Select(c => Path.GetInvalidFileNameChars().Contains(c) || "\\/:*?\"<>|".Contains(c) || char.IsControl(c) ? '_' : c)).Trim().TrimEnd('.');
+        if (string.IsNullOrWhiteSpace(name)) name="文件";
+        string stem=Path.GetFileNameWithoutExtension(name).ToUpperInvariant();
+        if (stem is "CON" or "PRN" or "AUX" or "NUL" || System.Text.RegularExpressions.Regex.IsMatch(stem, @"^(COM|LPT)[1-9]$")) name="_"+name;
+        string destination=Path.Combine(root,"Received",item.Id,name);
+        if (File.Exists(destination))
+        {
+            await using var existing=File.OpenRead(destination);
+            if(existing.Length==item.Size && Convert.ToHexString(await SHA256.HashDataAsync(existing,cancellation)).Equals(item.Sha256,StringComparison.OrdinalIgnoreCase)) return destination;
+            // A previously opened copy may have been edited; never overwrite it.
+            destination=Path.Combine(root,"Received",item.Id,Guid.NewGuid().ToString("N"),name);
+        }
+        Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+        string temp=destination+"."+Guid.NewGuid().ToString("N")+".part";
+        try {
+            File.Copy(FilePath(item),temp);
+            await using(var read=File.OpenRead(temp))
+                if(read.Length!=item.Size || !Convert.ToHexString(await SHA256.HashDataAsync(read,cancellation)).Equals(item.Sha256,StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("文件校验失败");
+            File.Move(temp,destination);
+            return destination;
+        } finally { if(File.Exists(temp))File.Delete(temp); }
+    }
+
     public static string MediaKind(string name) => Path.GetExtension(name).ToLowerInvariant() switch
     {
         ".jpg" or ".jpeg" or ".png" or ".gif" or ".webp" or ".bmp" or ".heic" or ".heif" => "image",
@@ -84,12 +115,57 @@ public sealed class TransferStore
         Changed?.Invoke();
         return updated;
     }
+    private bool ActiveLocked(string id) => pending.ContainsKey(id) ||
+        (progress.TryGetValue(id, out var state) && state.Active);
+
+    // Remove chat metadata only; preserve transferred bytes and any user originals.
+    // Remove persisted metadata so a deleted record cannot reappear after restart.
+    private void RemoveLocked(TransferItem item)
+    {
+        string metadata = Path.Combine(root, item.Id + ".json");
+        if (File.Exists(metadata)) File.Delete(metadata);
+        items.Remove(item);
+        progress.Remove(item.Id);
+    }
+
+    public bool DeleteRecord(string id)
+    {
+        if (id.Length != 32 || !id.All(Uri.IsHexDigit)) throw new ArgumentException("Invalid item ID");
+        bool removed = false;
+        lock (gate)
+        {
+            if (ActiveLocked(id)) throw new InvalidOperationException("文件正在传输，请稍后再试");
+            var item = items.FirstOrDefault(x => x.Id == id);
+            if (item is not null) { RemoveLocked(item); removed = true; }
+        }
+        if (removed) Changed?.Invoke();
+        return removed;
+    }
+
+    public int ClearRecords()
+    {
+        int removed = 0;
+        try
+        {
+            lock (gate)
+            {
+                if (pending.Count > 0 || items.Any(x => ActiveLocked(x.Id)))
+                    throw new InvalidOperationException("文件正在传输，请稍后再试");
+                foreach (var item in items.ToArray()) { RemoveLocked(item); removed++; }
+            }
+        }
+        finally { if (removed > 0) Changed?.Invoke(); }
+        return removed;
+    }
+
     private TransferItem Save(TransferItem item)
     {
         string final = Path.Combine(root, item.Id + ".json");
-        File.WriteAllText(final + ".tmp", JsonSerializer.Serialize(item, Json));
-        File.Move(final + ".tmp", final);
-        lock (gate) { items.Add(item); pending.Remove(item.Id); }
+        lock (gate) {
+            File.WriteAllText(final + ".tmp", JsonSerializer.Serialize(item, Json));
+            File.Move(final + ".tmp", final);
+            items.Add(item); pending.Remove(item.Id);
+        }
         Changed?.Invoke(); return item;
     }
     public TransferItem AddText(string text, string direction)

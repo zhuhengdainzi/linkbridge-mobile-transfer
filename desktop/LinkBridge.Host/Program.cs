@@ -13,6 +13,42 @@ if (args.Length == 2 && args[0] == "--test-updates")
     Console.WriteLine("PASS: correct upgrade, incomplete/draft/untrusted releases rejected, no downgrade.");
     return;
 }
+if(args.Length==2 && args[0]=="--test-versioned-updates")
+{
+    var json=File.ReadAllText(args[1]);
+    const string name="LinkBridge-Windows-x64.exe";
+    var old=LinkBridge.LegacyV038.UpdateService.Select(json,new Version(0,3,8),name);
+    var next=UpdateService.Select(json,new Version(0,3,8),name);
+    if(old is null || next is null || old.Download.Segments.Last()!=name ||
+       next.Download.Segments.Last()!="LinkBridge-Windows-x64-v0.3.9.exe" || old.Sha256!=next.Sha256 || old.Size!=next.Size)
+        throw new Exception("Legacy or versioned asset selection failed");
+    Console.WriteLine("PASS: real 0.3.8 updater selects compatible alias; new updater selects versioned file with matching digest.");
+    return;
+}
+if(args.Length==1 && args[0]=="--test-record-deletion")
+{
+    var root=Path.Combine(Path.GetTempPath(),"lb-delete-"+Guid.NewGuid().ToString("N"));
+    try {
+        var store=new TransferStore(root);
+        var text=store.AddText("remove me","pc");
+        var file=await store.AddFileAsync("original.txt",new MemoryStream(new byte[]{1,2,3}),"phone",3,null,CancellationToken.None);
+        var storedPath=store.FilePath(file);
+        var namedPath=await store.RevealNamedFileAsync(file.Id,CancellationToken.None);
+        if(Path.GetFileName(namedPath)!="original.txt"||!File.ReadAllBytes(namedPath).SequenceEqual(new byte[]{1,2,3}))throw new Exception("Named file location mismatch");
+        File.WriteAllText(namedPath,"user edit");
+        var secondPath=await store.RevealNamedFileAsync(file.Id,CancellationToken.None);
+        if(secondPath==namedPath||File.ReadAllText(namedPath)!="user edit"||!File.ReadAllBytes(secondPath).SequenceEqual(new byte[]{1,2,3}))throw new Exception("Named file must not overwrite edited copy");
+        Console.WriteLine("PASS: Explorer reveals verified original-name file; edited local copy preserved.");
+        if(!store.DeleteRecord(text.Id)||store.List().Length!=1||store.Find(text.Id)!=null)throw new Exception("Single record deletion failed");
+        if(new TransferStore(root).List().Length!=1)throw new Exception("Deleted record resurrected");
+        store.Report(file.Id,"active",0,3,true);
+        try {store.ClearRecords();throw new Exception("Active transfer was deleted");}catch(InvalidOperationException){}
+        store.Report(file.Id,"done",3,3,false);
+        if(store.ClearRecords()!=1||store.List().Length!=0||new TransferStore(root).List().Length!=0||!File.ReadAllBytes(storedPath).SequenceEqual(new byte[]{1,2,3}))throw new Exception("Clear records or preserve file failed");
+        Console.WriteLine("PASS: delete/clear persists across restart, active file protected, original bytes preserved.");
+    } finally {Directory.Delete(root,true);}
+    return;
+}
 if (args.Length == 1 && args[0] == "--test-addresses")
 {
     foreach (string valid in new[] {"192.168.1.2", "10.2.3.4", "172.16.8.9", "100.74.1.1"})

@@ -12,10 +12,11 @@ class UpdateDownloadService {
       (uri.host == 'github.com' || uri.host.endsWith('.githubusercontent.com'));
 
   Future<File> download(UpdateInfo update, void Function(double) progress) async {
-    final name = Platform.isIOS ? UpdateService.names[2] : UpdateService.names[1];
+    final legacy = Platform.isIOS ? UpdateService.names[2] : UpdateService.names[1];
+    final name = update.download.pathSegments.last;
     if (!isTrusted(update.download) ||
         update.download.host != 'github.com' ||
-        update.download.pathSegments.last != name ||
+        (name != legacy && name != UpdateService.versionedName(legacy,update.version)) ||
         !RegExp(r'^\d{1,5}\.\d{1,5}\.\d{1,5}$').hasMatch(update.version) ||
         update.size <= 0 || update.size > maxPackageBytes) {
       throw const FormatException('安装包信息无效');
@@ -59,7 +60,7 @@ class UpdateDownloadService {
       int expectedBytes, String expectedHash, void Function(double) progress) async {
     if (expectedBytes <= 0 || expectedBytes > maxPackageBytes ||
         !RegExp(r'^[a-fA-F0-9]{64}$').hasMatch(expectedHash) ||
-        !UpdateService.names.contains(name)) throw const FormatException('安装包信息无效');
+        !UpdateService.validName(name)) throw const FormatException('安装包信息无效');
     await dir.create(recursive: true);
     final target = File('${dir.path}/$name');
     final part = File('${target.path}.${DateTime.now().microsecondsSinceEpoch}.part');

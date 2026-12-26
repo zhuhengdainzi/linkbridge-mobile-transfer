@@ -21,8 +21,10 @@ public partial class MainWindow : Window
     private readonly ObservableCollection<Row> rows = new();
     private readonly HashSet<string> favorites = new();
     private readonly System.Windows.Threading.DispatcherTimer remoteStatus = new() { Interval = TimeSpan.FromSeconds(3) };
-    public MainWindow()
+    private readonly string[] launchFiles;
+    public MainWindow(string[]? launchFiles=null)
     {
+        this.launchFiles=launchFiles??[];
         InitializeComponent();
         History.ItemsSource = rows;
         remoteStatus.Tick += (_,_) => UpdateRemoteHint();
@@ -31,6 +33,8 @@ public partial class MainWindow : Window
     private async void OnLoaded(object sender, RoutedEventArgs args)
     {
         await StartServiceAsync();
+        _=Task.Run(()=>ExplorerShare.Listen(paths=>Dispatcher.InvokeAsync(()=>ReceiveExplorerShare(paths)).Task.Unwrap(),stopping.Token));
+        if(launchFiles.Length>0)await ReceiveExplorerShare(launchFiles);
         await CheckUpdateAsync(false);
     }
     private async void RetryService(object sender, RoutedEventArgs args) => await StartServiceAsync();
@@ -82,6 +86,11 @@ public partial class MainWindow : Window
             try { RefreshHistory(); }
             catch (Exception e) { StatusText.Text = "历史加载失败：" + e.GetBaseException().Message; }
         }
+    }
+    private void ShowAbout(object sender, RoutedEventArgs args)
+    {
+        var about = new AboutWindow { Owner = this };
+        about.ShowDialog();
     }
     private async void CheckUpdate(object sender, RoutedEventArgs args) => await CheckUpdateAsync(true);
     private async Task CheckUpdateAsync(bool manual)
@@ -300,6 +309,68 @@ public partial class MainWindow : Window
         try {var preview=await MediaPreviewService.CreateAsync(sourcePath,name);if(preview.HasValue)service.Store.SetPreview(item.Id,preview.Value.Bytes,preview.Value.Duration);}
         catch { /* Original data remains available. */ }
     }
+    private void EnableExplorerShare(object sender,RoutedEventArgs args)
+    {
+        try { ExplorerShare.Enable(); MessageBox.Show(this,"已启用。资源管理器中选中文件，右键 → 发送到 → LinkBridge。","Windows 文件分享"); }
+        catch(Exception e){MessageBox.Show(this,"无法启用发送到："+e.GetBaseException().Message);}
+    }
+    private async Task ReceiveExplorerShare(string[] files)
+    {
+        if(closing)return;
+        if(WindowState==WindowState.Minimized)WindowState=WindowState.Normal;
+        Activate();
+        if(!ready){MessageBox.Show(this,"连接服务尚未启动，请先重试服务。");return;}
+        if(sendingDroppedFiles){MessageBox.Show(this,"正在准备其他文件，请稍后再试。");return;}
+        if(MessageBox.Show(this,$"将这 {files.Length} 个文件发送给当前已配对手机？","来自 Windows 文件分享",MessageBoxButton.YesNo,MessageBoxImage.Question)!=MessageBoxResult.Yes)return;
+        await SendDroppedFiles(files);
+    }
+    private bool sendingDroppedFiles;
+    private void OnFileDragOver(object sender, DragEventArgs args)
+    {
+        if (!args.Data.GetDataPresent(DataFormats.FileDrop)) return;
+        args.Effects = ready && !sendingDroppedFiles ? DragDropEffects.Copy : DragDropEffects.None;
+        args.Handled = true;
+    }
+    private async void OnFileDrop(object sender, DragEventArgs args)
+    {
+        if (!args.Data.GetDataPresent(DataFormats.FileDrop)) return;
+        args.Handled = true;
+        if (!ready || sendingDroppedFiles || args.Data.GetData(DataFormats.FileDrop) is not string[] paths) return;
+        await SendDroppedFiles(paths);
+    }
+    private async Task SendDroppedFiles(string[] paths)
+    {
+        sendingDroppedFiles = true;
+        try {
+            var files = paths.Where(File.Exists).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            if (files.Length == 0) { StatusText.Text = "请拖入文件（不支持文件夹）"; return; }
+            int done=0, failed=0;
+            foreach (var path in files)
+            {
+                try { await AddFile(path, Path.GetFileName(path)); done++; }
+                catch (Exception) { failed++; }
+            }
+            StatusText.Text = $"拖拽发送：{done} 个文件已准备，{failed} 个失败";
+        } finally { sendingDroppedFiles = false; }
+    }
+    private void DeleteRecord(object sender, RoutedEventArgs args)
+    {
+        if (service is null || sender is not FrameworkElement { DataContext: Row row } || row.IsPending) return;
+        if (MessageBox.Show(this,"手机和当前电脑的这条聊天记录将同步删除，原文件和另存文件保留。","删除记录",MessageBoxButton.YesNo,MessageBoxImage.Question)!=MessageBoxResult.Yes) return;
+        try { service.Store.DeleteRecord(row.Item.Id); favorites.Remove(row.Item.Id); PersistFavorites(); RefreshHistory(); }
+        catch(Exception e) { StatusText.Text=e.GetBaseException().Message; }
+    }
+    private void ClearRecords(object sender, RoutedEventArgs args)
+    {
+        if (service is null) return;
+        if (MessageBox.Show(this,"确定清空当前会话的全部记录？手机同步更新，原文件和另存文件保留。","清空记录",MessageBoxButton.YesNo,MessageBoxImage.Warning)!=MessageBoxResult.Yes) return;
+        try { var count=service.Store.ClearRecords();favorites.Clear();PersistFavorites();RefreshHistory();StatusText.Text=$"已清空 {count} 条记录"; }
+        catch(Exception e) { StatusText.Text=e.GetBaseException().Message; }
+    }
+    private void PersistFavorites()
+    {
+        if(service is not null)File.WriteAllLines(Path.Combine(service.Store.DirectoryPath,"favorites.txt"),favorites);
+    }
     private async Task PickFiles(string filter, bool camera=false)
     {
         if(service is null)return;
@@ -387,6 +458,16 @@ public partial class MainWindow : Window
             if(kind=="contact"&&item.Size<=8192){if(MessageBox.Show(this,File.ReadAllText(path)+"\n是否保存名片？","个人名片",MessageBoxButton.YesNo)!=MessageBoxResult.Yes)return;}
             SaveFile(sender,args);
         }catch(Exception e){MessageBox.Show(this,"无法预览："+e.GetBaseException().Message);}
+    }
+    private async void OpenFileLocation(object sender,RoutedEventArgs args)
+    {
+        if(service is null || sender is not FrameworkElement { DataContext: Row row } || !row.IsFile || row.IsPending)return;
+        try{
+            var path=await service.Store.RevealNamedFileAsync(row.Item.Id,stopping.Token);
+            var explorer=new System.Diagnostics.ProcessStartInfo("explorer.exe"){UseShellExecute=true};
+            explorer.Arguments="/select,\""+path+"\"";
+            System.Diagnostics.Process.Start(explorer);
+        }catch(Exception e){StatusText.Text="无法打开文件位置："+e.GetBaseException().Message;}
     }
     private void SaveFile(object sender, RoutedEventArgs args)
     {

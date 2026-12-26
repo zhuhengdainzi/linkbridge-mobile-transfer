@@ -2,34 +2,13 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 import 'package:crypto/crypto.dart';
-import 'package:path_provider/path_provider.dart';
+import 'local_attachment_store.dart';
+import 'transfer_item.dart';
+export 'transfer_item.dart';
 import 'pairing.dart';
 import 'relay_tunnel.dart';
 
 typedef Progress = void Function(int transferred, int total);
-
-class TransferItem {
-  final String id, kind, direction, text, name, sha256;
-  final int size;
-  final DateTime time;
-  final String? previewSha256;
-  final int? durationSeconds;
-  TransferItem.pending(this.id,this.name,this.size)
-      : kind='file',direction='phone',text='',sha256='',time=DateTime.now(),
-        previewSha256=null,durationSeconds=null;
-  Map<String,dynamic> toJson()=>{'id':id,'kind':kind,'direction':direction,'text':text,'name':name,'sha256':sha256,'size':size,'time':time.toIso8601String(),'previewSha256':previewSha256,'durationSeconds':durationSeconds};
-  TransferItem.fromJson(Map<String, dynamic> j)
-      : id = j['id'] as String,
-        kind = j['kind'] as String,
-        direction = j['direction'] as String,
-        text = j['text'] as String,
-        name = j['name'] as String,
-        sha256 = j['sha256'] as String,
-        size = j['size'] as int,
-        time = DateTime.parse(j['time'] as String),
-        previewSha256 = j['previewSha256'] as String?,
-        durationSeconds = j['durationSeconds'] as int?;
-}
 
 class LinkService {
   static const maxBytes = 512 * 1024 * 1024;
@@ -80,6 +59,15 @@ class LinkService {
   Future<List<TransferItem>> items() async {
     final data = await _json(await _request('GET', '/api/items')) as List;
     return data.map((x) => TransferItem.fromJson(Map<String, dynamic>.from(x as Map))).toList();
+  }
+
+  Future<void> deleteRecord(String id) async {
+    if (!RegExp(r'^[0-9a-f]{32}$').hasMatch(id)) throw const FormatException('记录 ID 无效');
+    await _json(await _request('DELETE','/api/items/$id'));
+  }
+
+  Future<void> clearRecords() async {
+    await _json(await _request('DELETE','/api/items'));
   }
 
   Future<void> sendText(String text) async {
@@ -153,20 +141,13 @@ class LinkService {
   }
 
   Future<File> receiveFile(TransferItem item, Progress progress, {Directory? baseDirectory}) async {
-    if (item.kind != 'file' || item.size < 0 || item.size > maxBytes ||
-        !RegExp(r'^[0-9a-f]{32}$').hasMatch(item.id)) {
-      throw const FormatException('文件信息不合法');
+    final store = LocalAttachmentStore(pairing.pin,baseDirectory:baseDirectory);
+    final target = await store.target(item);
+    final cached = await store.findVerified(item);
+    if (cached != null) {
+      progress(item.size, item.size); await _confirmReceived(item); return cached;
     }
-    final safe = item.name.replaceAll(RegExp(r'[\\/:*?"<>|\x00-\x1f]'), '_').trim();
-    if (safe.isEmpty || safe == '.' || safe == '..') throw const FormatException('文件名无效');
-    final base = baseDirectory ?? await getApplicationDocumentsDirectory();
-    final dir = Directory('${base.path}/LinkBridge/${pairing.pin}/${item.id}');
-    await dir.create(recursive: true);
-    final target = File('${dir.path}/$safe');
-    if (await target.exists() && await target.length() == item.size &&
-        (await sha256.bind(target.openRead()).first).toString() == item.sha256.toLowerCase()) {
-      progress(item.size, item.size); await _confirmReceived(item); return target;
-    }
+    await target.parent.create(recursive:true);
     final temp = File('${target.path}.part');
     final request = await _request('GET', '/api/files/${item.id}');
     final response = await request.close().timeout(const Duration(seconds: 25));

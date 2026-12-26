@@ -78,3 +78,11 @@ Windows 传输记录改为微信式聊天气泡，电脑发出消息右侧浅绿
 - Foreground mobile sessions reconnect automatically. The selected conversation polls every 3 seconds; inactive remembered PCs every 15 seconds. Newly arriving PC files are fetched into the private per-device app cache; historical files are downloaded by tapping their card. OS suspension of the app is not an always-on push service.
 - Upload/download status is shown inside the specific file card, with bytes, percentage, completion and retry on failure. Windows tracks pending imports/receives and outgoing stream bytes; it marks verified mobile receipt only after the authenticated digest acknowledgement. Original file bytes and thumbnail hashes are still verified.
 - Pairing remains per-PC; no additional public service, paid plan or public endpoint is required. Free relay quota and existing device activation limits apply.
+
+## 0.3.9
+- 手机发送完成后在对应电脑的本地附件目录保存经 SHA-256 校验的副本。点击图片、视频、音频、普通文件时优先本地，完整文件缺失或损坏才下载。旧版未缓存的附件需要先联网取回一次。
+- Windows 支持文件拖拽、可选资源管理器“发送到 LinkBridge”；安卓接收系统文件分享，iOS 声明文档打开导入（非 Share Extension，是否出现在第三方 App 菜单取决于来源 App）。导入后选择电脑再发送。
+- 记录删除和清空需确认、电脑在线；仅同步删除当前会话的聊天记录，保留传输副本、源文件及另存文件；正在传输的记录不删除。
+- 三端统一图标与关于页面。安装包使用版本化文件名，暂保留旧版更新器所需的无版本兼容别名；两种名称必须拥有相同 SHA-256 和字节数。
+
+- Windows 文件卡片右键“打开文件所在位置”，资源管理器选中经过校验的原名副本；已有被编辑的副本不覆盖。

@@ -10,7 +10,7 @@ class UpdateInfo {
 }
 
 class UpdateService {
-  static const currentVersion = '0.3.8';
+  static const currentVersion = '0.3.9';
   static const repo = 'https://github.com/zhuhengdainzi/linkbridge-mobile-transfer';
   static const api = 'https://api.github.com/repos/zhuhengdainzi/linkbridge-mobile-transfer/releases?per_page=20';
   static const names = [
@@ -18,6 +18,15 @@ class UpdateService {
     'LinkBridge-Android-arm64.apk',
     'LinkBridge-iOS-unsigned.ipa',
   ];
+
+  static String versionedName(String name,String version) {
+    if(name==names[2])return 'LinkBridge-iOS-v$version-unsigned.ipa';
+    final dot=name.lastIndexOf('.');
+    return '${name.substring(0,dot)}-v$version${name.substring(dot)}';
+  }
+
+  static bool validName(String name) => names.contains(name) ||
+      RegExp(r'^LinkBridge-(?:Windows-x64-v\d{1,5}\.\d{1,5}\.\d{1,5}\.exe|Android-arm64-v\d{1,5}\.\d{1,5}\.\d{1,5}\.apk|iOS-v\d{1,5}\.\d{1,5}\.\d{1,5}-unsigned\.ipa)$').hasMatch(name);
 
   static int compare(String left, String right) {
     final a = left.split('.').map(int.parse).toList();
@@ -42,19 +51,22 @@ class UpdateService {
       final version = m.group(1)!;
       if (compare(version, current) <= 0 || (best != null && compare(version, best.version) <= 0)) continue;
       final valid = <String, UpdateInfo>{};
+      final versioned=names.map((name)=>versionedName(name,version)).toList();
+      final accepted={...names,...versioned};
       for (final asset in release['assets'] as List) {
         if (asset is! Map) continue;
         final name = asset['name'];
         final url = asset['browser_download_url'];
         final digest = asset['digest'];
         final size = asset['size'];
-        if (name is! String || !names.contains(name) ||
+        if (name is! String || !accepted.contains(name) ||
             url != '$repo/releases/download/$tag/$name' ||
             digest is! String || !RegExp(r'^sha256:[0-9a-fA-F]{64}$').hasMatch(digest) ||
             size is! int || size <= 0) continue;
         valid[name] = UpdateInfo(version, Uri.parse(url as String), digest.substring(7), size);
       }
-      if (names.every(valid.containsKey)) best = valid[assetName];
+      if(versioned.every(valid.containsKey)){best=valid[versioned[names.indexOf(assetName)]];}
+      else if (names.every(valid.containsKey)) best = valid[assetName];
     }
     return best;
   }

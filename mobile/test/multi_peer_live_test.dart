@@ -2,6 +2,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:linkbridge/services/connection_router.dart';
 import 'package:linkbridge/services/pairing.dart';
+import 'package:linkbridge/services/local_attachment_store.dart';
 
 void main(){
   final pa=Platform.environment['LINKBRIDGE_PEER_A'];
@@ -33,6 +34,17 @@ void main(){
       expect(await received[0].readAsBytes(),List.filled(262144,17));
       expect(await received[1].readAsBytes(),List.filled(262144,29));
       expect(read[0].last,262144);expect(read[1].last,262144);
+      final store=LocalAttachmentStore(a.pin,baseDirectory:dir);
+      await store.rememberSent(sent[0],one);
+      await one.delete();
+      expect((await store.resolve(sent[0],()async=>throw StateError('offline path must not connect'))).path,contains(a.pin));
+      await first.deleteRecord(sent[0].id);
+      expect((await first.items()).any((x)=>x.id==sent[0].id),isFalse);
+      expect((await second.items()).any((x)=>x.id==sent[1].id),isTrue);
+      await first.clearRecords();
+      expect(await first.items(),isEmpty);
+      expect((await second.items()).any((x)=>x.text=='only-B'),isTrue);
+      await first.sendText('only-A');
       first.close();
       final reconnect=await ConnectionRouter.connect(a,allowRelay:false);
       try{expect((await reconnect.service.items()).any((x)=>x.text=='only-A'),isTrue);expect((await second.items()).any((x)=>x.text=='only-B'),isTrue);}finally{reconnect.service.close();}

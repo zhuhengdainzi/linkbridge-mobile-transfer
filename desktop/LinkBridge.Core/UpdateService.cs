@@ -7,10 +7,16 @@ namespace LinkBridge.Core;
 public sealed record UpdateInfo(Version Version, Uri Download, string Sha256, long Size);
 public static class UpdateService
 {
-    public const string CurrentVersion = "0.3.8";
+    public const string CurrentVersion = "0.3.9";
     private const string Repo = "https://github.com/zhuhengdainzi/linkbridge-mobile-transfer";
     private const string Api = "https://api.github.com/repos/zhuhengdainzi/linkbridge-mobile-transfer/releases?per_page=20";
     private static readonly string[] Names = ["LinkBridge-Windows-x64.exe", "LinkBridge-Android-arm64.apk", "LinkBridge-iOS-unsigned.ipa"];
+
+    public static string VersionedName(string name, Version version)
+    {
+        if (name == Names[2]) return $"LinkBridge-iOS-v{version}-unsigned.ipa";
+        return Path.GetFileNameWithoutExtension(name) + "-v" + version + Path.GetExtension(name);
+    }
 
     public static async Task<UpdateInfo?> CheckAsync(CancellationToken ct)
     {
@@ -39,6 +45,7 @@ public static class UpdateService
             if (!match.Success || !Version.TryParse(match.Groups[1].Value, out var version) || version <= current ||
                 (best is not null && version <= best.Version)) continue;
             var candidates = new Dictionary<string, UpdateInfo>();
+            var versioned = Names.Select(n => VersionedName(n,version)).ToArray();
             foreach (var asset in assets.EnumerateArray())
             {
                 if (asset.ValueKind != JsonValueKind.Object || !asset.TryGetProperty("name", out var n) || n.ValueKind != JsonValueKind.String ||
@@ -46,12 +53,13 @@ public static class UpdateService
                     !asset.TryGetProperty("digest", out var d) || d.ValueKind != JsonValueKind.String ||
                     !asset.TryGetProperty("size", out var z) || z.ValueKind != JsonValueKind.Number || !z.TryGetInt64(out var size) || size <= 0) continue;
                 string name = n.GetString()!, url = u.GetString()!, digest = d.GetString()!;
-                if (!Names.Contains(name) || url != $"{Repo}/releases/download/{tag}/{name}" ||
+                if ((!Names.Contains(name) && !versioned.Contains(name)) || url != $"{Repo}/releases/download/{tag}/{name}" ||
                     !Regex.IsMatch(digest, "^sha256:[0-9a-fA-F]{64}$")) continue;
                 candidates[name] = new UpdateInfo(version, new Uri(url), digest[7..], size);
             }
             // Only offer a release once all three original packages are published.
-            if (Names.All(candidates.ContainsKey)) best = candidates[assetName];
+            if (versioned.All(candidates.ContainsKey)) best = candidates[VersionedName(assetName,version)];
+            else if (Names.All(candidates.ContainsKey)) best = candidates[assetName];
         }
         return best;
     }

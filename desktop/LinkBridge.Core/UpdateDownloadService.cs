@@ -19,11 +19,12 @@ public static class UpdateDownloadService
     public static async Task<string> DownloadAsync(UpdateInfo update, string root,
         IProgress<double>? progress, CancellationToken ct)
     {
+        var name = update.Download.Segments.Last();
         if (update.Size is <= 0 or > MaxPackageBytes ||
             !Regex.IsMatch(update.Sha256, "^[a-fA-F0-9]{64}$") ||
             !IsTrustedDownloadUri(update.Download) ||
             update.Download.Host != "github.com" ||
-            !update.Download.AbsolutePath.EndsWith("/LinkBridge-Windows-x64.exe", StringComparison.Ordinal))
+            (name != "LinkBridge-Windows-x64.exe" && name != UpdateService.VersionedName("LinkBridge-Windows-x64.exe",update.Version)))
             throw new InvalidDataException("安装包信息无效");
         var dir = Path.Combine(root, update.Version.ToString());
         using var handler = new HttpClientHandler { AllowAutoRedirect = false };
@@ -44,7 +45,7 @@ public static class UpdateDownloadService
             if (response.Content.Headers.ContentLength is long length && length != update.Size)
                 throw new InvalidDataException("安装包大小不正确");
             await using var input = await response.Content.ReadAsStreamAsync(ct);
-            return await WriteVerifiedAsync(input, dir, "LinkBridge-Windows-x64.exe",
+            return await WriteVerifiedAsync(input, dir, name,
                 update.Size, update.Sha256, progress, ct);
         }
         throw new InvalidDataException("下载重定向次数过多");

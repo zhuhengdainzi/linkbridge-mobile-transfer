@@ -8,6 +8,7 @@ import 'package:linkbridge/services/pairing.dart';
 import 'package:linkbridge/services/link_service.dart';
 import 'package:linkbridge/services/transfer_progress.dart';
 import 'package:linkbridge/widgets/chat_message.dart';
+import 'package:linkbridge/services/share_inbox.dart';
 
 String link(String a,String b,String host)=>'linkbridge://$host:17443?pin=${a*64}&key=${b*64}';
 final a=SavedComputer(Pairing.parse(link('a','b','192.168.1.10')),'办公室电脑');
@@ -35,6 +36,12 @@ void main() {
     expect(find.text('手动配对'),findsOneWidget);
     expect(find.text('还没有配对电脑'),findsOneWidget);
     expect(find.byTooltip('检查更新'),findsOneWidget);
+    await tester.tap(find.byTooltip('关于 LinkBridge'));
+    await tester.pumpAndSettle();
+    expect(find.text('版本 0.3.9'),findsOneWidget);
+    expect(find.text('zhuhengdianzi@gmail.com'),findsOneWidget);
+    expect(find.text('主要功能'),findsOneWidget);
+    await tester.tap(find.text('关闭'));await tester.pumpAndSettle();
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
@@ -46,6 +53,9 @@ void main() {
     expect(find.text('家里电脑'),findsOneWidget);
     await tester.tap(find.text('办公室电脑'));await tester.pumpAndSettle();
     expect(find.byTooltip('返回电脑列表'),findsOneWidget);
+    await tester.tap(find.byTooltip('清空记录'));await tester.pumpAndSettle();
+    expect(find.text('清空当前会话记录？'),findsOneWidget);
+    await tester.tap(find.text('取消'));await tester.pumpAndSettle();
     final field=find.byType(TextField);
     await tester.tap(field);await tester.pump();
     expect(tester.widget<TextField>(field).focusNode!.hasFocus,isTrue);
@@ -64,6 +74,28 @@ void main() {
     await tester.tap(find.text('办公室电脑'));await tester.pumpAndSettle();
     expect(tester.widget<TextField>(field).controller!.text,'给办公室');
     await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('system share requires a computer selection, cancel retains pending file',(tester)async{
+    FlutterSecureStorage.setMockInitialValues({DeviceDirectory.key:jsonEncode([a.toJson(),b.toJson()])});
+    final messenger=TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    bool delivered=false;
+    messenger.setMockMethodCallHandler(ShareInbox.channel,(call)async{
+      if(call.method=='take'&&!delivered){delivered=true;return [{'path':'/tmp/shared.pdf','name':'shared.pdf'}];}
+      return [];
+    });
+    try{
+      await tester.pumpWidget(const LinkBridgeApp(autoCheckUpdates:false,autoConnect:false));
+      await tester.pumpAndSettle();
+      expect(find.text('分享 1 个文件到电脑'),findsOneWidget);
+      expect(find.text('办公室电脑'),findsWidgets);
+      expect(find.text('家里电脑'),findsWidgets);
+      await tester.tap(find.text('稍后发送'));await tester.pumpAndSettle();
+      expect(find.text('待发送分享文件（1）'),findsOneWidget);
+      await tester.tap(find.byTooltip('取消分享'));await tester.pumpAndSettle();
+      expect(find.text('待发送分享文件（1）'),findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+    }finally{messenger.setMockMethodCallHandler(ShareInbox.channel,null);}
   });
 
   testWidgets('file card has its own determinate transfer progress and failure state',(tester)async{

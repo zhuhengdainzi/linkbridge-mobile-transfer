@@ -1,0 +1,44 @@
+[
+  {
+    "tag_name": "v0.3.9-preview",
+    "draft": false,
+    "assets": [
+      {
+        "name": "LinkBridge-Windows-x64.exe",
+        "browser_download_url": "https://github.com/zhuhengdainzi/linkbridge-mobile-transfer/releases/download/v0.3.9-preview/LinkBridge-Windows-x64.exe",
+        "digest": "sha256:e1f29b79c0242165b80a2a1fc5351aa56b5d66863cd6ec9c37293a962afe5999",
+        "size": 8
+      },
+      {
+        "name": "LinkBridge-Windows-x64-v0.3.9.exe",
+        "browser_download_url": "https://github.com/zhuhengdainzi/linkbridge-mobile-transfer/releases/download/v0.3.9-preview/LinkBridge-Windows-x64-v0.3.9.exe",
+        "digest": "sha256:e1f29b79c0242165b80a2a1fc5351aa56b5d66863cd6ec9c37293a962afe5999",
+        "size": 8
+      },
+      {
+        "name": "LinkBridge-Android-arm64.apk",
+        "browser_download_url": "https://github.com/zhuhengdainzi/linkbridge-mobile-transfer/releases/download/v0.3.9-preview/LinkBridge-Android-arm64.apk",
+        "digest": "sha256:73893d30923f338108486f1a6388bac31603db30e1b954a1ab6a77b1ab9d148d",
+        "size": 8
+      },
+      {
+        "name": "LinkBridge-Android-arm64-v0.3.9.apk",
+        "browser_download_url": "https://github.com/zhuhengdainzi/linkbridge-mobile-transfer/releases/download/v0.3.9-preview/LinkBridge-Android-arm64-v0.3.9.apk",
+        "digest": "sha256:73893d30923f338108486f1a6388bac31603db30e1b954a1ab6a77b1ab9d148d",
+        "size": 8
+      },
+      {
+        "name": "LinkBridge-iOS-unsigned.ipa",
+        "browser_download_url": "https://github.com/zhuhengdainzi/linkbridge-mobile-transfer/releases/download/v0.3.9-preview/LinkBridge-iOS-unsigned.ipa",
+        "digest": "sha256:670c9cf71fecc89e91575d9e471595d52f98622435069e0cfcb4c0772947dc80",
+        "size": 8
+      },
+      {
+        "name": "LinkBridge-iOS-v0.3.9-unsigned.ipa",
+        "browser_download_url": "https://github.com/zhuhengdainzi/linkbridge-mobile-transfer/releases/download/v0.3.9-preview/LinkBridge-iOS-v0.3.9-unsigned.ipa",
+        "digest": "sha256:670c9cf71fecc89e91575d9e471595d52f98622435069e0cfcb4c0772947dc80",
+        "size": 8
+      }
+    ]
+  }
+]

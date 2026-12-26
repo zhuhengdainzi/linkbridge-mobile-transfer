@@ -36,3 +36,12 @@ print("Media preview, file cards and attachment panel present.")
 assert any(b.get("Value")=="{Binding ProgressValue, Mode=OneWay}" for b in tree.findall(".//w:ProgressBar",ns))
 assert any(t.get("Binding")=="{Binding HasProgress}" for t in triggers)
 print("File-local progress bar and progress visibility verified.")
+assert tree.getroot().get("AllowDrop") == "True"
+assert tree.getroot().get("PreviewDrop") == "OnFileDrop"
+assert all(any(b.get("Click")==handler for b in tree.findall(".//w:Button",ns)) for handler in ["DeleteRecord","ClearRecords","ShowAbout"])
+about=ET.parse(root/"desktop/LinkBridge.Windows/AboutWindow.xaml")
+assert "zhuhengdianzi@gmail.com" in ET.tostring(about.getroot(),encoding="unicode")
+print("Window drag/drop, chat deletion and branded About controls verified.")
+
+assert any(m.get('Click')=='OpenFileLocation' and m.get('Header')=='打开文件所在位置' for m in tree.findall('.//w:MenuItem',ns))
+print('PASS: file context menu opens file location.')
