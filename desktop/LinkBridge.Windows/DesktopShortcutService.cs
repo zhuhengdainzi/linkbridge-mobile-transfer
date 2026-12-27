@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
+using System.Text;
 using System.Text.RegularExpressions;
 
 namespace LinkBridge.Windows;
@@ -89,50 +91,77 @@ internal static class DesktopShortcutService
 
     private static bool IsLinkBridgeExecutable(string path)
     {
-        var name = Path.GetFileName(path);
+        var name = Path.GetFileName(path) ?? "";
         return name.Equals("LinkBridge.exe", StringComparison.OrdinalIgnoreCase)
             || name.Equals("LinkBridge.Windows.exe", StringComparison.OrdinalIgnoreCase)
             || name.Equals("LinkBridge-Windows-x64.exe", StringComparison.OrdinalIgnoreCase)
             || Regex.IsMatch(name, @"^LinkBridge-Windows-x64-v\d+\.\d+\.\d+\.exe$", RegexOptions.IgnoreCase);
     }
 
-    private static object CreateShell() =>
-        Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell") ??
+    // The scripting WScript.Shell shortcut writer can convert the filename to
+    // the active ANSI codepage. Use native Unicode IShellLinkW + IPersistFile.
+    private static IShellLinkW CreateShellLink() =>
+        (IShellLinkW)Activator.CreateInstance(Type.GetTypeFromCLSID(
+            new Guid("00021401-0000-0000-C000-000000000046")) ??
             throw new InvalidOperationException("系统不支持快捷方式"))!;
 
     internal static LinkInfo Read(string shortcut)
     {
-        object shell = CreateShell();
-        object? link = null;
+        var link = CreateShellLink();
         try
         {
-            link = ((dynamic)shell).CreateShortcut(shortcut);
-            dynamic value = link;
-            return new LinkInfo((string)value.TargetPath, (string)value.Description, (string)value.Arguments);
+            ((IPersistFile)link).Load(shortcut, 0);
+            var target = new StringBuilder(32768);
+            var description = new StringBuilder(1024);
+            var arguments = new StringBuilder(32768);
+            link.GetPath(target, target.Capacity, IntPtr.Zero, 4); // SLGP_RAWPATH
+            link.GetDescription(description, description.Capacity);
+            link.GetArguments(arguments, arguments.Capacity);
+            return new LinkInfo(Environment.ExpandEnvironmentVariables(target.ToString()), description.ToString(), arguments.ToString());
         }
-        finally { Release(link); Release(shell); }
+        finally { Marshal.FinalReleaseComObject(link); }
     }
 
     private static void Write(string shortcut, string executable, string description)
     {
-        object shell = CreateShell();
-        object? link = null;
+        var link = CreateShellLink();
         try
         {
-            link = ((dynamic)shell).CreateShortcut(shortcut);
-            dynamic value = link;
-            value.TargetPath = executable;
-            value.WorkingDirectory = Path.GetDirectoryName(executable)!;
-            value.IconLocation = executable + ",0";
-            value.Description = description;
-            value.Arguments = "";
-            value.Save();
+            link.SetPath(executable);
+            link.SetWorkingDirectory(Path.GetDirectoryName(executable)!);
+            link.SetIconLocation(executable, 0);
+            link.SetDescription(description);
+            link.SetArguments("");
+            ((IPersistFile)link).Save(shortcut, true);
         }
-        finally { Release(link); Release(shell); }
+        finally { Marshal.FinalReleaseComObject(link); }
     }
 
-    private static void Release(object? value)
+    // Exact IShellLinkW vtable order from shobjidl_core.h. HRESULT failures
+    // become exceptions; Unicode paths are explicitly marshalled, including
+    // the persistence filename handled by the framework's IPersistFile.
+    [ComImport, Guid("000214F9-0000-0000-C000-000000000046"),
+        InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IShellLinkW
     {
-        if (value is not null && Marshal.IsComObject(value)) Marshal.FinalReleaseComObject(value);
+        void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder file, int cch,
+            IntPtr findData, uint flags);
+        void GetIDList(out IntPtr pidl);
+        void SetIDList(IntPtr pidl);
+        void GetDescription([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder name, int cch);
+        void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string name);
+        void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder directory, int cch);
+        void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string directory);
+        void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder arguments, int cch);
+        void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string arguments);
+        void GetHotkey(out ushort hotkey);
+        void SetHotkey(ushort hotkey);
+        void GetShowCmd(out int showCmd);
+        void SetShowCmd(int showCmd);
+        void GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder iconPath, int cch, out int iconIndex);
+        void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string iconPath, int iconIndex);
+        void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string path, uint reserved);
+        void Resolve(IntPtr hwnd, uint flags);
+        void SetPath([MarshalAs(UnmanagedType.LPWStr)] string path);
     }
 }

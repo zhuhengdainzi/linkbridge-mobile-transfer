@@ -9,12 +9,14 @@ internal static class DesktopShortcutSmoke
     internal static async Task VerifyAsync(string root)
     {
         string desktop = Path.Combine(root, "桌面 test");
-        string updates = Path.Combine(root, "Updates");
+        string updates = Path.Combine(root, "更新 Updates");
         Directory.CreateDirectory(desktop);
         Directory.CreateDirectory(updates);
         var v1 = new Version(0, 4, 4);
         var v2 = new Version(0, 4, 5);
-        var old = Path.Combine(root, "LinkBridge-Windows-x64-v0.4.4.exe");
+        string oldFolder = Path.Combine(root, "旧版本 App");
+        Directory.CreateDirectory(oldFolder);
+        var old = Path.Combine(oldFolder, "LinkBridge-Windows-x64-v0.4.4.exe");
         await File.WriteAllBytesAsync(old, new byte[] { 1, 2, 3 });
         string shortcut = Path.Combine(desktop, DesktopShortcutService.Name);
         DesktopShortcutService.PointTo(desktop, old, v1);
