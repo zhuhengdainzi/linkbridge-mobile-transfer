@@ -1,0 +1,1279 @@
+diff --git a/desktop/LinkBridge.Core/LinkService.cs b/desktop/LinkBridge.Core/LinkService.cs
+index b68aa45..87fb5d0 100644
+--- a/desktop/LinkBridge.Core/LinkService.cs
++++ b/desktop/LinkBridge.Core/LinkService.cs
+@@ -16,7 +16,11 @@ public sealed class LinkService : IAsyncDisposable
+     private readonly RecordEventService events = new();
+     private readonly X509Certificate2 certificate;
+     private readonly string token;
+-    private RelayHostService? relay;
++    private RelayHostService? relay, customRelay;
++    private readonly string customRelayMarker;
++    public Uri? CustomRelayEndpoint { get; private set; }
++    public bool CustomRelayOnline => customRelay?.Online == true;
++    public bool FreeRelayOnline => relay?.Online == true;
+     private readonly string relayMarker;
+     public bool RelayActivated
+     {
+@@ -26,7 +30,7 @@ public sealed class LinkService : IAsyncDisposable
+             catch (IOException) { return false; }
+         }
+     }
+-    public bool RelayOnline => relay?.Online == true;
++    public bool RelayOnline => FreeRelayOnline || CustomRelayOnline;
+     public bool RelayConfigured => relay is not null;
+     public int Port { get; }
+     public string Fingerprint => Convert.ToHexString(SHA256.HashData(certificate.RawData)).ToLowerInvariant();
+@@ -41,6 +45,7 @@ public sealed class LinkService : IAsyncDisposable
+     {
+         Port = port; Directory.CreateDirectory(directory);
+         relayMarker = Path.Combine(directory, "relay-activated-v1");
++        customRelayMarker=Path.Combine(directory,"custom-relay-v1.json");
+         string tokenFile = Path.Combine(directory, "pairing.key");
+         if (!File.Exists(tokenFile)) File.WriteAllText(tokenFile, Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant());
+         token = File.ReadAllText(tokenFile).Trim();
+@@ -258,8 +263,48 @@ public sealed class LinkService : IAsyncDisposable
+         if (app is null || relay is not null) throw new InvalidOperationException("HTTPS listener must be started first, once");
+         relay = new RelayHostService(endpoint, RelayHostService.Room(token, Fingerprint), Port);
+     }
++    public static Uri ParseCustomRelay(string value)
++    {
++        if (!Uri.TryCreate(value.Trim(), UriKind.Absolute, out var endpoint) || endpoint.Scheme!="wss" ||
++            !string.IsNullOrEmpty(endpoint.UserInfo) || !string.IsNullOrEmpty(endpoint.Query) ||
++            !string.IsNullOrEmpty(endpoint.Fragment) || endpoint.AbsolutePath is not ("/" or "/linkbridge" or "/linkbridge/") || endpoint.Host.Length==0)
++            throw new ArgumentException("请输入 wss://服务器域名 或 wss://服务器域名:端口");
++        return endpoint;
++    }
++    private sealed record CustomRelayConfig(string Endpoint,string Room);
++    public void RestoreCustomRelay()
++    {
++        if(app is null||customRelay is not null||!File.Exists(customRelayMarker))return;
++        var config=System.Text.Json.JsonSerializer.Deserialize<CustomRelayConfig>(File.ReadAllText(customRelayMarker));
++        if(config is null||config.Room!=RelayHostService.Room(token,Fingerprint))return;
++        var endpoint=ParseCustomRelay(config.Endpoint);
++        customRelay=new RelayHostService(endpoint,config.Room,Port);
++        CustomRelayEndpoint=endpoint;
++    }
++    public async Task ActivateCustomRelayAsync(Uri endpoint,string code,CancellationToken ct)
++    {
++        if(app is null)throw new InvalidOperationException("传输服务未启动");
++        endpoint=ParseCustomRelay(endpoint.AbsoluteUri);
++        var room=RelayHostService.Room(token,Fingerprint);
++        await RelayHostService.ActivateAsync(endpoint,room,code,ct);
++        var config=System.Text.Json.JsonSerializer.Serialize(new CustomRelayConfig(endpoint.AbsoluteUri,room));
++        var temp=customRelayMarker+".tmp";
++        try{await File.WriteAllTextAsync(temp,config,ct);File.Move(temp,customRelayMarker,true);}
++        finally{if(File.Exists(temp))File.Delete(temp);}
++        var previous=customRelay;
++        customRelay=new RelayHostService(endpoint,room,Port);
++        CustomRelayEndpoint=endpoint;
++        if(previous is not null)await previous.DisposeAsync();
++    }
++    public async Task DisableCustomRelayAsync()
++    {
++        if(File.Exists(customRelayMarker))File.Delete(customRelayMarker);
++        var previous=customRelay;customRelay=null;CustomRelayEndpoint=null;
++        if(previous is not null)await previous.DisposeAsync();
++    }
+     public async ValueTask DisposeAsync()
+     {
++        if(customRelay is not null){await customRelay.DisposeAsync();customRelay=null;}
+         if (relay is not null) { await relay.DisposeAsync(); relay = null; }
+         if (app is not null) { await app.StopAsync(); await app.DisposeAsync(); app = null; }
+         certificate.Dispose();
+diff --git a/desktop/LinkBridge.Core/RelayHostService.cs b/desktop/LinkBridge.Core/RelayHostService.cs
+index 0bf26d3..3e50ab1 100644
+--- a/desktop/LinkBridge.Core/RelayHostService.cs
++++ b/desktop/LinkBridge.Core/RelayHostService.cs
+@@ -31,11 +31,12 @@ public sealed class RelayHostService : IAsyncDisposable
+     {
+         if ((baseUri.Scheme != "wss" && !(baseUri.Scheme == "ws" && baseUri.IsLoopback)) ||
+             !string.IsNullOrEmpty(baseUri.UserInfo) || !string.IsNullOrEmpty(baseUri.Query) ||
+-            !string.IsNullOrEmpty(baseUri.Fragment) || baseUri.AbsolutePath != "/")
++            !string.IsNullOrEmpty(baseUri.Fragment) || baseUri.AbsolutePath is not ("/" or "/linkbridge" or "/linkbridge/"))
+             throw new ArgumentException("Relay address must be a WSS origin");
+         if (room.Length != 64 || !room.All(Uri.IsHexDigit) || role is not ("host" or "phone"))
+             throw new ArgumentException("Invalid relay route");
+-        return new Uri(baseUri, $"/v1/connect/{room}/{role}");
++        var prefix=baseUri.AbsolutePath.StartsWith("/linkbridge",StringComparison.Ordinal)?"/linkbridge":"";
++        return new Uri(baseUri, $"{prefix}/v1/connect/{room}/{role}");
+     }
+ 
+     public static async Task ActivateAsync(Uri baseUri, string room, string code, CancellationToken ct)
+@@ -44,7 +45,7 @@ public sealed class RelayHostService : IAsyncDisposable
+         _ = ConnectionUri(baseUri, room, "host");
+         if (code.Length < 16 || code.Length > 128) throw new ArgumentException("无效的激活码");
+         var address = new UriBuilder(baseUri) { Scheme = baseUri.Scheme == "wss" ? "https" : "http",
+-            Path = "/v1/enroll/" + room };
++            Path = (baseUri.AbsolutePath.StartsWith("/linkbridge",StringComparison.Ordinal)?"/linkbridge":"") + "/v1/enroll/" + room };
+         // UriBuilder may preserve implicit 443; that is exactly the WSS origin.
+         using var handler = new HttpClientHandler { AllowAutoRedirect = false };
+         using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(12) };
+diff --git a/desktop/LinkBridge.Core/UpdateService.cs b/desktop/LinkBridge.Core/UpdateService.cs
+index fec4cfb..fbf3ecf 100644
+--- a/desktop/LinkBridge.Core/UpdateService.cs
++++ b/desktop/LinkBridge.Core/UpdateService.cs
+@@ -7,7 +7,7 @@ namespace LinkBridge.Core;
+ public sealed record UpdateInfo(Version Version, Uri Download, string Sha256, long Size);
+ public static class UpdateService
+ {
+-    public const string CurrentVersion = "0.4.2";
++    public const string CurrentVersion = "0.4.3";
+     private const string Repo = "https://github.com/zhuhengdainzi/linkbridge-mobile-transfer";
+     private const string Api = "https://api.github.com/repos/zhuhengdainzi/linkbridge-mobile-transfer/releases?per_page=20";
+     private static readonly string[] Names = ["LinkBridge-Windows-x64.exe", "LinkBridge-Android-arm64.apk", "LinkBridge-iOS-unsigned.ipa"];
+diff --git a/desktop/LinkBridge.Windows/LinkBridge.Windows.csproj b/desktop/LinkBridge.Windows/LinkBridge.Windows.csproj
+index 3902451..169f366 100644
+--- a/desktop/LinkBridge.Windows/LinkBridge.Windows.csproj
++++ b/desktop/LinkBridge.Windows/LinkBridge.Windows.csproj
+@@ -1,5 +1,5 @@
+ <Project Sdk="Microsoft.NET.Sdk">
+-  <PropertyGroup><Version>0.4.2</Version><ApplicationIcon>Assets/LinkBridge.ico</ApplicationIcon><OutputType>WinExe</OutputType><TargetFramework>net10.0-windows</TargetFramework><UseWPF>true</UseWPF><EnableWindowsTargeting>true</EnableWindowsTargeting><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings></PropertyGroup>
++  <PropertyGroup><Version>0.4.3</Version><ApplicationIcon>Assets/LinkBridge.ico</ApplicationIcon><OutputType>WinExe</OutputType><TargetFramework>net10.0-windows</TargetFramework><UseWPF>true</UseWPF><EnableWindowsTargeting>true</EnableWindowsTargeting><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings></PropertyGroup>
+   <ItemGroup><Resource Include="Assets/LinkBridge.ico"/><Resource Include="Assets/LinkBridge.png"/></ItemGroup>
+   <ItemGroup><PackageReference Include="QRCoder" Version="1.6.0"/><ProjectReference Include="../LinkBridge.Core/LinkBridge.Core.csproj"/></ItemGroup>
+ </Project>
+diff --git a/desktop/LinkBridge.Windows/MainWindow.xaml b/desktop/LinkBridge.Windows/MainWindow.xaml
+index f6bd4c0..b5f9b07 100644
+--- a/desktop/LinkBridge.Windows/MainWindow.xaml
++++ b/desktop/LinkBridge.Windows/MainWindow.xaml
+@@ -10,7 +10,7 @@
+   <Grid Margin="24">
+     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+     <Border Padding="20,16" Background="#173B68" CornerRadius="15" Margin="0,0,0,18">
+-      <DockPanel LastChildFill="True"><Button DockPanel.Dock="Right" Content="关于" Click="ShowAbout" Margin="10,0,0,0" VerticalAlignment="Center"/><Button x:Name="UpdateButton" DockPanel.Dock="Right" Content="检查更新" Click="CheckUpdate" Margin="10,0,0,0" VerticalAlignment="Center"/><Border DockPanel.Dock="Right" CornerRadius="12" Background="#305B8A" Padding="14,8" VerticalAlignment="Center"><TextBlock Text="HTTPS 加密 · v0.4.2" Foreground="#E5F3FF" FontWeight="SemiBold"/></Border>
++      <DockPanel LastChildFill="True"><Button DockPanel.Dock="Right" Content="关于" Click="ShowAbout" Margin="10,0,0,0" VerticalAlignment="Center"/><Button x:Name="UpdateButton" DockPanel.Dock="Right" Content="检查更新" Click="CheckUpdate" Margin="10,0,0,0" VerticalAlignment="Center"/><Border DockPanel.Dock="Right" CornerRadius="12" Background="#305B8A" Padding="14,8" VerticalAlignment="Center"><TextBlock Text="HTTPS 加密 · v0.4.3" Foreground="#E5F3FF" FontWeight="SemiBold"/></Border>
+         <StackPanel Orientation="Horizontal"><Image Source="Assets/LinkBridge.png" Width="52" Height="52" Margin="0,0,14,0"/><StackPanel><TextBlock Text="LinkBridge" FontSize="29" FontWeight="Bold" Foreground="White"/><TextBlock Text="手机 ↔ 电脑  ·  跨设备互传" Foreground="#C3D9F4" FontSize="13" Margin="0,4,0,0"/></StackPanel></StackPanel>
+       </DockPanel>
+     </Border>
+@@ -43,6 +43,8 @@
+           <Border Background="#EDF5FF" CornerRadius="9" Padding="11"><StackPanel><TextBlock Text="局域网 / 远程连接" FontWeight="SemiBold" Foreground="#2766D2"/><TextBlock Text="手机扫码配对一次即可记住电脑。同一网络优先直连；异地通过加密中转自动连接，无需安装 VPN。电脑需保持开机。" Foreground="#45617E" Margin="0,5,0,0" FontSize="12"/></StackPanel></Border>
+           <Button x:Name="RetryButton" Click="RetryService" Content="重试服务" Visibility="Collapsed" Margin="0,8,0,0"/>
+           <Button x:Name="ActivateRemote" Click="ActivateRemoteClick" Content="首次激活异地互传" Visibility="Collapsed" Margin="0,8,0,0"/>
++          <Button Click="ConfigureCustomRelay" Content="配置我的中转服务器" Margin="0,8,0,0"/>
++          <TextBlock x:Name="CustomRelayHint" Foreground="#45617E" FontSize="12" Margin="0,4,0,0" TextWrapping="Wrap"/>
+           <TextBlock x:Name="MeshHint" Foreground="#45617E" FontSize="12" Margin="0,8,0,0"/><TextBlock Text="二维码包含配对密钥，请勿截图公开。" Foreground="#64748B" FontSize="11" Margin="0,10,0,0"/>
+         </StackPanel></Expander></StackPanel></ScrollViewer></Grid>
+       </Border>
+diff --git a/desktop/LinkBridge.Windows/MainWindow.xaml.cs b/desktop/LinkBridge.Windows/MainWindow.xaml.cs
+index a466e0c..24823ba 100644
+--- a/desktop/LinkBridge.Windows/MainWindow.xaml.cs
++++ b/desktop/LinkBridge.Windows/MainWindow.xaml.cs
+@@ -99,6 +99,7 @@ public partial class MainWindow : Window
+             {
+                 try { if (service.RelayActivated) service.EnableRelay(relayEndpoint); } catch { /* LAN remains available. */ }
+             }
++            try{service.RestoreCustomRelay();}catch{/* Custom configuration never blocks LAN or free relay. */}
+             service.Phones.Changed += () => Dispatcher.InvokeAsync(()=>{RefreshPhones();RefreshHistory();});
+             service.Groups.Changed += () => Dispatcher.InvokeAsync(()=>{RefreshPhones();RefreshHistory();});
+             ready = true;
+@@ -383,9 +384,40 @@ public partial class MainWindow : Window
+     {
+         if (closing || service is null || !ready) return;
+         if (service.RelayOnline && PairingQr.Source is null && Addresses.Items.Count == 0) UpdateQr();
+-        ActivateRemote.Visibility = service.RelayActivated && service.RelayOnline ? Visibility.Collapsed : Visibility.Visible;
+-        MeshHint.Text = service.RelayOnline ? "异地互传在线 · 无需额外 VPN，手机将自动连接。"
+-            : service.RelayConfigured ? "异地互传正在连接或重试；局域网不受影响。" : "首次激活异地互传后，手机扫码即可自动连接；局域网不受影响。";
++        ActivateRemote.Visibility = service.RelayActivated && service.FreeRelayOnline ? Visibility.Collapsed : Visibility.Visible;
++        MeshHint.Text = service.FreeRelayOnline ? "免费中转 · 异地互传在线"
++            : service.RelayConfigured ? "免费中转正在连接或重试；局域网不受影响。" : "免费中转尚未激活。";
++        CustomRelayHint.Text=service.CustomRelayEndpoint is null?"自建中转：未配置":
++            $"自建中转：{(service.CustomRelayOnline?"在线":"正在连接或重试")} · {service.CustomRelayEndpoint.Host}";
++    }
++    private async void ConfigureCustomRelay(object sender,RoutedEventArgs args)
++    {
++        if(service is null||!ready||closing)return;
++        var dialog=new Window{Title="我的中转服务器",Owner=this,Width=460,SizeToContent=SizeToContent.Height,
++            WindowStartupLocation=WindowStartupLocation.CenterOwner,ResizeMode=ResizeMode.NoResize,Background=Brushes.White};
++        var panel=new StackPanel{Margin=new Thickness(18)};
++        panel.Children.Add(new TextBlock{Text="配置已部署的自建 LinkBridge 中转服务。免费 Cloudflare 与自建服务器可同时在线，手机可自行切换。",TextWrapping=TextWrapping.Wrap});
++        var endpoint=new TextBox{Text=service.CustomRelayEndpoint?.AbsoluteUri??"",Margin=new Thickness(0,10,0,4),Padding=new Thickness(8)};
++        panel.Children.Add(new TextBlock{Text="服务器 WSS 地址（例如 wss://relay.example.com）",Margin=new Thickness(0,8,0,0)});
++        panel.Children.Add(endpoint);
++        panel.Children.Add(new TextBlock{Text="自建服务器的激活码（仅配置时使用）",Margin=new Thickness(0,8,0,0)});
++        var code=new PasswordBox{Margin=new Thickness(0,4,0,10),Padding=new Thickness(8)};panel.Children.Add(code);
++        var row=new StackPanel{Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Right};
++        var disable=new Button{Content="停用自建",Margin=new Thickness(4),IsEnabled=service.CustomRelayEndpoint is not null};
++        var cancel=new Button{Content="取消",IsCancel=true,Margin=new Thickness(4)};
++        var save=new Button{Content="激活并保存",IsDefault=true,Margin=new Thickness(4)};
++        var removing=false;
++        disable.Click+=(_,_)=>{removing=true;dialog.DialogResult=true;};
++        save.Click+=(_,_)=>dialog.DialogResult=true;row.Children.Add(disable);row.Children.Add(cancel);row.Children.Add(save);panel.Children.Add(row);
++        dialog.Content=panel;
++        if(dialog.ShowDialog()!=true)return;
++        var secret=code.Password;code.Clear();
++        if(sender is Button b)b.IsEnabled=false;
++        try{
++            if(removing){await service.DisableCustomRelayAsync();StatusText.Text="已停用自建中转，免费中转不受影响";}
++            else{await service.ActivateCustomRelayAsync(LinkService.ParseCustomRelay(endpoint.Text),secret,stopping.Token);StatusText.Text="自建服务器激活成功";}
++        }catch(Exception){StatusText.Text="配置自建中转失败，请检查 WSS 地址、证书和激活码。";}
++        finally{if(sender is Button button)button.IsEnabled=true;UpdateRemoteHint();}
+     }
+     private async void ActivateRemoteClick(object sender, RoutedEventArgs args)
+     {
+diff --git a/mobile/lib/main.dart b/mobile/lib/main.dart
+index 905b431..1d1f474 100644
+--- a/mobile/lib/main.dart
++++ b/mobile/lib/main.dart
+@@ -20,6 +20,8 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+ import 'services/link_service.dart';
+ import 'services/pairing.dart';
+ import 'services/connection_router.dart';
++import 'services/relay_tunnel.dart';
++import 'services/relay_settings.dart';
+ import 'scan_page.dart';
+ import 'services/transfer_actions.dart';
+ import 'services/update_service.dart';
+@@ -64,6 +66,7 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
+   final Map<String,GlobalKey<_DeviceChatPageState>> _chatKeys={};
+   String? _selected;
+   bool _loading=true,_checkingUpdate=false;
++  RelaySettings _relaySettings=const RelaySettings();
+   UpdateInfo? _availableUpdate;
+   double? _updateProgress;
+   final List<OutgoingAttachment> _shared=[];
+@@ -120,7 +123,12 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
+     }finally{_choosingShare=false;}
+   }
+   Future<void> _restoreDirectory() async {
+-    try {final records=await _directory.load();if(mounted)setState(()=>_peers=records);}
++    try {
++      try{_relaySettings=await RelaySettings.load(_directory.storage);}catch(_){
++        if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('中转设置无法读取，暂用默认免费中转。')));
++      }
++      final records=await _directory.load();if(mounted)setState(()=>_peers=records);
++    }
+     catch(_){if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('无法读取已配对电脑，请重新扫码。')));}
+     finally{if(mounted)setState(()=>_loading=false);}
+   }
+@@ -214,6 +222,39 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
+       }
+     }
+   }
++  Future<void> _configureRelay() async {
++    var mode=_relaySettings.mode;
++    final controller=TextEditingController(text:_relaySettings.customOrigin?.toString()??'');
++    String? error;
++    try{
++      final updated=await showDialog<RelaySettings>(context:context,builder:(ctx)=>StatefulBuilder(builder:(ctx,setDialog)=>AlertDialog(
++        title:const Text('异地中转服务器'),
++        content:SingleChildScrollView(child:Column(mainAxisSize:MainAxisSize.min,crossAxisAlignment:CrossAxisAlignment.start,children:[
++          const Text('局域网始终优先直连。仅异地连接使用此设置。'),
++          for(final option in RelayMode.values)RadioListTile<RelayMode>(value:option,groupValue:mode,onChanged:(v)=>setDialog(()=>mode=v!),
++            title:Text(switch(option){RelayMode.automatic=>'自动选择（自建优先）',RelayMode.free=>'免费 Cloudflare',RelayMode.custom=>'我的服务器'})),
++          TextField(controller:controller,keyboardType:TextInputType.url,autocorrect:false,decoration:InputDecoration(labelText:'自建 WSS 地址',hintText:'wss://relay.example.com',errorText:error)),
++          const SizedBox(height:8),const Text('自建服务须先部署，并在电脑端配置同一地址。切换不会删除配对记录或会话。',style:TextStyle(fontSize:12)),
++        ])),
++        actions:[TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('取消')),FilledButton(onPressed:(){
++          try{
++            final value=controller.text.trim();
++            final endpoint=value.isEmpty?null:RelaySettings.parseCustom(value);
++            if(mode==RelayMode.custom&&endpoint==null)throw const FormatException('请输入自建服务器地址');
++            Navigator.pop(ctx,RelaySettings(mode:mode,customOrigin:endpoint));
++          }on FormatException catch(e){setDialog(()=>error=e.message);}
++        },child:const Text('保存'))],
++      )));
++      if(updated==null||!mounted||updated==_relaySettings)return;
++      await updated.save(_directory.storage);
++      if(!mounted)return;
++      setState(()=>_relaySettings=updated);
++      await WidgetsBinding.instance.endOfFrame;
++      if(mounted)_refreshAll();
++    }catch(_){
++      if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('中转设置保存失败，已保留原设置')));
++    }finally{controller.dispose();}
++  }
+   void _refreshAll(){for(final key in _chatKeys.values){unawaited(key.currentState?._refresh(forceHealth:true)??Future.value());}}
+   List<SavedComputer> get _orderedPeers => List<SavedComputer>.of(_peers)..sort((a,b)=>(_summaries[b.id]?.last??DateTime.fromMillisecondsSinceEpoch(0)).compareTo(_summaries[a.id]?.last??DateTime.fromMillisecondsSinceEpoch(0)));
+   Widget _directoryPage()=>Scaffold(
+@@ -228,7 +269,8 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
+       Container(color:Colors.white,padding:const EdgeInsets.fromLTRB(18,16,18,12),child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[
+         const Text('我的电脑',style:TextStyle(fontSize:23,fontWeight:FontWeight.w700)),
+         const SizedBox(height:5),Text('${_peers.length} 台已配对 · 局域网优先 · 异地自动连接',style:const TextStyle(color:Color(0xFF64748B),fontSize:12)),
+-        const SizedBox(height:14),Row(children:[
++        TextButton.icon(onPressed:_loading?null:_configureRelay,icon:const Icon(Icons.cloud_outlined),label:Text('异地服务器：${_relaySettings.label}')),
++        const SizedBox(height:4),Row(children:[
+           Expanded(child:FilledButton.icon(onPressed:_loading?null:_scan,icon:const Icon(Icons.add),label:const Text('扫码添加电脑'))),
+           const SizedBox(width:10),OutlinedButton(onPressed:_loading?null:_pair,child:const Text('手动配对')),
+         ]),
+@@ -265,7 +307,7 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
+     return PopScope(canPop:selected<0,onPopInvokedWithResult:(didPop,result){if(!didPop&&selected>=0)_back();},child:IndexedStack(index:selected+1,children:[
+       _directoryPage(),
+       for(final peer in _peers)_DeviceChatPage(key:_chatKeys.putIfAbsent(peer.id,()=>GlobalKey<_DeviceChatPageState>()),record:peer,
+-        active:_selected==peer.id,autoConnect:widget.autoConnect,onBack:_back,onUpdated:_peerUpdated,onSummary:_summary),
++        active:_selected==peer.id,autoConnect:widget.autoConnect,relaySettings:_relaySettings,onBack:_back,onUpdated:_peerUpdated,onSummary:_summary),
+     ]));
+   }
+ 
+@@ -399,9 +441,10 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
+ }
+ 
+ class _DeviceChatPage extends StatefulWidget {
+-  const _DeviceChatPage({super.key,required this.record,required this.active,required this.autoConnect,required this.onBack,required this.onUpdated,required this.onSummary});
++  const _DeviceChatPage({super.key,required this.record,required this.active,required this.autoConnect,required this.relaySettings,required this.onBack,required this.onUpdated,required this.onSummary});
+   final SavedComputer record;
+   final bool active,autoConnect;
++  final RelaySettings relaySettings;
+   final VoidCallback onBack;
+   final void Function(String,Pairing,String) onUpdated;
+   final void Function(String,_PeerSummary) onSummary;
+@@ -421,6 +464,7 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
+   String get _conversationKey=>LinkService.conversationKey(widget.record.id,_groupId);
+   String get _groupName{for(final g in _groups){if(g.id==_groupId)return g.name;}return "群聊";}
+   LinkService? _service;
++  RelaySettings? _appliedRelay;
+   late Pairing _remembered;
+   bool _connecting=false,_busy=false,_refreshing=false,_foreground=true;
+   DateTime _lastHealth=DateTime.fromMillisecondsSinceEpoch(0),_lastRefresh=DateTime.fromMillisecondsSinceEpoch(0);
+@@ -431,7 +475,7 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
+   String _status='已配对 · 正在连接';
+   String? _connectionError;
+   bool get _connected=>_service!=null&&!_status.startsWith('连接中断');
+-  String get _route=>_service==null?'':_service!.isRelayed?'异地中转':Pairing.isOverlay(_service!.pairing.uri.host)?'外网组网':'局域网直连';
++  String get _route=>_service==null?'':_service!.isRelayed?(_service!.relay!.isFree?'免费中转':'自建中转'):Pairing.isOverlay(_service!.pairing.uri.host)?'外网组网':'局域网直连';
+   List<TransferItem> _items=[];
+   bool _panelOpen=false,_emojiOpen=false;
+   final Set<String> _favorites={};
+@@ -456,7 +500,7 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
+       if(!widget.autoConnect||!_foreground)return;
+       _ensureEvents();
+       final interval=_service?.eventsHealthy==true?const Duration(seconds:60):(widget.active?const Duration(seconds:3):_hiddenInterval);
+-      if(_eventDirty||DateTime.now().difference(_lastRefresh)>=interval)unawaited(_refresh());
++      if(_appliedRelay!=widget.relaySettings||_eventDirty||DateTime.now().difference(_lastRefresh)>=interval)unawaited(_refresh());
+     });
+     WidgetsBinding.instance.addPostFrameCallback((_) {if(mounted){_notify();if(widget.autoConnect)unawaited(_refresh());}});
+   }
+@@ -504,12 +548,14 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
+     if (_connecting) return;
+     _connecting = true;
+     try {
++      final settings=widget.relaySettings;
+       final credential=await PhoneIdentity.credential(pairing.pin);
+-      final peer = await ConnectionRouter.connect(pairing,phoneCredential:credential);
++      final peer = await ConnectionRouter.connect(pairing,phoneCredential:credential,relayOrigins:settings.origins);
+       _phoneLabel=PhoneIdentity.shortId(credential);
+       if (!mounted) { peer.service.close(); return; }
+       _service?.close();
+       _service = peer.service;
++      _appliedRelay=settings;
+       _service!.groupId=_groupId;
+       _deviceName = peer.name;
+       _lastHealth = DateTime.now();
+@@ -562,6 +608,7 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
+     await _refresh();
+   }
+   String _friendlyError(Object e) {
++    if (e is RelayConnectionException) return e.failure.message;
+     if (e is HandshakeException) return '加密连接失败。请确认两端版本和电脑身份，必要时重新扫码。';
+     if (e is SocketException || e is TimeoutException) return _networkHelp;
+     return '操作失败：$e';
+@@ -575,6 +622,9 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
+     _refreshing = true;
+     _eventDirty = false;
+     LinkService? service = _service;
++    if(service?.isRelayed==true&&_appliedRelay!=widget.relaySettings){
++      service!.close();_service=null;service=null;
++    }else if(service!=null){_appliedRelay=widget.relaySettings;}
+     try {
+       if (service == null) {
+         setState(() => _status = '已配对 · 正在自动连接');
+@@ -639,7 +689,7 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
+         _service = null;
+         setState(() {
+           _status = '连接中断，正在自动重连…';
+-          _connectionError = _friendlyError(e);
++          _connectionError = service?.relay?.lastFailure?.message ?? _friendlyError(e);
+         });
+       }
+     } finally {
+@@ -827,12 +877,14 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
+       ListTile(leading:Icon(_favorites.contains(item.id)?Icons.star:Icons.star_border),title:Text(_favorites.contains(item.id)?'取消收藏':'收藏'),onTap:()=>Navigator.pop(ctx,'favorite')),
+       if(item.kind=='file')ListTile(leading:const Icon(Icons.download),title:const Text('保存原文件'),onTap:()=>Navigator.pop(ctx,'save'))
+       else ListTile(leading:const Icon(Icons.copy),title:const Text('复制文字'),onTap:()=>Navigator.pop(ctx,'copy')),
++      ListTile(leading:const Icon(Icons.ios_share),title:const Text('转发到其他应用'),subtitle:const Text('微信、钉钉等'),onTap:()=>Navigator.pop(ctx,'share')),
+       if(_groupId==null||item.direction=='phone')ListTile(leading:const Icon(Icons.delete_outline,color:Colors.red),title:const Text('删除记录',style:TextStyle(color:Colors.red)),onTap:()=>Navigator.pop(ctx,'delete')),
+     ])));
+     if(!mounted||action==null)return;
+     if(action=='favorite')await _toggleFavorite(item);
+     if(action=='copy')await TransferActions.copyText(item.text);
+     if(action=='save')await _openFile(item,saveOnly:true);
++    if(action=='share')await _shareItem(item);
+     if(action=='delete')await _deleteRecords(item);
+   }
+   Future<void> _deleteRecords([TransferItem? item]) async {
+@@ -867,6 +919,15 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
+     return _receive(item);
+   });
+ 
++  Future<void> _shareItem(TransferItem item) => _task(() async {
++    // Verify cached attachments first; only fetch from the paired computer on cache miss.
++    final path=item.kind=='file'?(await _resolveAttachment(item)).path:null;
++    if(!mounted||!widget.active)return;
++    final opened=path==null?await TransferActions.shareText(item.text):await TransferActions.shareFile(path);
++    if(!opened&&mounted&&widget.active)ScaffoldMessenger.of(context).showSnackBar(
++      const SnackBar(content:Text('无法打开分享菜单，请保存原文件后从系统文件管理器分享。')));
++  },requireConnection:false);
++
+   Future<void> _openFile(TransferItem item,{bool saveOnly=false}) => _task(() async {
+     final file = await _resolveAttachment(item);
+     if (!mounted||!widget.active) return;
+diff --git a/mobile/lib/services/connection_router.dart b/mobile/lib/services/connection_router.dart
+index 8cccb13..70bbb94 100644
+--- a/mobile/lib/services/connection_router.dart
++++ b/mobile/lib/services/connection_router.dart
+@@ -1,4 +1,5 @@
+ import 'dart:async';
++import 'dart:io';
+ import 'link_service.dart';
+ import 'pairing.dart';
+ import 'relay_tunnel.dart';
+@@ -39,7 +40,7 @@ class ConnectionRouter {
+     }
+   }
+ 
+-  static Future<ConnectedPeer> connect(Pairing pairing, {Uri? relayOrigin, bool allowRelay = true,String? phoneCredential}) async {
++  static Future<ConnectedPeer> connect(Pairing pairing, {Uri? relayOrigin, List<Uri>? relayOrigins, bool allowRelay = true,String? phoneCredential}) async {
+     final candidates = pairing.candidates;
+     // Give the remembered LAN a head start. Race remaining authenticated routes
+     // together so an unreachable virtual adapter cannot delay remote use.
+@@ -68,16 +69,22 @@ class ConnectionRouter {
+       if (direct != null) return direct;
+     }
+     if (!allowRelay) throw last ?? const FormatException('无可用直连');
+-    final origin = relayOrigin ?? (RelayTunnel.productionEndpoint.isEmpty
+-      ? null : Uri.tryParse(RelayTunnel.productionEndpoint));
+-    if (origin == null) throw last ?? const FormatException('无可用连接');
+-    final tunnel = await RelayTunnel.start(origin, pairing);
+-    try {
+-      return await _probe(pairing, pairing.withLocalRelay(tunnel.port),
+-        const Duration(seconds: 18), relay: tunnel,phoneCredential:phoneCredential);
+-    } catch (_) {
+-      tunnel.close();
+-      throw TimeoutException('远程连接失败，请确认电脑仍在线');
++    final origins=relayOrigins??[if(relayOrigin!=null)relayOrigin else Uri.parse(RelayTunnel.productionEndpoint)];
++    RelayConnectionException? remoteFailure;
++    for(final origin in origins){
++      RelayTunnel? tunnel;
++      try {
++        tunnel=await RelayTunnel.start(origin,pairing);
++        return await _probe(pairing,pairing.withLocalRelay(tunnel.port),const Duration(seconds:18),
++          relay:tunnel,phoneCredential:phoneCredential);
++      } catch (e) {
++        final failure=tunnel?.lastFailure ??
++            (e is HandshakeException ? RelayFailure.innerTls : RelayFailure.request);
++        tunnel?.close();
++        remoteFailure=RelayConnectionException(failure);
++      }
+     }
++    throw remoteFailure??const FormatException('尚未配置可用的异地中转服务器');
++
+   }
+ }
+diff --git a/mobile/lib/services/relay_settings.dart b/mobile/lib/services/relay_settings.dart
+new file mode 100644
+index 0000000..bc43cd4
+--- /dev/null
++++ b/mobile/lib/services/relay_settings.dart
+@@ -0,0 +1,49 @@
++import 'dart:convert';
++import 'package:flutter_secure_storage/flutter_secure_storage.dart';
++import 'relay_tunnel.dart';
++
++enum RelayMode { automatic, free, custom }
++
++/// Only remote routing changes. LAN, certificate pin and all pairing/history
++/// identities remain independent of the relay host.
++class RelaySettings {
++  const RelaySettings({this.mode=RelayMode.automatic,this.customOrigin});
++  final RelayMode mode;
++  final Uri? customOrigin;
++  static const storageKey='linkbridge-relay-settings-v1';
++  static Uri parseCustom(String input) {
++    final uri=Uri.tryParse(input.trim());
++    if(uri==null||uri.scheme!='wss'||uri.host.isEmpty||uri.userInfo.isNotEmpty||
++        uri.hasQuery||uri.hasFragment||!['','/','/linkbridge','/linkbridge/'].contains(uri.path)){
++      throw const FormatException('请输入 wss://服务器域名 或 wss://服务器域名:端口，仅支持根路径或 /linkbridge，不含密码及参数');
++    }
++    return uri.replace(path:uri.path.startsWith('/linkbridge')?'/linkbridge':'');
++  }
++  List<Uri> get origins {
++    final free=Uri.parse(RelayTunnel.productionEndpoint);
++    return switch(mode) {
++      RelayMode.free=>[free],
++      RelayMode.custom=>[if(customOrigin!=null)customOrigin!],
++      RelayMode.automatic=>[if(customOrigin!=null&&customOrigin!=free)customOrigin!,free]
++    };
++  }
++  String get label=>switch(mode){
++    RelayMode.automatic=>'自动选择',
++    RelayMode.free=>'免费 Cloudflare',
++    RelayMode.custom=>'我的服务器'
++  };
++  @override bool operator==(Object other)=>other is RelaySettings&&other.mode==mode&&other.customOrigin==customOrigin;
++  @override int get hashCode=>Object.hash(mode,customOrigin);
++  static Future<RelaySettings> load(FlutterSecureStorage storage) async {
++    final value=await storage.read(key:storageKey);
++    if(value==null)return const RelaySettings();
++    final data=jsonDecode(value) as Map;
++    final mode=RelayMode.values.byName(data['mode'] as String);
++    final custom=data['custom'] as String?;
++    final uri=custom==null?null:parseCustom(custom);
++    if(mode==RelayMode.custom&&uri==null)throw const FormatException('缺少自建服务器地址');
++    return RelaySettings(mode:mode,customOrigin:uri);
++  }
++  Future<void> save(FlutterSecureStorage storage)=>storage.write(key:storageKey,
++    value:jsonEncode({'mode':mode.name,'custom':customOrigin?.toString()}));
++}
+diff --git a/mobile/lib/services/relay_tunnel.dart b/mobile/lib/services/relay_tunnel.dart
+index 68b718e..7c95225 100644
+--- a/mobile/lib/services/relay_tunnel.dart
++++ b/mobile/lib/services/relay_tunnel.dart
+@@ -5,6 +5,27 @@ import 'dart:typed_data';
+ import 'package:crypto/crypto.dart';
+ import 'pairing.dart';
+ 
++/// Safe diagnostic messages: never contain the room capability, key, URL or raw exception.
++enum RelayFailure {
++  network('中转网络不可达（DNS/网络连接失败）'),
++  tls('中转 TLS 证书验证失败，请检查设备系统时间和网络'),
++  upgrade('中转 WebSocket 握手失败，请检查安卓网络是否允许 WSS'),
++  unauthorized('中转房间未激活或已变更，请核对电脑是否异地在线及配对身份'),
++  busy('中转连接暂时繁忙，稍后自动重试'),
++  waiting('已连接中转，但电脑未接通，请确认 Windows 异地互传在线'),
++  protocol('中转协议连接中断，正在自动重试'),
++  innerTls('电脑 TLS 身份验证失败，请核对配对身份及手机系统时间'),
++  request('中转已连接，但电脑响应超时，请稍后重试');
++
++  const RelayFailure(this.message);
++  final String message;
++}
++class RelayConnectionException implements Exception {
++  const RelayConnectionException(this.failure);
++  final RelayFailure failure;
++  @override String toString()=>failure.message;
++}
++
+ /// Loopback TCP bridge for the existing HTTPS client. Only TLS ciphertext enters WSS.
+ class RelayTunnel {
+   static const productionEndpoint = 'wss://linkbridge-relay.zhuhengdianzi.workers.dev';
+@@ -13,9 +34,11 @@ class RelayTunnel {
+   final Uri _uri;
+   final Set<_RelayPipe> _pipes = {};
+   bool _closed = false;
++  RelayFailure? lastFailure;
+   RelayTunnel._(this._server, this._uri);
+ 
+   int get port => _server.port;
++  bool get isFree => _uri.host==Uri.parse(productionEndpoint).host;
+ 
+   static String room(Pairing pairing) {
+     final key = List<int>.generate(32, (i) =>
+@@ -28,10 +51,11 @@ class RelayTunnel {
+     final local = origin.host == '127.0.0.1' || origin.host == 'localhost';
+     if ((origin.scheme != 'wss' && !(origin.scheme == 'ws' && local)) ||
+         origin.userInfo.isNotEmpty || origin.hasQuery || origin.hasFragment ||
+-        (origin.path.isNotEmpty && origin.path != '/') || origin.host.isEmpty) {
++        !['','/','/linkbridge','/linkbridge/'].contains(origin.path) || origin.host.isEmpty) {
+       throw const FormatException('中转地址必须使用 WSS');
+     }
+-    return origin.replace(path: '/v1/connect/${room(pairing)}/phone');
++    final prefix=origin.path.startsWith('/linkbridge')?'/linkbridge':'';
++    return origin.replace(path: '$prefix/v1/connect/${room(pairing)}/phone');
+   }
+ 
+   static Future<RelayTunnel> start(Uri origin, Pairing pairing) async {
+@@ -44,7 +68,7 @@ class RelayTunnel {
+ 
+   void _accept(Socket socket) {
+     if (_closed || _pipes.length >= 3) { socket.destroy(); return; }
+-    final pipe = _RelayPipe(socket, _uri);
++    final pipe = _RelayPipe(socket, _uri, (failure){lastFailure=failure;});
+     _pipes.add(pipe);
+     unawaited(pipe.run().whenComplete(() => _pipes.remove(pipe)));
+   }
+@@ -60,18 +84,21 @@ class RelayTunnel {
+ class _RelayPipe {
+   final Socket socket;
+   final Uri uri;
++  final void Function(RelayFailure) reportFailure;
+   final HttpClient _http = HttpClient()..connectionTimeout = const Duration(seconds: 8);
+   WebSocket? _ws;
+   Completer<void>? _credit;
+   bool _closed = false;
+-  _RelayPipe(this.socket, this.uri);
++  _RelayPipe(this.socket, this.uri, this.reportFailure);
+ 
+   Future<void> run() async {
+     StreamIterator<dynamic>? messages;
++    var stage=RelayFailure.upgrade;
+     try {
+       final ws = await WebSocket.connect(uri.toString(), customClient: _http, compression: CompressionOptions.compressionOff)
+         .timeout(const Duration(seconds: 10));
+       _ws = ws;
++      stage=RelayFailure.waiting;
+       if (_closed) { unawaited(ws.close()); return; }
+       ws.pingInterval = const Duration(seconds: 20);
+       final stream = StreamIterator<dynamic>(ws);
+@@ -83,13 +110,23 @@ class _RelayPipe {
+           throw const FormatException('中转握手失败');
+         }
+       }
+-      if (!paired || _closed) return;
++      if (!paired || _closed) { if(!_closed)reportFailure(RelayFailure.waiting);return; }
++      stage=RelayFailure.protocol;
+       final up = _up(ws);
+       final down = _down(ws, stream);
+       // In both cases close cancels the other direction.
+       await Future.any<void>([up, down]);
+-    } catch (_) {
+-      // Never expose the room URL/credentials through UI exception text.
++    } catch (error) {
++      if(!_closed){
++        if(error is HandshakeException)reportFailure(RelayFailure.tls);
++        else if(error is SocketException)reportFailure(RelayFailure.network);
++        else if(error is WebSocketException && stage==RelayFailure.upgrade){
++          // Only consume the numeric HTTP status; never return raw URI/room.
++          if(error.httpStatusCode==403)reportFailure(RelayFailure.unauthorized);
++          else if(error.httpStatusCode==429)reportFailure(RelayFailure.busy);
++          else reportFailure(stage);
++        } else reportFailure(stage);
++      }
+     } finally {
+       close();
+       if (messages != null) {
+diff --git a/mobile/lib/services/transfer_actions.dart b/mobile/lib/services/transfer_actions.dart
+index 28dfd4f..edf788c 100644
+--- a/mobile/lib/services/transfer_actions.dart
++++ b/mobile/lib/services/transfer_actions.dart
+@@ -7,6 +7,15 @@ class TransferActions {
+     catch (_) { return false; }
+   }
+ 
++  /// Neither uploads nor selects a recipient: native share sheet lets the user choose.
++  static Future<bool> shareFile(String path) async {
++    return await const MethodChannel('linkbridge/share').invokeMethod<bool>('shareFile',{'path':path})??false;
++  }
++
++  static Future<bool> shareText(String text) async {
++    return await const MethodChannel('linkbridge/share').invokeMethod<bool>('shareText',{'text':text})??false;
++  }
++
+   static Future<bool> saveToFolder(String filePath) async {
+     final result = await FlutterFileDialog.saveFile(
+       params: SaveFileDialogParams(sourceFilePath: filePath),
+diff --git a/mobile/lib/services/update_service.dart b/mobile/lib/services/update_service.dart
+index db5f89f..befef14 100644
+--- a/mobile/lib/services/update_service.dart
++++ b/mobile/lib/services/update_service.dart
+@@ -10,7 +10,7 @@ class UpdateInfo {
+ }
+ 
+ class UpdateService {
+-  static const currentVersion = '0.4.2';
++  static const currentVersion = '0.4.3';
+   static const repo = 'https://github.com/zhuhengdainzi/linkbridge-mobile-transfer';
+   static const api = 'https://api.github.com/repos/zhuhengdainzi/linkbridge-mobile-transfer/releases?per_page=20';
+   static const names = [
+diff --git a/mobile/lib/widgets/media_viewer.dart b/mobile/lib/widgets/media_viewer.dart
+index 759707f..aa37a96 100644
+--- a/mobile/lib/widgets/media_viewer.dart
++++ b/mobile/lib/widgets/media_viewer.dart
+@@ -30,10 +30,19 @@ class _MediaViewerState extends State<MediaViewer> {
+     try{final saved=await TransferActions.saveToFolder(widget.file.path);if(mounted&&saved)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('文件已保存')));}
+     catch(_){if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('保存失败')));}
+   }
++  Future<void> _share() async {
++    try {
++      await _player?.pause();
++      final opened=await TransferActions.shareFile(widget.file.path);
++      if(!opened&&mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('无法打开分享菜单')));
++    } catch (_) {
++      if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('分享失败，请保存原文件后重试')));
++    }
++  }
+   @override Widget build(BuildContext context){
+     final p=_player;final ready=p?.value.isInitialized??false;
+     return Scaffold(backgroundColor:Colors.black,appBar:AppBar(backgroundColor:Colors.black,foregroundColor:Colors.white,title:Text(widget.name,maxLines:1,overflow:TextOverflow.ellipsis),
+-      actions:[IconButton(onPressed:_save,icon:const Icon(Icons.download),tooltip:'保存原文件')]),
++      actions:[IconButton(onPressed:_share,icon:const Icon(Icons.ios_share),tooltip:'转发到其他应用'),IconButton(onPressed:_save,icon:const Icon(Icons.download),tooltip:'保存原文件')]),
+       body:SafeArea(child:widget.kind==ChatMediaKind.image?Center(child:InteractiveViewer(minScale:.5,maxScale:5,child:Image.file(widget.file,fit:BoxFit.contain,errorBuilder:(_,error,stack)=>const Text('无法预览该图片格式，可保存原文件',style:TextStyle(color:Colors.white))))):
+         _error!=null?Center(child:Text(_error!,style:const TextStyle(color:Colors.white))):
+         !ready?const Center(child:CircularProgressIndicator()):
+diff --git a/mobile/native/AppDelegate.swift b/mobile/native/AppDelegate.swift
+index 9e3b09d..baf2c20 100644
+--- a/mobile/native/AppDelegate.swift
++++ b/mobile/native/AppDelegate.swift
+@@ -16,21 +16,50 @@ final class DocumentInbox: NSObject, UIDocumentInteractionControllerDelegate {
+                 result(self?.open(arguments?["path"] as? String) ?? false)
+                 return
+             }
++            if call.method=="shareFile" || call.method=="shareText" {
++                let arguments=call.arguments as? [String:Any]
++                if call.method=="shareFile" {
++                    guard let path=arguments?["path"] as? String,let url=self?.verifiedAttachment(path) else { result(false);return }
++                    result(self?.share(url) ?? false)
++                } else {
++                    guard let text=arguments?["text"] as? String,!text.isEmpty else { result(false); return }
++                    result(self?.share(text) ?? false)
++                }
++                return
++            }
+             guard call.method == "take" else { result(FlutterMethodNotImplemented); return }
+             let data=self?.entries ?? []
+             self?.entries.removeAll()
+             result(data)
+         }
+     }
+-    func open(_ path: String?) -> Bool {
+-        guard let path=path else { return false }
++    private func verifiedAttachment(_ path: String) -> URL? {
+         let url=URL(fileURLWithPath:path).resolvingSymlinksInPath()
+         let base=FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0]
+           .appendingPathComponent("LinkBridge",isDirectory:true).resolvingSymlinksInPath().path+"/"
+-        guard url.path.hasPrefix(base),FileManager.default.fileExists(atPath:url.path) else { return false }
++        guard url.path.hasPrefix(base),let values=try? url.resourceValues(forKeys:[.isRegularFileKey,.fileSizeKey]),
++              values.isRegularFile==true,let size=values.fileSize,size<=512*1024*1024 else { return nil }
++        return url
++    }
++    private func currentController() -> UIViewController? {
+         let windows=UIApplication.shared.connectedScenes.compactMap{$0 as? UIWindowScene}.flatMap{$0.windows}
+-        guard var controller=windows.first(where:{$0.isKeyWindow})?.rootViewController else { return false }
++        guard var controller=windows.first(where:{$0.isKeyWindow})?.rootViewController else { return nil }
+         while let next=controller.presentedViewController { controller=next }
++        return controller
++    }
++    private func share(_ item: Any) -> Bool {
++        guard let controller=currentController(),controller.viewIfLoaded?.window != nil,
++              !controller.isBeingDismissed,!controller.isBeingPresented else { return false }
++        let activity=UIActivityViewController(activityItems:[item],applicationActivities:nil)
++        if let popover=activity.popoverPresentationController {
++            popover.sourceView=controller.view
++            popover.sourceRect=CGRect(x:controller.view.bounds.midX,y:controller.view.bounds.midY,width:1,height:1)
++        }
++        controller.present(activity,animated:true)
++        return true
++    }
++    func open(_ path: String?) -> Bool {
++        guard let path=path,let url=verifiedAttachment(path),let controller=currentController() else { return false }
+         presenting=controller
+         let doc=UIDocumentInteractionController(url:url)
+         doc.delegate=self
+diff --git a/mobile/native/MainActivity.kt b/mobile/native/MainActivity.kt
+index ac7fc8c..6f44dc7 100644
+--- a/mobile/native/MainActivity.kt
++++ b/mobile/native/MainActivity.kt
+@@ -1,6 +1,7 @@
+ package com.linkbridge.linkbridge
+ 
+ import android.content.Intent
++import android.content.ClipData
+ import android.net.Uri
+ import android.os.Bundle
+ import android.provider.OpenableColumns
+@@ -23,7 +24,19 @@ class MainActivity : FlutterActivity() {
+         channel=MethodChannel(flutterEngine.dartExecutor.binaryMessenger,"linkbridge/share")
+         channel?.setMethodCallHandler { call,result ->
+             if(call.method=="take"){val paths=queued.toList();queued.clear();result.success(paths)}
+-            else if(call.method=="open"){
++            else if(call.method=="shareText"){
++                val text=call.argument<String>("text")
++                try {
++                    if(text.isNullOrEmpty())result.success(false)
++                    else{
++                        val send=Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT,text)
++                        startActivity(Intent.createChooser(send,"转发到其他应用"))
++                        result.success(true)
++                    }
++                }catch(_:Exception){result.success(false)}
++            }
++            else if(call.method=="open" || call.method=="shareFile"){
++                val share=call.method=="shareFile"
+                 val path=call.argument<String>("path")
+                 if(path==null) result.success(false) else Thread {
+                     var opened:Intent?=null
+@@ -31,11 +44,19 @@ class MainActivity : FlutterActivity() {
+                         val source=File(path).canonicalFile
+                         val root=File(getDir("flutter",MODE_PRIVATE),"LinkBridge").canonicalPath+File.separator
+                         if(source.path.startsWith(root)&&source.isFile&&source.length()<=maxBytes){
+-                            val folder=File(cacheDir,"LinkBridge/open/"+UUID.randomUUID());folder.mkdirs()
+-                            val copy=source.copyTo(File(folder,source.name))
++                            val base=File(cacheDir,"LinkBridge/open")
++                            base.listFiles()?.filter { it.isDirectory && System.currentTimeMillis()-it.lastModified()>7L*24*60*60*1000 }?.forEach { it.deleteRecursively() }
++                            val folder=File(base,UUID.randomUUID().toString());folder.mkdirs()
++                            val copy=try { source.copyTo(File(folder,source.name)) } catch(e:Exception) { folder.deleteRecursively();throw e }
+                             val uri=FileProvider.getUriForFile(this,packageName+".attachment",copy)
+                             val mime=MimeTypeMap.getSingleton().getMimeTypeFromExtension(copy.extension.lowercase())?:"*/*"
+-                            opened=Intent(Intent.ACTION_VIEW).setDataAndType(uri,mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
++                            opened=if(share) {
++                                val send=Intent(Intent.ACTION_SEND).setType(mime)
++                                    .putExtra(Intent.EXTRA_STREAM,uri)
++                                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
++                                send.clipData=ClipData.newUri(contentResolver,copy.name,uri)
++                                Intent.createChooser(send,"转发到其他应用")
++                            } else Intent(Intent.ACTION_VIEW).setDataAndType(uri,mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                         }
+                     }catch(_:Exception){}
+                     runOnUiThread {
+diff --git a/mobile/pubspec.yaml b/mobile/pubspec.yaml
+index d96c861..fa37db9 100644
+--- a/mobile/pubspec.yaml
++++ b/mobile/pubspec.yaml
+@@ -1,7 +1,7 @@
+ name: linkbridge
+ description: Secure phone and Windows file transfer.
+ publish_to: none
+-version: 0.4.2+17
++version: 0.4.3+18
+ environment:
+   sdk: '>=3.6.0 <4.0.0'
+ dependencies:
+diff --git a/mobile/test/connection_router_test.dart b/mobile/test/connection_router_test.dart
+index f7f5c18..3305ef7 100644
+--- a/mobile/test/connection_router_test.dart
++++ b/mobile/test/connection_router_test.dart
+@@ -2,6 +2,8 @@ import 'dart:io';
+ import 'package:flutter_test/flutter_test.dart';
+ import 'package:linkbridge/services/connection_router.dart';
+ import 'package:linkbridge/services/pairing.dart';
++import 'package:linkbridge/services/relay_tunnel.dart';
++import 'package:linkbridge/services/relay_settings.dart';
+ 
+ void main() {
+   final pin = List.filled(64, 'a').join();
+@@ -58,4 +60,43 @@ void main() {
+     expect(learned.alternateHosts, isNot(contains('8.8.8.8')));
+     expect(learned.pin, pin);
+   });
++
++  test('custom server mode uses only selected relay, automatic has ordered fallback',(){
++    final custom=RelaySettings.parseCustom('wss://relay.example.com/linkbridge/');
++    final auto=RelaySettings(customOrigin:custom);
++    expect(auto.origins.map((u)=>u.host),['relay.example.com','linkbridge-relay.zhuhengdianzi.workers.dev']);
++    expect(RelaySettings(mode:RelayMode.custom,customOrigin:custom).origins,[custom]);
++    expect(RelaySettings(mode:RelayMode.free,customOrigin:custom).origins.single.host,'linkbridge-relay.zhuhengdianzi.workers.dev');
++    expect(RelayTunnel.connectionUri(custom,pairing).path,'/linkbridge/v1/connect/${RelayTunnel.room(pairing)}/phone');
++    expect(()=>RelaySettings.parseCustom('ws://relay.example.com'),throwsFormatException);
++    expect(()=>RelaySettings.parseCustom('wss://user:password@relay.example.com'),throwsFormatException);
++    expect(()=>RelaySettings.parseCustom('wss://relay.example.com/private'),throwsFormatException);
++  });
++
++  test('relay rejection reports actionable safe diagnostics without room keys', () async {
++    HttpOverrides.global=null;
++    for(final entry in {403:RelayFailure.unauthorized,429:RelayFailure.busy}.entries){
++      final server=await HttpServer.bind(InternetAddress.loopbackIPv4,0);
++      server.listen((request) async {
++        request.response.statusCode=entry.key;
++        await request.response.close();
++      });
++      final tunnel=await RelayTunnel.start(Uri.parse('ws://127.0.0.1:${server.port}'),pairing);
++      final socket=await Socket.connect(InternetAddress.loopbackIPv4,tunnel.port);
++      try {
++        for(var i=0;i<100&&tunnel.lastFailure==null;i++){
++          await Future<void>.delayed(const Duration(milliseconds:50));
++        }
++        expect(tunnel.lastFailure,entry.value);
++        final message=RelayConnectionException(tunnel.lastFailure!).toString();
++        expect(message,isNot(contains(RelayTunnel.room(pairing))));
++        expect(message,isNot(contains(key)));
++      }finally {
++        socket.destroy();
++        tunnel.close();
++        await server.close(force:true);
++      }
++    }
++  });
++
+ }
+diff --git a/mobile/test/home_test.dart b/mobile/test/home_test.dart
+index 90e9466..4a7d8a7 100644
+--- a/mobile/test/home_test.dart
++++ b/mobile/test/home_test.dart
+@@ -9,6 +9,7 @@ import 'package:linkbridge/services/link_service.dart';
+ import 'package:linkbridge/services/transfer_progress.dart';
+ import 'package:linkbridge/widgets/chat_message.dart';
+ import 'package:linkbridge/services/share_inbox.dart';
++import 'package:linkbridge/services/relay_settings.dart';
+ 
+ String link(String a,String b,String host)=>'linkbridge://$host:17443?pin=${a*64}&key=${b*64}';
+ final a=SavedComputer(Pairing.parse(link('a','b','192.168.1.10')),'办公室电脑');
+@@ -38,13 +39,35 @@ void main() {
+     expect(find.byTooltip('检查更新'),findsOneWidget);
+     await tester.tap(find.byTooltip('关于 LinkBridge'));
+     await tester.pumpAndSettle();
+-    expect(find.text('版本 0.4.2'),findsOneWidget);
++    expect(find.text('版本 0.4.3'),findsOneWidget);
+     expect(find.text('zhuhengdianzi@gmail.com'),findsOneWidget);
+     expect(find.text('主要功能'),findsOneWidget);
+     await tester.tap(find.text('关闭'));await tester.pumpAndSettle();
+     await tester.pumpWidget(const SizedBox.shrink());
+   });
+ 
++  testWidgets('switch remote server persists without altering remembered devices',(tester)async{
++    FlutterSecureStorage.setMockInitialValues({DeviceDirectory.key:jsonEncode([a.toJson(),b.toJson()])});
++    await tester.pumpWidget(const LinkBridgeApp(autoCheckUpdates:false,autoConnect:false));
++    await tester.pumpAndSettle();
++    await tester.tap(find.text('异地服务器：自动选择'));await tester.pumpAndSettle();
++    await tester.tap(find.text('我的服务器'));await tester.pumpAndSettle();
++    await tester.enterText(find.byType(TextField),'wss://relay.example.com/linkbridge');
++    await tester.tap(find.text('保存'));await tester.pumpAndSettle();
++    expect(find.text('异地服务器：我的服务器'),findsOneWidget);
++    final restored=await RelaySettings.load(const FlutterSecureStorage());
++    expect(restored.origins.single.toString(),'wss://relay.example.com/linkbridge');
++    expect((await DeviceDirectory().load()).map((p)=>p.id),[a.id,b.id]);
++    await tester.tap(find.text('异地服务器：我的服务器'));await tester.pumpAndSettle();
++    await tester.tap(find.text('免费 Cloudflare'));await tester.pumpAndSettle();
++    await tester.tap(find.text('保存'));await tester.pumpAndSettle();
++    expect(find.text('异地服务器：免费 Cloudflare'),findsOneWidget);
++    final free=await RelaySettings.load(const FlutterSecureStorage());
++    expect(free.origins.single.host,'linkbridge-relay.zhuhengdianzi.workers.dev');
++    expect(free.customOrigin,restored.customOrigin);
++    await tester.pumpWidget(const SizedBox.shrink());
++  });
++
+   testWidgets('select two computers, independent drafts and preserved chat controls', (tester) async {
+     FlutterSecureStorage.setMockInitialValues({DeviceDirectory.key:jsonEncode([a.toJson(),b.toJson()])});
+     await tester.pumpWidget(const LinkBridgeApp(autoCheckUpdates:false,autoConnect:false));
+diff --git a/mobile/test/relay_live_test.dart b/mobile/test/relay_live_test.dart
+index 1e6ca5f..eeef5df 100644
+--- a/mobile/test/relay_live_test.dart
++++ b/mobile/test/relay_live_test.dart
+@@ -13,7 +13,12 @@ void main() {
+     // The real PC listener is deliberately inaccessible through this saved LAN address.
+     final unreachable = Pairing.parse(Uri(scheme:'linkbridge',host:'192.0.2.7',
+       port:original.uri.port,queryParameters:{'pin':original.pin,'key':original.key}).toString());
+-    final peer = await ConnectionRouter.connect(unreachable, relayOrigin: Uri.parse(relay!));
++    final rejected=await HttpServer.bind(InternetAddress.loopbackIPv4,0);
++    rejected.listen((req)async{req.response.statusCode=403;await req.response.close();});
++    final peer=await ConnectionRouter.connect(unreachable,relayOrigins:[
++      Uri.parse('ws://127.0.0.1:${rejected.port}'),Uri.parse(relay!)
++    ]).whenComplete(()=>rejected.close(force:true));
++
+     final dir = await Directory.systemTemp.createTemp('lb-relay-test');
+     try {
+       expect(peer.service.isRelayed, isTrue);
+diff --git a/mobile/test/transfer_actions_test.dart b/mobile/test/transfer_actions_test.dart
+index f81d35d..e1679dc 100644
+--- a/mobile/test/transfer_actions_test.dart
++++ b/mobile/test/transfer_actions_test.dart
+@@ -6,7 +6,9 @@ void main() {
+   TestWidgetsFlutterBinding.ensureInitialized();
+   final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+   const channel = MethodChannel('flutter_file_dialog');
++  const share = MethodChannel('linkbridge/share');
+   tearDown(() {
++    messenger.setMockMethodCallHandler(share,null);
+     messenger.setMockMethodCallHandler(channel, null);
+     messenger.setMockMethodCallHandler(SystemChannels.platform, null);
+   });
+@@ -22,6 +24,22 @@ void main() {
+     messenger.setMockMethodCallHandler(channel, (_) async => null);
+     expect(await TransferActions.saveToFolder('/tmp/received.bin'), isFalse);
+   });
++  test('file forwarding passes local original file to native share sheet', () async {
++    messenger.setMockMethodCallHandler(share,(call) async {
++      expect(call.method,'shareFile');
++      expect(call.arguments,{'path':'/documents/LinkBridge/收到的照片.jpg'});
++      return true;
++    });
++    expect(await TransferActions.shareFile('/documents/LinkBridge/收到的照片.jpg'),isTrue);
++  });
++  test('text forwarding preserves Unicode and cancellation is not success', () async {
++    messenger.setMockMethodCallHandler(share,(call) async {
++      expect(call.method,'shareText');
++      expect(call.arguments,{'text':'中文 hello\n第二行'});
++      return false;
++    });
++    expect(await TransferActions.shareText('中文 hello\n第二行'),isFalse);
++  });
+   test('copy preserves Unicode and line breaks', () async {
+     const value = '中文 hello\n第二行';
+     messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+diff --git a/relay/README.md b/relay/README.md
+index 070dd33..8b5d5e9 100644
+--- a/relay/README.md
++++ b/relay/README.md
+@@ -8,7 +8,7 @@ connection. A room capability is unguessable, but the relay is not a trusted
+ identity provider: even a malicious relay cannot impersonate the pinned PC or
+ read the TLS-protected transfer. QR sharing still authorizes access to that PC.
+ 
+-A PC maintains two idle, hibernatable outgoing WebSocket connections. A phone
++A PC maintains up to three idle, hibernatable outgoing WebSocket connections. A phone
+ opens a local loopback-only TCP listener for its existing HTTPS client, so the
+ file and message API and TLS security checks stay unchanged. The relay pairs
+ a phone socket with an idle PC socket; a new connection replaces the consumed
+@@ -18,10 +18,45 @@ No file or message persists in Cloudflare. A 64 KiB limit and per-direction
+ one-frame credit control limit buffering; the endpoints acknowledge only after
+ writing data. Closing either socket closes its peer. Do not log room IDs,
+ pairing links, authorization headers, or payloads. Only WSS in production.
+-The relay endpoint is a public, non-secret constant supplied at build time.
++The free relay endpoint is a public, non-secret constant. A self-hosted relay can also be configured independently.
+ Free-tier quotas are hard limits; do not enable paid services.
+ 
+ Before its first remote session a PC is activated with a private code, never
+ compiled into public packages. Registry accepts at most three PC room IDs;
+ unknown rooms are rejected before opening WebSockets. The app keeps only a
+ local activation marker, not the code. The phone never needs the code.
++
++
++## Self-hosted relay
++
++The optional Node.js 22+ server in `selfhost/` implements the same room/ACK
++protocol with bounded connections and persistent room enrollment. It only
++listens on loopback (default 17781). Run `npm ci --omit=dev --ignore-scripts`
++then set `LINKBRIDGE_ENROLLMENT` to a locally generated random 64-character
++hex code, `LINKBRIDGE_STATE` to a writable private registry path, and
++`PORT=17781`; run `node server.mjs` under a dedicated non-root account.
++Use a trusted HTTPS reverse proxy; do not expose the loopback service directly.
++For an existing nginx HTTPS site:
++
++```nginx
++location ^~ /linkbridge/ {
++    proxy_pass http://127.0.0.1:17781/;
++    proxy_http_version 1.1;
++    proxy_set_header Upgrade $http_upgrade;
++    proxy_set_header Connection "upgrade";
++    proxy_set_header Host $host;
++    proxy_read_timeout 100s;
++    proxy_send_timeout 100s;
++    proxy_buffering off;
++    access_log off;
++    error_log /var/log/nginx/linkbridge-error.log crit;
++}
++```
++
++Verify HTTPS against the original certificate and keep a backup of the site
++configuration before reloading. Configure the same `wss://your-domain/linkbridge`
++on Windows and mobile, activate Windows once with the private generated code;
++the phone needs only its existing pairing. Free and self-hosted connections
++can run concurrently. Automatic mode tries direct LAN first, then the configured
++self-hosted server, then the free relay. Explicit modes do not fall back to
++the other remote server. Never publish enrollment codes or room IDs.
+diff --git a/relay/selfhost/package-lock.json b/relay/selfhost/package-lock.json
+new file mode 100644
+index 0000000..dd4844d
+--- /dev/null
++++ b/relay/selfhost/package-lock.json
+@@ -0,0 +1,39 @@
++{
++  "name": "linkbridge-selfhost-relay",
++  "version": "1.0.0",
++  "lockfileVersion": 3,
++  "requires": true,
++  "packages": {
++    "": {
++      "name": "linkbridge-selfhost-relay",
++      "version": "1.0.0",
++      "dependencies": {
++        "ws": "8.23.4"
++      },
++      "engines": {
++        "node": ">=20"
++      }
++    },
++    "node_modules/ws": {
++      "version": "8.23.4",
++      "resolved": "https://registry.npmjs.org/ws/-/ws-8.23.4.tgz",
++      "integrity": "sha512-fCvBW950sCPQdxt9hnxMvBNfEuoVX+yoX47AfFV1lrNkH2UVa51ek9M44MbNYqJ8yL6akB3JNdzSYGjeDv3DMw==",
++      "license": "MIT",
++      "engines": {
++        "node": ">=10.0.0"
++      },
++      "peerDependencies": {
++        "bufferutil": "^4.0.1",
++        "utf-8-validate": ">=5.0.2"
++      },
++      "peerDependenciesMeta": {
++        "bufferutil": {
++          "optional": true
++        },
++        "utf-8-validate": {
++          "optional": true
++        }
++      }
++    }
++  }
++}
+diff --git a/relay/selfhost/package.json b/relay/selfhost/package.json
+new file mode 100644
+index 0000000..84e4c6f
+--- /dev/null
++++ b/relay/selfhost/package.json
+@@ -0,0 +1 @@
++{"name":"linkbridge-selfhost-relay","version":"1.0.0","private":true,"type":"module","engines":{"node":">=20"},"scripts":{"start":"node server.mjs","test":"node test.mjs"},"dependencies":{"ws":"8.23.4"}}
+\ No newline at end of file
+diff --git a/relay/selfhost/server.mjs b/relay/selfhost/server.mjs
+new file mode 100644
+index 0000000..3b23027
+--- /dev/null
++++ b/relay/selfhost/server.mjs
+@@ -0,0 +1,108 @@
++import http from 'node:http';
++import fs from 'node:fs';
++import path from 'node:path';
++import { timingSafeEqual } from 'node:crypto';
++import { WebSocket, WebSocketServer } from 'ws';
++
++const code=process.env.LINKBRIDGE_ENROLLMENT;
++if(!code||code.length<32||code.length>128)throw Error('Set a private LINKBRIDGE_ENROLLMENT (32-128 characters)');
++const port=Number(process.env.PORT||17781);
++const state=process.env.LINKBRIDGE_STATE||path.resolve('rooms.json');
++const maxRooms=3,maxFrame=65536,maxBytes=550*1024*1024,maxSockets=12,maxWaiting=3;
++const pattern=/^\/v1\/connect\/([a-f0-9]{64})\/(host|phone)$/;
++const enrollPattern=/^\/v1\/(enroll|revoke)\/([a-f0-9]{64})$/;
++let rooms=new Set();
++try{const raw=JSON.parse(fs.readFileSync(state,'utf8'));if(!Array.isArray(raw)||raw.length>maxRooms||raw.some(v=>typeof v!=='string'||!/^[a-f0-9]{64}$/.test(v)))throw Error('Invalid room registry');rooms=new Set(raw);}
++catch(e){if(e.code!=='ENOENT')throw e;}
++function persist(next){
++ fs.mkdirSync(path.dirname(state),{recursive:true,mode:0o700});
++ const temp=state+'.tmp';
++ fs.writeFileSync(temp,JSON.stringify([...next]),{mode:0o600});
++ fs.renameSync(temp,state);
++ rooms=next;
++}
++function authorized(req){
++ const a=Buffer.from(req.headers.authorization||''),b=Buffer.from('Bearer '+code);
++ return a.length===b.length&&timingSafeEqual(a,b);
++}
++function respond(res,status,body){res.writeHead(status,{'Content-Type':'text/plain','Cache-Control':'no-store'});res.end(body);}
++const wss=new WebSocketServer({noServer:true,maxPayload:maxFrame,perMessageDeflate:false});
++const live=new Map();
++function disconnect(ws){
++ const entry=live.get(ws);if(!entry)return;
++ live.delete(ws);clearTimeout(entry.deadline);
++ if(entry.peer){
++  const opposite=live.get(entry.peer);
++  if(opposite){live.delete(entry.peer);clearTimeout(opposite.deadline);try{entry.peer.close(1000,'Peer closed');}catch{}}
++ }
++ try{if(ws.readyState===WebSocket.OPEN)ws.close(1000,'Closed');}catch{}
++}
++function closeRoom(room){for(const [ws,v] of live)if(v.room===room)disconnect(ws);}
++const server=http.createServer((req,res)=>{
++ const route=req.url;
++ if(req.method==='GET'&&route==='/healthz'){respond(res,200,'LinkBridge relay v1');return;}
++ if(req.method==='GET'&&route==='/v1/activated'){
++  if(!authorized(req)){respond(res,401,'Unauthorized');return;}
++  res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify([...rooms]));return;
++ }
++ const m=enrollPattern.exec(route||'');
++ if(req.method!=='POST'||!m){respond(res,404,'Not found');return;}
++ if(!authorized(req)){respond(res,401,'Unauthorized');return;}
++ const [,operation,room]=m;
++ try{
++  const next=new Set(rooms);
++  if(operation==='enroll'){
++   if(next.has(room)){respond(res,200,'OK');return;}
++   if(next.size>=maxRooms){respond(res,429,'Activation limit');return;}
++   next.add(room);
++  }else{next.delete(room);}
++  persist(next);
++  if(operation==='revoke')closeRoom(room);
++  respond(res,200,'OK');
++ }catch{respond(res,500,'Registry unavailable');}
++});
++server.requestTimeout=15000;server.headersTimeout=10000;server.keepAliveTimeout=5000;
++function reject(socket,code,reason){socket.end('HTTP/1.1 '+code+' '+reason+'\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');}
++server.on('upgrade',(req,socket,head)=>{
++ const m=pattern.exec(req.url||'');
++ if(!m){reject(socket,404,'Not Found');return;}
++ const [,room,role]=m;
++ if(!rooms.has(room)){reject(socket,403,'Forbidden');return;}
++ const members=[...live].filter(([ws,e])=>e.room===room&&ws.readyState===WebSocket.OPEN);
++ if(members.length>=maxSockets||members.filter(([,e])=>e.role===role&&!e.peer).length>=maxWaiting){reject(socket,429,'Too Many Requests');return;}
++ wss.handleUpgrade(req,socket,head,ws=>{
++  const entry={room,role,peer:null,pending:false,bytes:0,alive:true,deadline:null};live.set(ws,entry);
++  ws.on('pong',()=>{entry.alive=true;});
++  ws.on('error',()=>disconnect(ws));ws.on('close',()=>disconnect(ws));
++  ws.on('message',(data,binary)=>{
++   const peer=entry.peer,other=live.get(peer);
++   if(!other||peer.readyState!==WebSocket.OPEN){disconnect(ws);return;}
++   if(binary){
++    if(!data.length||data.length>maxFrame||entry.pending||entry.bytes+data.length>maxBytes){disconnect(ws);return;}
++    entry.bytes+=data.length;entry.pending=true;
++    peer.send(data,{binary:true},err=>{if(err)disconnect(ws);});
++   }else{
++    if(data.toString()!=='ack'||!other.pending){disconnect(ws);return;}
++    other.pending=false;peer.send('ack',err=>{if(err)disconnect(ws);});
++   }
++  });
++  const candidate=members.find(([,e])=>e.role!==role&&!e.peer);
++  if(candidate){
++   const [peer,other]=candidate;entry.peer=peer;other.peer=ws;clearTimeout(other.deadline);
++   peer.send('ready',err=>{if(err)disconnect(ws);});ws.send('ready',err=>{if(err)disconnect(ws);});
++  }else{
++   ws.send('waiting',err=>{if(err)disconnect(ws);});
++   if(role==='phone')entry.deadline=setTimeout(()=>disconnect(ws),15000);
++  }
++ });
++});
++const heartbeat=setInterval(()=>{
++ for(const [ws,e] of live){
++  if(!e.alive){disconnect(ws);ws.terminate();continue;}
++  e.alive=false;try{ws.ping();}catch{disconnect(ws);}
++ }
++},30000);
++heartbeat.unref();
++server.listen(port,'127.0.0.1',()=>console.log('LinkBridge relay health endpoint ready on loopback'));
++function stop(){clearInterval(heartbeat);for(const [ws] of live){disconnect(ws);ws.terminate();}server.close(()=>process.exit(0));setTimeout(()=>process.exit(0),2000).unref();}
++process.on('SIGTERM',stop);process.on('SIGINT',stop);
+diff --git a/relay/selfhost/test.mjs b/relay/selfhost/test.mjs
+new file mode 100644
+index 0000000..2c08f5e
+--- /dev/null
++++ b/relay/selfhost/test.mjs
+@@ -0,0 +1,39 @@
++import assert from 'node:assert/strict';
++import fs from 'node:fs';
++import os from 'node:os';
++import path from 'node:path';
++import { spawn } from 'node:child_process';
++import { WebSocket } from 'ws';
++const folder=fs.mkdtempSync(path.join(os.tmpdir(),'lb-test-'));
++const port=18781,code='test-only-not-a-production-secret-1234';
++const base='http://127.0.0.1:'+port,wsBase=base.replace('http','ws');
++const room='a'.repeat(64),wrong='b'.repeat(64), headers={Authorization:'Bearer '+code};
++const child=spawn(process.execPath,['server.mjs'],{env:{...process.env,PORT:String(port),LINKBRIDGE_ENROLLMENT:code,LINKBRIDGE_STATE:path.join(folder,'rooms.json')},stdio:['ignore','pipe','pipe']});
++function msg(socket){return new Promise((resolve,reject)=>{const timer=setTimeout(()=>reject(Error('websocket timeout')),4000);socket.once('message',(data,binary)=>{clearTimeout(timer);resolve(binary?data:data.toString());});});}
++function make(role,id=room){const socket=new WebSocket(wsBase+'/v1/connect/'+id+'/'+role,{perMessageDeflate:false});return socket;}
++const sockets=[];
++try{
++ for(let i=0;i<50;i++){try{if((await fetch(base+'/healthz')).ok)break;}catch{} await new Promise(r=>setTimeout(r,100));}
++ assert.equal(await(await fetch(base+'/healthz')).text(),'LinkBridge relay v1');
++ assert.equal((await fetch(base+'/v1/enroll/'+room,{method:'POST'})).status,401);
++ assert.equal((await fetch(base+'/v1/enroll/'+room,{method:'POST',headers})).status,200);
++ const invalid=make('phone',wrong);sockets.push(invalid);
++ await new Promise((resolve,reject)=>{invalid.on('error',e=>{assert.match(e.message,/403/);resolve();});invalid.once('open',()=>reject(Error('unknown room accepted')));});
++ const host1=make('host');sockets.push(host1);assert.equal(await msg(host1),'waiting');
++ const host2=make('host');sockets.push(host2);assert.equal(await msg(host2),'waiting');
++ const h1=msg(host1), phone1=make('phone');sockets.push(phone1);
++ assert.equal(await msg(phone1),'ready');assert.equal(await h1,'ready');
++ const h2=msg(host2),phone2=make('phone');sockets.push(phone2);
++ assert.equal(await msg(phone2),'ready');assert.equal(await h2,'ready');
++ const p1=msg(phone1),p2=msg(phone2);
++ host1.send(Buffer.from('android'));host2.send(Buffer.from('ios'));
++ assert.equal((await p1).toString(),'android');assert.equal((await p2).toString(),'ios');
++ let a1=msg(host1),a2=msg(host2);phone1.send('ack');phone2.send('ack');
++ assert.equal(await a1,'ack');assert.equal(await a2,'ack');
++ a1=msg(host1);a2=msg(host2);phone1.send(Buffer.from('return A'));phone2.send(Buffer.from('return B'));
++ assert.equal((await a1).toString(),'return A');assert.equal((await a2).toString(),'return B');
++ const r1=msg(phone1),r2=msg(phone2);host1.send('ack');host2.send('ack');assert.equal(await r1,'ack');assert.equal(await r2,'ack');
++ assert.equal((await fetch(base+'/v1/revoke/'+room,{method:'POST',headers})).status,200);
++ assert.deepEqual(JSON.parse(fs.readFileSync(path.join(folder,'rooms.json'))),[]);
++ console.log('PASS: two simultaneous independently isolated full duplex relay sessions; invalid code/room rejected, revocation persisted.');
++}finally{for(const ws of sockets)ws.terminate();child.kill('SIGTERM');await new Promise(r=>child.once('exit',r));fs.rmSync(folder,{recursive:true,force:true});}
+diff --git a/tests/native_share.py b/tests/native_share.py
+index 2b76908..cb228b6 100644
+--- a/tests/native_share.py
++++ b/tests/native_share.py
+@@ -21,3 +21,12 @@ for icon in json.loads((catalog/'Contents.json').read_text())['images']:
+  assert struct.unpack('>II',actual[16:24])==(size,size)
+  assert actual==(root/'assets/icons'/f'icon-{size}.png').read_bytes()
+ print('PASS: native Android share target, scoped FileProvider, iOS document registration and branded icon dimensions.')
++
++kotlin=(root/'native/MainActivity.kt').read_text()
++swift=(root/'native/AppDelegate.swift').read_text()
++assert 'Intent.ACTION_SEND' in kotlin and 'Intent.createChooser(send' in kotlin
++assert 'Intent.EXTRA_STREAM,uri' in kotlin and 'ClipData.newUri' in kotlin and 'FLAG_GRANT_READ_URI_PERMISSION' in kotlin
++assert 'source.path.startsWith(root)' in kotlin and 'source.length()<=maxBytes' in kotlin
++assert 'UIActivityViewController(activityItems:[item]' in swift and 'popover.sourceView' in swift
++assert 'url.path.hasPrefix(base)' in swift and 'values.isRegularFile==true' in swift
++print('PASS: outbound share sheet, scoped file access, iPad popover and text forwarding.')

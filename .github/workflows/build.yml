@@ -26,21 +26,21 @@ jobs:
       - uses: actions/checkout@v6
         with:
           ref: main
-      - name: Import verified 0.4.2 Windows startup fix once
+      - name: Import verified 0.4.3 sharing and custom relay once
         id: source
         run: |
-          if grep -q "^version: 0.4.1+16$" mobile/pubspec.yaml; then
-            echo "8925632b9e1396c9e93c338cda69cb9595f830ed84a091c9bd422c477a37e600  linkbridge-v042-windows-startup.patch" | sha256sum -c -
-            git apply --check linkbridge-v042-windows-startup.patch
-            git apply linkbridge-v042-windows-startup.patch
+          if grep -q "^version: 0.4.2+17$" mobile/pubspec.yaml; then
+            echo "93d15618bbdb3c241c61ec9959c27774fea675ea526e193536db678d6fa2819d  .github/workflows/linkbridge-v043-forward.patch" | sha256sum -c -
+            git apply --check .github/workflows/linkbridge-v043-forward.patch
+            git apply .github/workflows/linkbridge-v043-forward.patch
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add desktop mobile tests README.md
-            git commit -m "Fix WPF BAML startup crash and verify published EXE window"
+            git add desktop mobile relay tests README.md
+            git commit -m "Add native sharing, relay selection and self-hosted relay"
             git push origin HEAD:main
           fi
           version=$(sed -nE 's/^version: ([0-9]+\.[0-9]+\.[0-9]+)\+[0-9]+$/\1/p' mobile/pubspec.yaml)
-          test "$version" = "0.4.2"
+          test "$version" = "0.4.3"
           grep -q "CurrentVersion = \"$version\"" desktop/LinkBridge.Core/UpdateService.cs
           grep -q "currentVersion = '$version'" mobile/lib/services/update_service.dart
           grep -q "<Version>$version</Version>" desktop/LinkBridge.Windows/LinkBridge.Windows.csproj
@@ -54,7 +54,7 @@ jobs:
           TAG: ${{ steps.source.outputs.tag }}
         run: |
           if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --target "${{ steps.source.outputs.sha }}" --prerelease --title "LinkBridge $VERSION Preview" --notes 'Fix Windows 0.4.1 startup crash; actual packaged EXE launch test and rendered group-window verification. Existing 0.4.1 mobile clients remain compatible. Real-time authenticated WebSocket notifications with fallback polling; Windows chat avatars, searchable contact categories and persistent shared groups; member-scoped files and messages, sender labels, membership revocation, verified group receipts. Both ends must upgrade; existing private conversations and relay are preserved. Use versioned package names; unversioned aliases preserve upgrades from previous releases. iOS IPA unsigned, Android debug-signed, Windows portable EXE unsigned. Device-specific sharing and installation require physical testing.'
+            gh release create "$TAG" --target "${{ steps.source.outputs.sha }}" --prerelease --title "LinkBridge $VERSION Preview" --notes 'Share received or sent original attachments and text via Android chooser or iOS share sheet (WeChat, DingTalk, other registered apps); local verified file first, remote download only if missing. Share directly from media preview. Automatic/free/self-hosted server selection; Windows can activate both remote paths. Improved safe connection diagnostics. Windows packaged launch gate retained. Device-specific share target support depends on installed apps; iOS IPA unsigned, Android debug-signed, Windows portable EXE unsigned. Physical device testing remains required.'
           fi
   prepare-ios-deps:
     needs: prepare-release
@@ -243,6 +243,26 @@ jobs:
       - name: Actual embedded relay data plane through workerd
         timeout-minutes: 10
         run: bash tests/relay_ci.sh
+      - name: Self-hosted relay protocol and real multi-phone transfer
+        timeout-minutes: 10
+        run: |
+          cd relay/selfhost
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm test
+          export LINKBRIDGE_ENROLLMENT=local-test-activation-not-production
+          export LINKBRIDGE_TEST_ENROLLMENT=$LINKBRIDGE_ENROLLMENT
+          export LINKBRIDGE_RELAY_TEST_ORIGIN=ws://127.0.0.1:17781
+          export LINKBRIDGE_STATE="$RUNNER_TEMP/lb-selfhost-test-rooms.json"
+          node server.mjs >"$RUNNER_TEMP/lb-selfhost.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for i in $(seq 1 20); do
+            if curl -fsS --noproxy '*' http://127.0.0.1:17781/healthz; then break; fi
+            sleep 1
+          done
+          curl -fsS --noproxy '*' http://127.0.0.1:17781/healthz
+          cd ../..
+          python tests/run_flutter_relay.py
       - name: Compile and verify Android APK
         run: |
           cd mobile
