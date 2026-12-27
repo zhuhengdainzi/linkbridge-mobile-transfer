@@ -29,16 +29,51 @@ public partial class MainWindow : Window
     private readonly HashSet<string> favorites = new();
     private readonly System.Windows.Threading.DispatcherTimer remoteStatus = new() { Interval = TimeSpan.FromSeconds(3) };
     private readonly string[] launchFiles;
-    public MainWindow(string[]? launchFiles=null)
+    private readonly bool uiSmokeMode;
+    public MainWindow(string[]? launchFiles=null,bool uiSmokeMode=false)
     {
-        this.launchFiles=launchFiles??[];
+        this.launchFiles=launchFiles??[];this.uiSmokeMode=uiSmokeMode;
         InitializeComponent();
+        Phones.ContextMenu=CreateChatMenu();
         History.ItemsSource = rows;
         remoteStatus.Tick += (_,_) => {UpdateRemoteHint();RefreshPhones();};
         remoteStatus.Start();
     }
+    private ContextMenu CreateChatMenu()
+    {
+        // Avoid event connections in a style Setter.Value. On Windows the
+        // compiled BAML may resolve that connection against the wrong type.
+        var menu=new ContextMenu();
+        void Add(string label,RoutedEventHandler handler){var entry=new MenuItem{Header=label};entry.Click+=handler;menu.Items.Add(entry);}
+        Add("修改备注",RenamePhone);Add("设置联系人分组",CategorizePhone);Add("管理群成员",ManageGroup);
+        menu.Opened+=(_,_)=>{var selected=Phones.SelectedItem as ChatEntry;
+            ((MenuItem)menu.Items[0]).IsEnabled=selected is {IsGroup:false}&&selected.Id!=PhoneDirectory.LegacyId;
+            ((MenuItem)menu.Items[1]).IsEnabled=((MenuItem)menu.Items[0]).IsEnabled;
+            ((MenuItem)menu.Items[2]).IsEnabled=selected is {IsGroup:true};};
+        return menu;
+    }
+    internal async Task VerifyUiAsync(string directory)
+    {
+        if(!uiSmokeMode)throw new InvalidOperationException("Test mode only");
+        await using var fixture=new LinkService(directory,17449);
+        service=fixture;
+        try {
+            string a=new('a',64),b=new('b',64);
+            using(fixture.Phones.Begin(a,"android",true,out _)){}
+            using(fixture.Phones.Begin(b,"ios",true,out _)){}
+            fixture.Phones.Categorize(PhoneDirectory.DeviceId(a),"工作");
+            var group=fixture.Groups.Save(null,"启动测试群",[PhoneDirectory.DeviceId(a),PhoneDirectory.DeviceId(b)]);
+            group.Store.AddText("界面启动测试","pc");
+            RefreshPhones();
+            Phones.SelectedItem=Phones.Items.Cast<ChatEntry>().Single(x=>x.Id=="group:"+group.Id);
+            await Dispatcher.InvokeAsync(()=>UpdateLayout(),System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+            if(!IsLoaded||!IsVisible||Phones.Items.Count!=3||rows.Count!=1||!ChatTitle.Text.StartsWith("启动测试群")||Phones.ContextMenu?.Items.Count!=3)
+                throw new InvalidOperationException("Main-window/group UI smoke test failed");
+        } finally { service=null;remoteStatus.Stop(); }
+    }
     private async void OnLoaded(object sender, RoutedEventArgs args)
     {
+        if(uiSmokeMode)return;
         await StartServiceAsync();
         _=Task.Run(()=>ExplorerShare.Listen(paths=>Dispatcher.InvokeAsync(()=>ReceiveExplorerShare(paths)).Task.Unwrap(),stopping.Token));
         if(launchFiles.Length>0)await ReceiveExplorerShare(launchFiles);
@@ -116,14 +151,34 @@ public partial class MainWindow : Window
                 return;
             }
             UpdateButton.Content = "新版 " + update.Version;
-            var result = MessageBox.Show(this,
-                $"当前版本 {UpdateService.CurrentVersion}\n发现新版本 {update.Version}（{update.Size / 1048576.0:F1} MB）。\n是否立即下载新版？下载完成后可自动关闭旧版并启动新版，原数据保留。",
-                "发现新版本", MessageBoxButton.YesNo, MessageBoxImage.Information);
-            if (result == MessageBoxResult.Yes)
+            if (ShowUpdateChoice(update))
                 await DownloadUpdateAsync(update);
         }
         catch (Exception e) { if (manual && !closed) MessageBox.Show(this, "检查更新失败，请稍后重试：" + e.Message, "检查更新"); }
         finally { checkingUpdate = false; if (!closed && !closing) { UpdateButton.IsEnabled = true; UpdateButton.Content = "检查更新"; } }
+    }
+    private bool ShowUpdateChoice(UpdateInfo update)
+    {
+        var dialog=new Window{Title="发现新版本",Owner=this,Width=620,SizeToContent=SizeToContent.Height,
+            WindowStartupLocation=WindowStartupLocation.CenterOwner,ResizeMode=ResizeMode.NoResize};
+        var panel=new StackPanel{Margin=new Thickness(22)};
+        panel.Children.Add(new TextBlock{Text=$"LinkBridge {update.Version}",FontSize=23,FontWeight=FontWeights.SemiBold});
+        panel.Children.Add(new TextBlock{Text=$"当前版本 {UpdateService.CurrentVersion} · 安装包 {update.Size/1048576.0:F1} MB",Margin=new Thickness(0,6,0,14)});
+        panel.Children.Add(new TextBlock{Text="官方下载地址（可复制到 Free Download Manager 或浏览器）",TextWrapping=TextWrapping.Wrap});
+        var address=new TextBox{Text=update.Download.AbsoluteUri,IsReadOnly=true,TextWrapping=TextWrapping.Wrap,Padding=new Thickness(9),Margin=new Thickness(0,6,0,10)};
+        panel.Children.Add(address);
+        panel.Children.Add(new TextBlock{Text="SHA-256 完整性校验值",Margin=new Thickness(0,2,0,4)});
+        panel.Children.Add(new TextBox{Text=update.Sha256,IsReadOnly=true,TextWrapping=TextWrapping.Wrap,Padding=new Thickness(7)});
+        panel.Children.Add(new TextBlock{Text="应用内下载会自动验证并提示启动新版。使用外部下载器时，请下载完整安装包再关闭旧版运行。",TextWrapping=TextWrapping.Wrap,Foreground=Brushes.DarkSlateGray,Margin=new Thickness(0,12,0,0)});
+        var buttons=new WrapPanel{HorizontalAlignment=HorizontalAlignment.Right,Margin=new Thickness(0,18,0,0)};
+        Button Make(string label){var b=new Button{Content=label,Padding=new Thickness(12,8,12,8),Margin=new Thickness(5,0,0,0)};buttons.Children.Add(b);return b;}
+        var copy=Make("复制地址");copy.Click+=(_,_)=>{try{Clipboard.SetText(update.Download.AbsoluteUri);copy.Content="已复制";}catch{address.Focus();address.SelectAll();}};
+        var browser=Make("浏览器下载");browser.Click+=(_,_)=>{try{System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(update.Download.AbsoluteUri){UseShellExecute=true});dialog.Close();}catch{address.Focus();address.SelectAll();}};
+        var later=Make("稍后");later.Click+=(_,_)=>dialog.Close();
+        var automatic=Make("应用内下载");automatic.Background=new SolidColorBrush(Color.FromRgb(39,102,210));automatic.Foreground=Brushes.White;
+        automatic.Click+=(_,_)=>dialog.DialogResult=true;
+        panel.Children.Add(buttons);dialog.Content=panel;
+        return dialog.ShowDialog()==true;
     }
     private async Task DownloadUpdateAsync(UpdateInfo update)
     {
@@ -191,6 +246,7 @@ public partial class MainWindow : Window
     private void SelectContextChat(object sender,System.Windows.Input.MouseButtonEventArgs e)
     {
         if(e.OriginalSource is DependencyObject element&&ItemsControl.ContainerFromElement(Phones,element) is ListBoxItem item)item.IsSelected=true;
+        else e.Handled=true;
     }
     private void SearchChatsChanged(object sender,TextChangedEventArgs e){phoneSignature="";RefreshPhones();}
     private void RefreshPhones()
@@ -625,6 +681,7 @@ public partial class MainWindow : Window
     }
     private async void OnClosing(object? sender, CancelEventArgs args)
     {
+        if (uiSmokeMode) { remoteStatus.Stop(); return; }
         if (closed) return;
         args.Cancel = true;
         if (closing) return;
@@ -639,7 +696,7 @@ public partial class MainWindow : Window
                 System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(pendingUpdate) { UseShellExecute = true });
         }
         catch (Exception e) { if (pendingUpdate is not null) MessageBox.Show(this, "新版不能自动启动。请手动运行：" + pendingUpdate + "\n" + e.Message); }
-        finally { closed = true; Close(); }
+        finally { closed = true; await System.Windows.Threading.Dispatcher.Yield(); Close(); }
     }
     public sealed class Row : INotifyPropertyChanged
     {

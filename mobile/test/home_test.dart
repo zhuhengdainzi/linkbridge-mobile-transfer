@@ -38,7 +38,7 @@ void main() {
     expect(find.byTooltip('检查更新'),findsOneWidget);
     await tester.tap(find.byTooltip('关于 LinkBridge'));
     await tester.pumpAndSettle();
-    expect(find.text('版本 0.4.1'),findsOneWidget);
+    expect(find.text('版本 0.4.2'),findsOneWidget);
     expect(find.text('zhuhengdianzi@gmail.com'),findsOneWidget);
     expect(find.text('主要功能'),findsOneWidget);
     await tester.tap(find.text('关闭'));await tester.pumpAndSettle();

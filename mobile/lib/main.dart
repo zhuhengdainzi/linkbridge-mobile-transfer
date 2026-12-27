@@ -292,19 +292,39 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
         return;
       }
       if (!manual && _selected != null) return;
-      final download = await showDialog<bool>(
+      final download = await showDialog<String>(
         context: context,
-        builder: (context) => AlertDialog(
+        builder: (dialog) => AlertDialog(
           title: Text('发现新版本 ${update.version}'),
-          content: Text('当前版本 ${UpdateService.currentVersion} · ${(update.size / 1048576).toStringAsFixed(1)} MB\n${Platform.isIOS ? 'App 内下载 IPA，保存到文件后仍需 Sideloadly 签名安装。' : 'App 内下载 APK，保存到文件后由系统确认安装。若签名不同，需要先卸载旧版。'}'),
+          content: SingleChildScrollView(child:Column(mainAxisSize:MainAxisSize.min,crossAxisAlignment:CrossAxisAlignment.start,children:[
+            Text('当前版本 ${UpdateService.currentVersion} · ${(update.size / 1048576).toStringAsFixed(1)} MB\n${Platform.isIOS ? '下载 IPA 后仍需签名安装。' : '下载 APK 后由系统确认安装。'}'),
+            const SizedBox(height:12),
+            const Text('官方下载地址（也可使用其他下载器）'),
+            const SizedBox(height:5),
+            SelectableText(update.download.toString()),
+            const SizedBox(height:12),
+            const Text('SHA-256 校验值'),
+            SelectableText(update.sha256),
+          ])),
           actions: [
-            TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('稍后')),
-            FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('立即更新')),
+            TextButton(onPressed: () => Navigator.pop(dialog), child: const Text('稍后')),
+            TextButton(onPressed: () async {
+              await TransferActions.copyText(update.download.toString());
+              if(dialog.mounted)ScaffoldMessenger.of(dialog).showSnackBar(const SnackBar(content:Text('下载地址已复制')));
+            }, child: const Text('复制地址')),
+            TextButton(onPressed: () => Navigator.pop(dialog,'browser'), child: const Text('浏览器下载')),
+            FilledButton(onPressed: () => Navigator.pop(dialog,'app'), child: const Text('应用内下载')),
           ],
         ),
       );
-      if (download == true && mounted) {
+      if (download == 'app' && mounted) {
         await _downloadUpdate(update);
+      } else if(download=='browser'&&mounted){
+        try{
+          if(await launchUrl(update.download,mode:LaunchMode.externalApplication))return;
+        }catch(_){}
+        await TransferActions.copyText(update.download.toString());
+        if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('无法打开浏览器，已复制下载地址')));
       }
     } catch (e) {
       if (manual && mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('检查更新失败，请稍后重试：$e')));
