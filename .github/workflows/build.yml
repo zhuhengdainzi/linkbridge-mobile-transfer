@@ -26,21 +26,21 @@ jobs:
       - uses: actions/checkout@v6
         with:
           ref: main
-      - name: Import verified 0.4.4 managed desktop shortcut once
+      - name: Import verified 0.4.5 Unicode desktop shortcut once
         id: source
         run: |
-          if grep -q "^version: 0.4.3+18$" mobile/pubspec.yaml; then
-            echo "3fb10e3c141d27d3867d3957f1008d0dd20f41e274e1122684da81ec33102145  .github/workflows/linkbridge-v044-shortcut.patch" | sha256sum -c -
-            git apply --check .github/workflows/linkbridge-v044-shortcut.patch
-            git apply .github/workflows/linkbridge-v044-shortcut.patch
+          if grep -q "^version: 0.4.4+19$" mobile/pubspec.yaml; then
+            echo "5ac904c3ec6f1d17d10bac582b8a6b97dad8c38d52b8df4d2b73524fb2f5edec  .github/workflows/linkbridge-v045-shortcut-fix.patch" | sha256sum -c -
+            git apply --check .github/workflows/linkbridge-v045-shortcut-fix.patch
+            git apply .github/workflows/linkbridge-v045-shortcut-fix.patch
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add desktop mobile relay tests README.md
-            git commit -m "Maintain the LinkBridge desktop shortcut across verified updates"
+            git commit -m "Fix Unicode shortcut paths with native Windows Shell Link"
             git push origin HEAD:main
           fi
           version=$(sed -nE 's/^version: ([0-9]+\.[0-9]+\.[0-9]+)\+[0-9]+$/\1/p' mobile/pubspec.yaml)
-          test "$version" = "0.4.4"
+          test "$version" = "0.4.5"
           grep -q "CurrentVersion = \"$version\"" desktop/LinkBridge.Core/UpdateService.cs
           grep -q "currentVersion = '$version'" mobile/lib/services/update_service.dart
           grep -q "<Version>$version</Version>" desktop/LinkBridge.Windows/LinkBridge.Windows.csproj
@@ -54,7 +54,7 @@ jobs:
           TAG: ${{ steps.source.outputs.tag }}
         run: |
           if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --target "${{ steps.source.outputs.sha }}" --prerelease --title "LinkBridge $VERSION Preview" --notes 'Windows automatically creates or updates the same current-user LinkBridge desktop shortcut after successful startup and verified in-app downloads. Failed downloads preserve the previous shortcut; launching an older copy cannot downgrade a newer shortcut. Real Windows Shell shortcut and published EXE startup tests gate the release. No data migration or mobile protocol change. iOS IPA unsigned, Android debug-signed, Windows portable EXE unsigned. Physical device testing remains required.'
+            gh release create "$TAG" --target "${{ steps.source.outputs.sha }}" --prerelease --title "LinkBridge $VERSION Preview" --notes 'Windows uses the native Unicode Windows Shell Link interface to create or update the same current-user LinkBridge desktop shortcut after successful startup and verified in-app downloads. Failed downloads preserve the previous shortcut; launching an older copy cannot downgrade a newer shortcut. Real Windows Shell shortcut and published EXE startup tests gate the release. No data migration or mobile protocol change. iOS IPA unsigned, Android debug-signed, Windows portable EXE unsigned. Physical device testing remains required.'
           fi
   prepare-ios-deps:
     needs: prepare-release

@@ -1,0 +1,201 @@
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -109,3 +109,7 @@
+ ## 0.4.4 Windows 桌面快捷方式
+ 
+ 首次正常启动新版时，在当前用户实际桌面目录创建或更新 LinkBridge.lnk（不需要管理员权限）。应用内下载新版通过大小与 SHA-256 校验后，自动将相同快捷方式改为新版独立 EXE；下载失败、快捷方式保存失败时保留原快捷方式。启动旧版不会覆盖仍存在的更新版快捷方式。若桌面同名快捷方式不是 LinkBridge，则保留，并提示用户。旧版 0.4.3 下载本版本时请先运行新版一次以启用功能。原配对、聊天及文件不变，手机协议保持兼容。
++
++## 0.4.5 桌面路径兼容修复
++
++改用 Windows Unicode IShellLinkW / IPersistFile，保留原子快捷方式更新与失败保护；发布门禁覆盖中文桌面、中文程序目录、空格、验证失败、禁止降级、失效修复和同名碰撞。0.4.4 的未完成预览包不作为正式更新提供。
+diff --git a/desktop/LinkBridge.Core/UpdateService.cs b/desktop/LinkBridge.Core/UpdateService.cs
+--- a/desktop/LinkBridge.Core/UpdateService.cs
++++ b/desktop/LinkBridge.Core/UpdateService.cs
+@@ -7,7 +7,7 @@
+ public sealed record UpdateInfo(Version Version, Uri Download, string Sha256, long Size);
+ public static class UpdateService
+ {
+-    public const string CurrentVersion = "0.4.4";
++    public const string CurrentVersion = "0.4.5";
+     private const string Repo = "https://github.com/zhuhengdainzi/linkbridge-mobile-transfer";
+     private const string Api = "https://api.github.com/repos/zhuhengdainzi/linkbridge-mobile-transfer/releases?per_page=20";
+     private static readonly string[] Names = ["LinkBridge-Windows-x64.exe", "LinkBridge-Android-arm64.apk", "LinkBridge-iOS-unsigned.ipa"];
+diff --git a/desktop/LinkBridge.Windows/DesktopShortcutService.cs b/desktop/LinkBridge.Windows/DesktopShortcutService.cs
+--- a/desktop/LinkBridge.Windows/DesktopShortcutService.cs
++++ b/desktop/LinkBridge.Windows/DesktopShortcutService.cs
+@@ -1,6 +1,8 @@
+ using System.Diagnostics;
+ using System.IO;
+ using System.Runtime.InteropServices;
++using System.Runtime.InteropServices.ComTypes;
++using System.Text;
+ using System.Text.RegularExpressions;
+ 
+ namespace LinkBridge.Windows;
+@@ -89,50 +91,77 @@
+ 
+     private static bool IsLinkBridgeExecutable(string path)
+     {
+-        var name = Path.GetFileName(path);
++        var name = Path.GetFileName(path) ?? "";
+         return name.Equals("LinkBridge.exe", StringComparison.OrdinalIgnoreCase)
+             || name.Equals("LinkBridge.Windows.exe", StringComparison.OrdinalIgnoreCase)
+             || name.Equals("LinkBridge-Windows-x64.exe", StringComparison.OrdinalIgnoreCase)
+             || Regex.IsMatch(name, @"^LinkBridge-Windows-x64-v\d+\.\d+\.\d+\.exe$", RegexOptions.IgnoreCase);
+     }
+ 
+-    private static object CreateShell() =>
+-        Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell") ??
++    // The scripting WScript.Shell shortcut writer can convert the filename to
++    // the active ANSI codepage. Use native Unicode IShellLinkW + IPersistFile.
++    private static IShellLinkW CreateShellLink() =>
++        (IShellLinkW)Activator.CreateInstance(Type.GetTypeFromCLSID(
++            new Guid("00021401-0000-0000-C000-000000000046")) ??
+             throw new InvalidOperationException("系统不支持快捷方式"))!;
+ 
+     internal static LinkInfo Read(string shortcut)
+     {
+-        object shell = CreateShell();
+-        object? link = null;
++        var link = CreateShellLink();
+         try
+         {
+-            link = ((dynamic)shell).CreateShortcut(shortcut);
+-            dynamic value = link;
+-            return new LinkInfo((string)value.TargetPath, (string)value.Description, (string)value.Arguments);
++            ((IPersistFile)link).Load(shortcut, 0);
++            var target = new StringBuilder(32768);
++            var description = new StringBuilder(1024);
++            var arguments = new StringBuilder(32768);
++            link.GetPath(target, target.Capacity, IntPtr.Zero, 4); // SLGP_RAWPATH
++            link.GetDescription(description, description.Capacity);
++            link.GetArguments(arguments, arguments.Capacity);
++            return new LinkInfo(Environment.ExpandEnvironmentVariables(target.ToString()), description.ToString(), arguments.ToString());
+         }
+-        finally { Release(link); Release(shell); }
++        finally { Marshal.FinalReleaseComObject(link); }
+     }
+ 
+     private static void Write(string shortcut, string executable, string description)
+     {
+-        object shell = CreateShell();
+-        object? link = null;
++        var link = CreateShellLink();
+         try
+         {
+-            link = ((dynamic)shell).CreateShortcut(shortcut);
+-            dynamic value = link;
+-            value.TargetPath = executable;
+-            value.WorkingDirectory = Path.GetDirectoryName(executable)!;
+-            value.IconLocation = executable + ",0";
+-            value.Description = description;
+-            value.Arguments = "";
+-            value.Save();
++            link.SetPath(executable);
++            link.SetWorkingDirectory(Path.GetDirectoryName(executable)!);
++            link.SetIconLocation(executable, 0);
++            link.SetDescription(description);
++            link.SetArguments("");
++            ((IPersistFile)link).Save(shortcut, true);
+         }
+-        finally { Release(link); Release(shell); }
++        finally { Marshal.FinalReleaseComObject(link); }
+     }
+ 
+-    private static void Release(object? value)
++    // Exact IShellLinkW vtable order from shobjidl_core.h. HRESULT failures
++    // become exceptions; Unicode paths are explicitly marshalled, including
++    // the persistence filename handled by the framework's IPersistFile.
++    [ComImport, Guid("000214F9-0000-0000-C000-000000000046"),
++        InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
++    private interface IShellLinkW
+     {
+-        if (value is not null && Marshal.IsComObject(value)) Marshal.FinalReleaseComObject(value);
++        void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder file, int cch,
++            IntPtr findData, uint flags);
++        void GetIDList(out IntPtr pidl);
++        void SetIDList(IntPtr pidl);
++        void GetDescription([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder name, int cch);
++        void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string name);
++        void GetWorkingDirectory([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder directory, int cch);
++        void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string directory);
++        void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder arguments, int cch);
++        void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string arguments);
++        void GetHotkey(out ushort hotkey);
++        void SetHotkey(ushort hotkey);
++        void GetShowCmd(out int showCmd);
++        void SetShowCmd(int showCmd);
++        void GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder iconPath, int cch, out int iconIndex);
++        void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string iconPath, int iconIndex);
++        void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string path, uint reserved);
++        void Resolve(IntPtr hwnd, uint flags);
++        void SetPath([MarshalAs(UnmanagedType.LPWStr)] string path);
+     }
+ }
+diff --git a/desktop/LinkBridge.Windows/DesktopShortcutSmoke.cs b/desktop/LinkBridge.Windows/DesktopShortcutSmoke.cs
+--- a/desktop/LinkBridge.Windows/DesktopShortcutSmoke.cs
++++ b/desktop/LinkBridge.Windows/DesktopShortcutSmoke.cs
+@@ -9,12 +9,14 @@
+     internal static async Task VerifyAsync(string root)
+     {
+         string desktop = Path.Combine(root, "桌面 test");
+-        string updates = Path.Combine(root, "Updates");
++        string updates = Path.Combine(root, "更新 Updates");
+         Directory.CreateDirectory(desktop);
+         Directory.CreateDirectory(updates);
+         var v1 = new Version(0, 4, 4);
+         var v2 = new Version(0, 4, 5);
+-        var old = Path.Combine(root, "LinkBridge-Windows-x64-v0.4.4.exe");
++        string oldFolder = Path.Combine(root, "旧版本 App");
++        Directory.CreateDirectory(oldFolder);
++        var old = Path.Combine(oldFolder, "LinkBridge-Windows-x64-v0.4.4.exe");
+         await File.WriteAllBytesAsync(old, new byte[] { 1, 2, 3 });
+         string shortcut = Path.Combine(desktop, DesktopShortcutService.Name);
+         DesktopShortcutService.PointTo(desktop, old, v1);
+diff --git a/desktop/LinkBridge.Windows/LinkBridge.Windows.csproj b/desktop/LinkBridge.Windows/LinkBridge.Windows.csproj
+--- a/desktop/LinkBridge.Windows/LinkBridge.Windows.csproj
++++ b/desktop/LinkBridge.Windows/LinkBridge.Windows.csproj
+@@ -1,5 +1,5 @@
+ <Project Sdk="Microsoft.NET.Sdk">
+-  <PropertyGroup><Version>0.4.4</Version><ApplicationIcon>Assets/LinkBridge.ico</ApplicationIcon><OutputType>WinExe</OutputType><TargetFramework>net10.0-windows</TargetFramework><UseWPF>true</UseWPF><EnableWindowsTargeting>true</EnableWindowsTargeting><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings></PropertyGroup>
++  <PropertyGroup><Version>0.4.5</Version><ApplicationIcon>Assets/LinkBridge.ico</ApplicationIcon><OutputType>WinExe</OutputType><TargetFramework>net10.0-windows</TargetFramework><UseWPF>true</UseWPF><EnableWindowsTargeting>true</EnableWindowsTargeting><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings></PropertyGroup>
+   <ItemGroup><Resource Include="Assets/LinkBridge.ico"/><Resource Include="Assets/LinkBridge.png"/></ItemGroup>
+   <ItemGroup><PackageReference Include="QRCoder" Version="1.6.0"/><ProjectReference Include="../LinkBridge.Core/LinkBridge.Core.csproj"/></ItemGroup>
+ </Project>
+diff --git a/mobile/lib/services/update_service.dart b/mobile/lib/services/update_service.dart
+--- a/mobile/lib/services/update_service.dart
++++ b/mobile/lib/services/update_service.dart
+@@ -10,7 +10,7 @@
+ }
+ 
+ class UpdateService {
+-  static const currentVersion = '0.4.4';
++  static const currentVersion = '0.4.5';
+   static const repo = 'https://github.com/zhuhengdainzi/linkbridge-mobile-transfer';
+   static const api = 'https://api.github.com/repos/zhuhengdainzi/linkbridge-mobile-transfer/releases?per_page=20';
+   static const names = [
+diff --git a/mobile/pubspec.yaml b/mobile/pubspec.yaml
+--- a/mobile/pubspec.yaml
++++ b/mobile/pubspec.yaml
+@@ -1,7 +1,7 @@
+ name: linkbridge
+ description: Secure phone and Windows file transfer.
+ publish_to: none
+-version: 0.4.4+19
++version: 0.4.5+20
+ environment:
+   sdk: '>=3.6.0 <4.0.0'
+ dependencies:
+diff --git a/mobile/test/home_test.dart b/mobile/test/home_test.dart
+--- a/mobile/test/home_test.dart
++++ b/mobile/test/home_test.dart
+@@ -39,7 +39,7 @@
+     expect(find.byTooltip('检查更新'),findsOneWidget);
+     await tester.tap(find.byTooltip('关于 LinkBridge'));
+     await tester.pumpAndSettle();
+-    expect(find.text('版本 0.4.4'),findsOneWidget);
++    expect(find.text('版本 0.4.5'),findsOneWidget);
+     expect(find.text('zhuhengdianzi@gmail.com'),findsOneWidget);
+     expect(find.text('主要功能'),findsOneWidget);
+     await tester.tap(find.text('关闭'));await tester.pumpAndSettle();
