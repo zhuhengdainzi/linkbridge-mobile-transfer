@@ -26,24 +26,21 @@ jobs:
       - uses: actions/checkout@v6
         with:
           ref: main
-      - name: Import verified 0.3.9 application source once
+      - name: Import verified 0.4.0 multi-phone source once
         id: source
         run: |
-          if [ ! -f mobile/lib/services/local_attachment_store.dart ]; then
-            grep -q "^version: 0.3.8+13$" mobile/pubspec.yaml
-            echo "92b709d5df00dd304846d993224e3b97aaf4c80823c5a432c540f9f1e24ec94d  linkbridge-v039-local-share.zip" | sha256sum -c -
-            unzip -oq linkbridge-v039-local-share.zip
-            echo "1b824e8b575c8aa12458194a408d1ec783568533c3894b7107ae74d355715282  linkbridge-v039-reveal.patch" | sha256sum -c -
-            git apply --check linkbridge-v039-reveal.patch
-            git apply linkbridge-v039-reveal.patch
+          if grep -q "^version: 0.3.9+14$" mobile/pubspec.yaml; then
+            echo "f4c5ab4f9bbd32418a57056d264368acc8520bb0c7f19a5305b93c4826ba3d6d  linkbridge-v040-multi-phone.patch" | sha256sum -c -
+            git apply --check linkbridge-v040-multi-phone.patch
+            git apply linkbridge-v040-multi-phone.patch
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add desktop mobile relay tests README.md
-            git commit -m "Local-first attachments, history management, branded UI and native file sharing"
+            git add desktop mobile tests README.md
+            git commit -m "Independent Windows phone conversations and selected-recipient group sends"
             git push origin HEAD:main
           fi
           version=$(sed -nE 's/^version: ([0-9]+\.[0-9]+\.[0-9]+)\+[0-9]+$/\1/p' mobile/pubspec.yaml)
-          test "$version" = "0.3.9"
+          test "$version" = "0.4.0"
           grep -q "CurrentVersion = \"$version\"" desktop/LinkBridge.Core/UpdateService.cs
           grep -q "currentVersion = '$version'" mobile/lib/services/update_service.dart
           grep -q "<Version>$version</Version>" desktop/LinkBridge.Windows/LinkBridge.Windows.csproj
@@ -57,7 +54,7 @@ jobs:
           TAG: ${{ steps.source.outputs.tag }}
         run: |
           if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --target "${{ steps.source.outputs.sha }}" --prerelease --title "LinkBridge $VERSION Preview" --notes 'Local-first verified attachments, branded icon/About, drag and drop, synchronized record deletion and clear, Android share target, iOS document Open In import, Windows Explorer Send To and reveal file location. Use versioned package names; unversioned aliases preserve upgrades from previous releases. iOS IPA unsigned, Android debug-signed, Windows portable EXE unsigned. Device-specific sharing and installation require physical testing.'
+            gh release create "$TAG" --target "${{ steps.source.outputs.sha }}" --prerelease --title "LinkBridge $VERSION Preview" --notes 'Per-phone independent Windows chats, online state, persistent remarks, explicit single and group sends, isolated histories. Both ends must upgrade; legacy records remain separate on Windows. Existing relay, local-first attachments and sharing remain available. Use versioned package names; unversioned aliases preserve upgrades from previous releases. iOS IPA unsigned, Android debug-signed, Windows portable EXE unsigned. Device-specific sharing and installation require physical testing.'
           fi
   prepare-ios-deps:
     needs: prepare-release
@@ -113,6 +110,7 @@ jobs:
         run: |
           dotnet build desktop/LinkBridge.Host -c Release
           python tests/smoke.py
+          dotnet run --project desktop/LinkBridge.Host -c Release --no-build -- --test-multi-phone
           dotnet run --project desktop/LinkBridge.Host -c Release --no-build -- --test-transfer-progress
           python tests/windows_chat_ui.py
           dotnet run --project desktop/LinkBridge.Host -c Release --no-build -- --test-record-deletion
