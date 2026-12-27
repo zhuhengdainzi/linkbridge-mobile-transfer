@@ -1,0 +1,322 @@
+diff --git a/README.md b/README.md
+index 053514a..01bab0e 100644
+--- a/README.md
++++ b/README.md
+@@ -100,3 +100,7 @@ Windows 传输记录改为微信式聊天气泡，电脑发出消息右侧浅绿
+ - 每台电脑/手机组合只维持一个经过证书指纹与配对密钥认证的 WebSocket 通知连接。消息变更、群成员调整触发同步，HTTPS 承载数据和文件，丢失通知可自动重连或通过轮询补偿。旧版电脑及中转资源繁忙时保留 3/15 秒轮询；通知正常时每 60 秒做安全同步。App 离开前台会释放通知连接，以符合 iOS 后台运行限制。
+ - 现有 Cloudflare Worker 不需要升级或购买额外服务；中转 TCP 池最多 6 条配对连接，等待连接不超过 3 条，最多 3 个异地实时通知保留剩余文件传输容量，其余手机客户端自动轮询补偿。实际 Cloudflare 免费额度、蜂窝网络及真机使用仍需观察，不承诺后台实时到达。
+ - 群文件显示按接收成员验证的进度；手机继续校验文件大小、SHA-256，并优先使用经过验证的本地缓存。Windows / Android / iOS 同时升级使用完整功能。
++
++## 0.4.2 Windows 启动修复
++
++修复 0.4.1 WPF 主窗口初始化时因菜单事件连接错误导致的闪退。保留联系人分组和群聊，新增实际主窗口与群聊渲染测试、发布版 EXE 正常启动及监听自检，启动失败会展示明确错误并保存本地诊断日志。手机协议保持兼容，无需重新配对。更新提示始终显示官方下载地址和 SHA-256，可复制、浏览器下载或交给外部下载器，亦可使用应用内完整性校验下载。
+diff --git a/desktop/LinkBridge.Core/UpdateService.cs b/desktop/LinkBridge.Core/UpdateService.cs
+index 1f341ec..fec4cfb 100644
+--- a/desktop/LinkBridge.Core/UpdateService.cs
++++ b/desktop/LinkBridge.Core/UpdateService.cs
+@@ -7,7 +7,7 @@ namespace LinkBridge.Core;
+ public sealed record UpdateInfo(Version Version, Uri Download, string Sha256, long Size);
+ public static class UpdateService
+ {
+-    public const string CurrentVersion = "0.4.1";
++    public const string CurrentVersion = "0.4.2";
+     private const string Repo = "https://github.com/zhuhengdainzi/linkbridge-mobile-transfer";
+     private const string Api = "https://api.github.com/repos/zhuhengdainzi/linkbridge-mobile-transfer/releases?per_page=20";
+     private static readonly string[] Names = ["LinkBridge-Windows-x64.exe", "LinkBridge-Android-arm64.apk", "LinkBridge-iOS-unsigned.ipa"];
+diff --git a/desktop/LinkBridge.Windows/App.xaml.cs b/desktop/LinkBridge.Windows/App.xaml.cs
+index 161f48d..e90c095 100644
+--- a/desktop/LinkBridge.Windows/App.xaml.cs
++++ b/desktop/LinkBridge.Windows/App.xaml.cs
+@@ -27,10 +27,42 @@ public partial class App : Application
+             }
+             return;
+         }
+-        var files=ExplorerShare.Files(e.Args);
+-        if(files.Length>0 && await ExplorerShare.Forward(files)){Shutdown();return;}
+-        ExplorerShare.RefreshShortcut();
+-        var window=new MainWindow(files);
+-        window.Show();
++        if(e.Args.Length==1&&e.Args[0]=="--smoke-ui")
++        {
++            var dir=Path.Combine(Path.GetTempPath(),"linkbridge-ui-"+Guid.NewGuid().ToString("N"));
++            int exitCode=1;
++            try {
++                var window=new MainWindow(uiSmokeMode:true);window.Show();
++                await window.VerifyUiAsync(dir);
++                exitCode=0;
++            } catch(Exception ex){WriteStartupError(ex);}
++            finally{try{if(Directory.Exists(dir))Directory.Delete(dir,true);}catch{} Shutdown(exitCode);}
++            return;
++        }
++        try
++        {
++            var files=ExplorerShare.Files(e.Args);
++            if(files.Length>0 && await ExplorerShare.Forward(files)){Shutdown();return;}
++            ExplorerShare.RefreshShortcut();
++            var window=new MainWindow(files);
++            window.Show();
++        }
++        catch(Exception ex)
++        {
++            var log=WriteStartupError(ex);
++            MessageBox.Show("LinkBridge 启动失败："+ex.GetBaseException().Message+"\n诊断日志："+log,
++                "LinkBridge 启动失败",MessageBoxButton.OK,MessageBoxImage.Error);
++            Shutdown(1);
++        }
++    }
++    private static string WriteStartupError(Exception ex)
++    {
++        try{
++            var dir=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"LinkBridge");
++            Directory.CreateDirectory(dir);
++            var file=Path.Combine(dir,"startup-error.log");
++            File.WriteAllText(file,DateTimeOffset.Now.ToString("O")+"\n"+ex);
++            return file;
++        }catch{return "无法写入日志";}
+     }
+ }
+diff --git a/desktop/LinkBridge.Windows/LinkBridge.Windows.csproj b/desktop/LinkBridge.Windows/LinkBridge.Windows.csproj
+index aa6e82b..3902451 100644
+--- a/desktop/LinkBridge.Windows/LinkBridge.Windows.csproj
++++ b/desktop/LinkBridge.Windows/LinkBridge.Windows.csproj
+@@ -1,5 +1,5 @@
+ <Project Sdk="Microsoft.NET.Sdk">
+-  <PropertyGroup><Version>0.4.1</Version><ApplicationIcon>Assets/LinkBridge.ico</ApplicationIcon><OutputType>WinExe</OutputType><TargetFramework>net10.0-windows</TargetFramework><UseWPF>true</UseWPF><EnableWindowsTargeting>true</EnableWindowsTargeting><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings></PropertyGroup>
++  <PropertyGroup><Version>0.4.2</Version><ApplicationIcon>Assets/LinkBridge.ico</ApplicationIcon><OutputType>WinExe</OutputType><TargetFramework>net10.0-windows</TargetFramework><UseWPF>true</UseWPF><EnableWindowsTargeting>true</EnableWindowsTargeting><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings></PropertyGroup>
+   <ItemGroup><Resource Include="Assets/LinkBridge.ico"/><Resource Include="Assets/LinkBridge.png"/></ItemGroup>
+   <ItemGroup><PackageReference Include="QRCoder" Version="1.6.0"/><ProjectReference Include="../LinkBridge.Core/LinkBridge.Core.csproj"/></ItemGroup>
+ </Project>
+diff --git a/desktop/LinkBridge.Windows/MainWindow.xaml b/desktop/LinkBridge.Windows/MainWindow.xaml
+index 68bd0ec..f6bd4c0 100644
+--- a/desktop/LinkBridge.Windows/MainWindow.xaml
++++ b/desktop/LinkBridge.Windows/MainWindow.xaml
+@@ -10,7 +10,7 @@
+   <Grid Margin="24">
+     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+     <Border Padding="20,16" Background="#173B68" CornerRadius="15" Margin="0,0,0,18">
+-      <DockPanel LastChildFill="True"><Button DockPanel.Dock="Right" Content="关于" Click="ShowAbout" Margin="10,0,0,0" VerticalAlignment="Center"/><Button x:Name="UpdateButton" DockPanel.Dock="Right" Content="检查更新" Click="CheckUpdate" Margin="10,0,0,0" VerticalAlignment="Center"/><Border DockPanel.Dock="Right" CornerRadius="12" Background="#305B8A" Padding="14,8" VerticalAlignment="Center"><TextBlock Text="HTTPS 加密 · v0.4.1" Foreground="#E5F3FF" FontWeight="SemiBold"/></Border>
++      <DockPanel LastChildFill="True"><Button DockPanel.Dock="Right" Content="关于" Click="ShowAbout" Margin="10,0,0,0" VerticalAlignment="Center"/><Button x:Name="UpdateButton" DockPanel.Dock="Right" Content="检查更新" Click="CheckUpdate" Margin="10,0,0,0" VerticalAlignment="Center"/><Border DockPanel.Dock="Right" CornerRadius="12" Background="#305B8A" Padding="14,8" VerticalAlignment="Center"><TextBlock Text="HTTPS 加密 · v0.4.2" Foreground="#E5F3FF" FontWeight="SemiBold"/></Border>
+         <StackPanel Orientation="Horizontal"><Image Source="Assets/LinkBridge.png" Width="52" Height="52" Margin="0,0,14,0"/><StackPanel><TextBlock Text="LinkBridge" FontSize="29" FontWeight="Bold" Foreground="White"/><TextBlock Text="手机 ↔ 电脑  ·  跨设备互传" Foreground="#C3D9F4" FontSize="13" Margin="0,4,0,0"/></StackPanel></StackPanel>
+       </DockPanel>
+     </Border>
+@@ -24,7 +24,7 @@
+         </StackPanel>
+         <ListBox x:Name="Phones" Grid.Row="1" PreviewMouseRightButtonDown="SelectContextChat" SelectionChanged="PhoneChanged" BorderThickness="0" ScrollViewer.HorizontalScrollBarVisibility="Disabled" Background="#F6F8FA">
+           <ListBox.GroupStyle><GroupStyle><GroupStyle.HeaderTemplate><DataTemplate><TextBlock Text="{Binding Name}" FontWeight="SemiBold" Foreground="#687B8A" Margin="7,12,0,4"/></DataTemplate></GroupStyle.HeaderTemplate></GroupStyle></ListBox.GroupStyle>
+-          <ListBox.ItemContainerStyle><Style TargetType="ListBoxItem"><Setter Property="HorizontalContentAlignment" Value="Stretch"/><Setter Property="Padding" Value="7,8"/><Setter Property="Margin" Value="0,1"/><Setter Property="ContextMenu"><Setter.Value><ContextMenu><MenuItem Header="修改备注" Click="RenamePhone"/><MenuItem Header="设置联系人分组" Click="CategorizePhone"/><MenuItem Header="管理群成员" Click="ManageGroup"/></ContextMenu></Setter.Value></Setter></Style></ListBox.ItemContainerStyle>
++          <ListBox.ItemContainerStyle><Style TargetType="ListBoxItem"><Setter Property="HorizontalContentAlignment" Value="Stretch"/><Setter Property="Padding" Value="7,8"/><Setter Property="Margin" Value="0,1"/></Style></ListBox.ItemContainerStyle>
+           <ListBox.ItemTemplate><DataTemplate><Grid><Grid.ColumnDefinitions><ColumnDefinition Width="52"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+             <Grid Width="44" Height="44" HorizontalAlignment="Left"><Border Background="{Binding AvatarColor}" CornerRadius="9"><TextBlock Text="{Binding Avatar}" FontSize="19" Foreground="White" FontWeight="SemiBold" TextWrapping="NoWrap" VerticalAlignment="Center" HorizontalAlignment="Center"/></Border><Ellipse Fill="{Binding StatusColor}" Stroke="White" StrokeThickness="2" Width="12" Height="12" HorizontalAlignment="Right" VerticalAlignment="Bottom"/></Grid>
+             <StackPanel Grid.Column="1" VerticalAlignment="Center"><TextBlock Text="{Binding Name}" FontSize="15" FontWeight="SemiBold" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis"/><TextBlock Text="{Binding Detail}" FontSize="12" Foreground="#718096" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" Margin="0,4,0,0"/></StackPanel>
+diff --git a/desktop/LinkBridge.Windows/MainWindow.xaml.cs b/desktop/LinkBridge.Windows/MainWindow.xaml.cs
+index 13292bf..a466e0c 100644
+--- a/desktop/LinkBridge.Windows/MainWindow.xaml.cs
++++ b/desktop/LinkBridge.Windows/MainWindow.xaml.cs
+@@ -29,16 +29,51 @@ public partial class MainWindow : Window
+     private readonly HashSet<string> favorites = new();
+     private readonly System.Windows.Threading.DispatcherTimer remoteStatus = new() { Interval = TimeSpan.FromSeconds(3) };
+     private readonly string[] launchFiles;
+-    public MainWindow(string[]? launchFiles=null)
++    private readonly bool uiSmokeMode;
++    public MainWindow(string[]? launchFiles=null,bool uiSmokeMode=false)
+     {
+-        this.launchFiles=launchFiles??[];
++        this.launchFiles=launchFiles??[];this.uiSmokeMode=uiSmokeMode;
+         InitializeComponent();
++        Phones.ContextMenu=CreateChatMenu();
+         History.ItemsSource = rows;
+         remoteStatus.Tick += (_,_) => {UpdateRemoteHint();RefreshPhones();};
+         remoteStatus.Start();
+     }
++    private ContextMenu CreateChatMenu()
++    {
++        // Avoid event connections in a style Setter.Value. On Windows the
++        // compiled BAML may resolve that connection against the wrong type.
++        var menu=new ContextMenu();
++        void Add(string label,RoutedEventHandler handler){var entry=new MenuItem{Header=label};entry.Click+=handler;menu.Items.Add(entry);}
++        Add("修改备注",RenamePhone);Add("设置联系人分组",CategorizePhone);Add("管理群成员",ManageGroup);
++        menu.Opened+=(_,_)=>{var selected=Phones.SelectedItem as ChatEntry;
++            ((MenuItem)menu.Items[0]).IsEnabled=selected is {IsGroup:false}&&selected.Id!=PhoneDirectory.LegacyId;
++            ((MenuItem)menu.Items[1]).IsEnabled=((MenuItem)menu.Items[0]).IsEnabled;
++            ((MenuItem)menu.Items[2]).IsEnabled=selected is {IsGroup:true};};
++        return menu;
++    }
++    internal async Task VerifyUiAsync(string directory)
++    {
++        if(!uiSmokeMode)throw new InvalidOperationException("Test mode only");
++        await using var fixture=new LinkService(directory,17449);
++        service=fixture;
++        try {
++            string a=new('a',64),b=new('b',64);
++            using(fixture.Phones.Begin(a,"android",true,out _)){}
++            using(fixture.Phones.Begin(b,"ios",true,out _)){}
++            fixture.Phones.Categorize(PhoneDirectory.DeviceId(a),"工作");
++            var group=fixture.Groups.Save(null,"启动测试群",[PhoneDirectory.DeviceId(a),PhoneDirectory.DeviceId(b)]);
++            group.Store.AddText("界面启动测试","pc");
++            RefreshPhones();
++            Phones.SelectedItem=Phones.Items.Cast<ChatEntry>().Single(x=>x.Id=="group:"+group.Id);
++            await Dispatcher.InvokeAsync(()=>UpdateLayout(),System.Windows.Threading.DispatcherPriority.ApplicationIdle);
++            if(!IsLoaded||!IsVisible||Phones.Items.Count!=3||rows.Count!=1||!ChatTitle.Text.StartsWith("启动测试群")||Phones.ContextMenu?.Items.Count!=3)
++                throw new InvalidOperationException("Main-window/group UI smoke test failed");
++        } finally { service=null;remoteStatus.Stop(); }
++    }
+     private async void OnLoaded(object sender, RoutedEventArgs args)
+     {
++        if(uiSmokeMode)return;
+         await StartServiceAsync();
+         _=Task.Run(()=>ExplorerShare.Listen(paths=>Dispatcher.InvokeAsync(()=>ReceiveExplorerShare(paths)).Task.Unwrap(),stopping.Token));
+         if(launchFiles.Length>0)await ReceiveExplorerShare(launchFiles);
+@@ -116,15 +151,35 @@ public partial class MainWindow : Window
+                 return;
+             }
+             UpdateButton.Content = "新版 " + update.Version;
+-            var result = MessageBox.Show(this,
+-                $"当前版本 {UpdateService.CurrentVersion}\n发现新版本 {update.Version}（{update.Size / 1048576.0:F1} MB）。\n是否立即下载新版？下载完成后可自动关闭旧版并启动新版，原数据保留。",
+-                "发现新版本", MessageBoxButton.YesNo, MessageBoxImage.Information);
+-            if (result == MessageBoxResult.Yes)
++            if (ShowUpdateChoice(update))
+                 await DownloadUpdateAsync(update);
+         }
+         catch (Exception e) { if (manual && !closed) MessageBox.Show(this, "检查更新失败，请稍后重试：" + e.Message, "检查更新"); }
+         finally { checkingUpdate = false; if (!closed && !closing) { UpdateButton.IsEnabled = true; UpdateButton.Content = "检查更新"; } }
+     }
++    private bool ShowUpdateChoice(UpdateInfo update)
++    {
++        var dialog=new Window{Title="发现新版本",Owner=this,Width=620,SizeToContent=SizeToContent.Height,
++            WindowStartupLocation=WindowStartupLocation.CenterOwner,ResizeMode=ResizeMode.NoResize};
++        var panel=new StackPanel{Margin=new Thickness(22)};
++        panel.Children.Add(new TextBlock{Text=$"LinkBridge {update.Version}",FontSize=23,FontWeight=FontWeights.SemiBold});
++        panel.Children.Add(new TextBlock{Text=$"当前版本 {UpdateService.CurrentVersion} · 安装包 {update.Size/1048576.0:F1} MB",Margin=new Thickness(0,6,0,14)});
++        panel.Children.Add(new TextBlock{Text="官方下载地址（可复制到 Free Download Manager 或浏览器）",TextWrapping=TextWrapping.Wrap});
++        var address=new TextBox{Text=update.Download.AbsoluteUri,IsReadOnly=true,TextWrapping=TextWrapping.Wrap,Padding=new Thickness(9),Margin=new Thickness(0,6,0,10)};
++        panel.Children.Add(address);
++        panel.Children.Add(new TextBlock{Text="SHA-256 完整性校验值",Margin=new Thickness(0,2,0,4)});
++        panel.Children.Add(new TextBox{Text=update.Sha256,IsReadOnly=true,TextWrapping=TextWrapping.Wrap,Padding=new Thickness(7)});
++        panel.Children.Add(new TextBlock{Text="应用内下载会自动验证并提示启动新版。使用外部下载器时，请下载完整安装包再关闭旧版运行。",TextWrapping=TextWrapping.Wrap,Foreground=Brushes.DarkSlateGray,Margin=new Thickness(0,12,0,0)});
++        var buttons=new WrapPanel{HorizontalAlignment=HorizontalAlignment.Right,Margin=new Thickness(0,18,0,0)};
++        Button Make(string label){var b=new Button{Content=label,Padding=new Thickness(12,8,12,8),Margin=new Thickness(5,0,0,0)};buttons.Children.Add(b);return b;}
++        var copy=Make("复制地址");copy.Click+=(_,_)=>{try{Clipboard.SetText(update.Download.AbsoluteUri);copy.Content="已复制";}catch{address.Focus();address.SelectAll();}};
++        var browser=Make("浏览器下载");browser.Click+=(_,_)=>{try{System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(update.Download.AbsoluteUri){UseShellExecute=true});dialog.Close();}catch{address.Focus();address.SelectAll();}};
++        var later=Make("稍后");later.Click+=(_,_)=>dialog.Close();
++        var automatic=Make("应用内下载");automatic.Background=new SolidColorBrush(Color.FromRgb(39,102,210));automatic.Foreground=Brushes.White;
++        automatic.Click+=(_,_)=>dialog.DialogResult=true;
++        panel.Children.Add(buttons);dialog.Content=panel;
++        return dialog.ShowDialog()==true;
++    }
+     private async Task DownloadUpdateAsync(UpdateInfo update)
+     {
+         string path;
+@@ -191,6 +246,7 @@ public partial class MainWindow : Window
+     private void SelectContextChat(object sender,System.Windows.Input.MouseButtonEventArgs e)
+     {
+         if(e.OriginalSource is DependencyObject element&&ItemsControl.ContainerFromElement(Phones,element) is ListBoxItem item)item.IsSelected=true;
++        else e.Handled=true;
+     }
+     private void SearchChatsChanged(object sender,TextChangedEventArgs e){phoneSignature="";RefreshPhones();}
+     private void RefreshPhones()
+@@ -625,6 +681,7 @@ public partial class MainWindow : Window
+     }
+     private async void OnClosing(object? sender, CancelEventArgs args)
+     {
++        if (uiSmokeMode) { remoteStatus.Stop(); return; }
+         if (closed) return;
+         args.Cancel = true;
+         if (closing) return;
+@@ -639,7 +696,7 @@ public partial class MainWindow : Window
+                 System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(pendingUpdate) { UseShellExecute = true });
+         }
+         catch (Exception e) { if (pendingUpdate is not null) MessageBox.Show(this, "新版不能自动启动。请手动运行：" + pendingUpdate + "\n" + e.Message); }
+-        finally { closed = true; Close(); }
++        finally { closed = true; await System.Windows.Threading.Dispatcher.Yield(); Close(); }
+     }
+     public sealed class Row : INotifyPropertyChanged
+     {
+diff --git a/mobile/lib/main.dart b/mobile/lib/main.dart
+index fbd85cd..905b431 100644
+--- a/mobile/lib/main.dart
++++ b/mobile/lib/main.dart
+@@ -292,19 +292,39 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
+         return;
+       }
+       if (!manual && _selected != null) return;
+-      final download = await showDialog<bool>(
++      final download = await showDialog<String>(
+         context: context,
+-        builder: (context) => AlertDialog(
++        builder: (dialog) => AlertDialog(
+           title: Text('发现新版本 ${update.version}'),
+-          content: Text('当前版本 ${UpdateService.currentVersion} · ${(update.size / 1048576).toStringAsFixed(1)} MB\n${Platform.isIOS ? 'App 内下载 IPA，保存到文件后仍需 Sideloadly 签名安装。' : 'App 内下载 APK，保存到文件后由系统确认安装。若签名不同，需要先卸载旧版。'}'),
++          content: SingleChildScrollView(child:Column(mainAxisSize:MainAxisSize.min,crossAxisAlignment:CrossAxisAlignment.start,children:[
++            Text('当前版本 ${UpdateService.currentVersion} · ${(update.size / 1048576).toStringAsFixed(1)} MB\n${Platform.isIOS ? '下载 IPA 后仍需签名安装。' : '下载 APK 后由系统确认安装。'}'),
++            const SizedBox(height:12),
++            const Text('官方下载地址（也可使用其他下载器）'),
++            const SizedBox(height:5),
++            SelectableText(update.download.toString()),
++            const SizedBox(height:12),
++            const Text('SHA-256 校验值'),
++            SelectableText(update.sha256),
++          ])),
+           actions: [
+-            TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('稍后')),
+-            FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('立即更新')),
++            TextButton(onPressed: () => Navigator.pop(dialog), child: const Text('稍后')),
++            TextButton(onPressed: () async {
++              await TransferActions.copyText(update.download.toString());
++              if(dialog.mounted)ScaffoldMessenger.of(dialog).showSnackBar(const SnackBar(content:Text('下载地址已复制')));
++            }, child: const Text('复制地址')),
++            TextButton(onPressed: () => Navigator.pop(dialog,'browser'), child: const Text('浏览器下载')),
++            FilledButton(onPressed: () => Navigator.pop(dialog,'app'), child: const Text('应用内下载')),
+           ],
+         ),
+       );
+-      if (download == true && mounted) {
++      if (download == 'app' && mounted) {
+         await _downloadUpdate(update);
++      } else if(download=='browser'&&mounted){
++        try{
++          if(await launchUrl(update.download,mode:LaunchMode.externalApplication))return;
++        }catch(_){}
++        await TransferActions.copyText(update.download.toString());
++        if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('无法打开浏览器，已复制下载地址')));
+       }
+     } catch (e) {
+       if (manual && mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('检查更新失败，请稍后重试：$e')));
+diff --git a/mobile/lib/services/update_service.dart b/mobile/lib/services/update_service.dart
+index a1232ac..db5f89f 100644
+--- a/mobile/lib/services/update_service.dart
++++ b/mobile/lib/services/update_service.dart
+@@ -10,7 +10,7 @@ class UpdateInfo {
+ }
+ 
+ class UpdateService {
+-  static const currentVersion = '0.4.1';
++  static const currentVersion = '0.4.2';
+   static const repo = 'https://github.com/zhuhengdainzi/linkbridge-mobile-transfer';
+   static const api = 'https://api.github.com/repos/zhuhengdainzi/linkbridge-mobile-transfer/releases?per_page=20';
+   static const names = [
+diff --git a/mobile/pubspec.yaml b/mobile/pubspec.yaml
+index cd81fbf..d96c861 100644
+--- a/mobile/pubspec.yaml
++++ b/mobile/pubspec.yaml
+@@ -1,7 +1,7 @@
+ name: linkbridge
+ description: Secure phone and Windows file transfer.
+ publish_to: none
+-version: 0.4.1+16
++version: 0.4.2+17
+ environment:
+   sdk: '>=3.6.0 <4.0.0'
+ dependencies:
+diff --git a/mobile/test/home_test.dart b/mobile/test/home_test.dart
+index eb7b8fb..90e9466 100644
+--- a/mobile/test/home_test.dart
++++ b/mobile/test/home_test.dart
+@@ -38,7 +38,7 @@ void main() {
+     expect(find.byTooltip('检查更新'),findsOneWidget);
+     await tester.tap(find.byTooltip('关于 LinkBridge'));
+     await tester.pumpAndSettle();
+-    expect(find.text('版本 0.4.1'),findsOneWidget);
++    expect(find.text('版本 0.4.2'),findsOneWidget);
+     expect(find.text('zhuhengdianzi@gmail.com'),findsOneWidget);
+     expect(find.text('主要功能'),findsOneWidget);
+     await tester.tap(find.text('关闭'));await tester.pumpAndSettle();
