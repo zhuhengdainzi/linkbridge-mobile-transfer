@@ -105,6 +105,8 @@ public partial class MainWindow : Window
             ready = true;
             RetryButton.Visibility = Visibility.Collapsed;
             StatusText.Text = $"连接服务正常 · HTTPS {service.Port}";
+            if (DesktopShortcutService.TryPointTo(Environment.ProcessPath, Version.Parse(UpdateService.CurrentVersion), out var shortcutError) == false)
+                StatusText.Text += " · 桌面快捷方式未更新：" + shortcutError;
 
         }
         catch (Exception e)
@@ -200,8 +202,10 @@ public partial class MainWindow : Window
         }
         if (closing) return;
         UpdateButton.Content = "下载完成";
+        bool shortcutOk = DesktopShortcutService.TryPointTo(path, update.Version, out var shortcutError);
+        string shortcutStatus = shortcutOk ? "桌面 LinkBridge 快捷方式已就绪。" : "桌面快捷方式未更新，原快捷方式已保留：" + shortcutError;
         var answer = MessageBox.Show(this,
-            $"新版已下载并通过 SHA-256 完整性校验。\n{path}\n\n是否关闭旧程序、立即运行新版？",
+            $"新版已下载并通过 SHA-256 完整性校验。\n{path}\n{shortcutStatus}\n\n是否关闭旧程序、立即运行新版？",
             "更新下载成功", MessageBoxButton.YesNo, MessageBoxImage.Information);
         if (answer == MessageBoxResult.Yes)
         {

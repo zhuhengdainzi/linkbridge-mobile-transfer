@@ -39,6 +39,15 @@ public partial class App : Application
             finally{try{if(Directory.Exists(dir))Directory.Delete(dir,true);}catch{} Shutdown(exitCode);}
             return;
         }
+        if(e.Args.Length==1&&e.Args[0]=="--smoke-shortcut")
+        {
+            var dir=Path.Combine(Path.GetTempPath(),"linkbridge-shortcut-"+Guid.NewGuid().ToString("N"));
+            int exitCode=1;
+            try { Directory.CreateDirectory(dir); await DesktopShortcutSmoke.VerifyAsync(dir); exitCode=0; }
+            catch(Exception ex){WriteStartupError(ex);}
+            finally{try{if(Directory.Exists(dir))Directory.Delete(dir,true);}catch{} Shutdown(exitCode);}
+            return;
+        }
         try
         {
             var files=ExplorerShare.Files(e.Args);
