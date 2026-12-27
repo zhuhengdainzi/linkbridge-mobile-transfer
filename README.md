@@ -92,3 +92,11 @@ Windows 传输记录改为微信式聊天气泡，电脑发出消息右侧浅绿
 - Windows lists remembered phones with heartbeat-based online state, independent chats, per-phone remarks/drafts, and explicit multi-select group text/file sending. A 45-second timeout marks inactive phones offline. Large active requests remain online. Offline messages remain queued locally until the phone reconnects.
 - Both ends must be upgraded for separate phone conversations. Old shared histories remain on Windows under the explicitly labelled legacy conversation, not silently copied to new phones. Original payloads are preserved. Old PCs ignore the new header; upgrade Windows first. Old clients access only the separate legacy store.
 - Pinned TLS and existing encrypted relay remain unchanged. No new Cloudflare service or activation.
+
+## 0.4.1 实时通知、微信式会话与真正群聊
+
+- Windows 左侧头像会话列表支持搜索、联系人分组、备注、在线状态、群聊创建及成员管理。选中单独会话或群聊后发送文字、照片和文件；旧版单向群发仍保留。
+- 群成员由 Windows 管理，手机在已配对电脑下发现群聊；电脑版和各手机均可在同一群内发送。消息及文件只存一份于电脑的群存储，接收人可见原发送者；私聊和各群互相隔离。新增成员可读取该群历史（建群/管理成员时明确提示），移除成员后新请求无法访问该群，已保存在成员设备本地的文件不会被远程撤回。手机客户端只可删除自己在群内发送的记录，不可清空其他成员的记录。
+- 每台电脑/手机组合只维持一个经过证书指纹与配对密钥认证的 WebSocket 通知连接。消息变更、群成员调整触发同步，HTTPS 承载数据和文件，丢失通知可自动重连或通过轮询补偿。旧版电脑及中转资源繁忙时保留 3/15 秒轮询；通知正常时每 60 秒做安全同步。App 离开前台会释放通知连接，以符合 iOS 后台运行限制。
+- 现有 Cloudflare Worker 不需要升级或购买额外服务；中转 TCP 池最多 6 条配对连接，等待连接不超过 3 条，最多 3 个异地实时通知保留剩余文件传输容量，其余手机客户端自动轮询补偿。实际 Cloudflare 免费额度、蜂窝网络及真机使用仍需观察，不承诺后台实时到达。
+- 群文件显示按接收成员验证的进度；手机继续校验文件大小、SHA-256，并优先使用经过验证的本地缓存。Windows / Android / iOS 同时升级使用完整功能。

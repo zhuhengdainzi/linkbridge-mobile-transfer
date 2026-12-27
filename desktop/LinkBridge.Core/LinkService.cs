@@ -13,6 +13,7 @@ namespace LinkBridge.Core;
 public sealed class LinkService : IAsyncDisposable
 {
     private WebApplication? app;
+    private readonly RecordEventService events = new();
     private readonly X509Certificate2 certificate;
     private readonly string token;
     private RelayHostService? relay;
@@ -31,6 +32,10 @@ public sealed class LinkService : IAsyncDisposable
     public string Fingerprint => Convert.ToHexString(SHA256.HashData(certificate.RawData)).ToLowerInvariant();
     public TransferStore Store { get; }
     public PhoneDirectory Phones { get; }
+    public GroupDirectory Groups { get; }
+    private static string? GroupSender(HttpContext c)=>c.Items.ContainsKey("group")?(string?)c.Items["phone-id"]:null;
+    private static bool IsGroup(HttpContext c)=>c.Items.ContainsKey("group");
+    private TransferItem ForPhone(TransferItem item,HttpContext ctx)=>!IsGroup(ctx)?item:item with {Direction=item.SenderId==(string?)ctx.Items["phone-id"]?"phone":"pc",SenderName=item.SenderName??"电脑"};
     private static TransferStore PeerStore(HttpContext ctx) => (TransferStore)ctx.Items["phone-store"]!;
     public LinkService(string directory, int port = 17443)
     {
@@ -59,6 +64,7 @@ public sealed class LinkService : IAsyncDisposable
         certificate = X509CertificateLoader.LoadPkcs12FromFile(certPath, token, flags);
         Store = new TransferStore(Path.Combine(directory, "Transfers"));
         Phones = new PhoneDirectory(Path.Combine(directory,"Phones"), Store);
+        Groups = new GroupDirectory(Path.Combine(directory,"Groups"), Phones);
     }
     public string Pairing(string host)
     {
@@ -93,6 +99,7 @@ public sealed class LinkService : IAsyncDisposable
             k.ListenAnyIP(Port, listen => { listen.Protocols = HttpProtocols.Http1; listen.UseHttps(certificate); });
         });
         var server = builder.Build();
+        server.UseWebSockets(new WebSocketOptions { KeepAliveInterval = TimeSpan.FromSeconds(15), KeepAliveTimeout = TimeSpan.FromSeconds(15) });
         server.Use(async (context, next) =>
         {
             var actual = context.Request.Headers.Authorization.ToString();
@@ -103,20 +110,36 @@ public sealed class LinkService : IAsyncDisposable
                 var credential = context.Request.Headers.ContainsKey("X-LinkBridge-Phone") ? context.Request.Headers["X-LinkBridge-Phone"].ToString() : null;
                 lease=Phones.Begin(credential,context.Request.Headers["X-LinkBridge-Platform"].ToString(),context.Request.Path=="/api/health",out var store);
                 context.Items["phone-store"]=store;
+                var id=credential is null?PhoneDirectory.LegacyId:PhoneDirectory.DeviceId(credential);
+                context.Items["phone-id"]=id;
+                var groupId=context.Request.Headers["X-LinkBridge-Group"].ToString();
+                if(groupId.Length>0){
+                    var group=Groups.Authorized(groupId,id);
+                    if(group==null||context.Request.Path=="/api/events"||context.Request.Path=="/api/groups"||context.Request.Path=="/api/health"){lease.Dispose();context.Response.StatusCode=403;return;}
+                    context.Items["group"]=group;context.Items["phone-store"]=group.Store;
+                }
             } catch(ArgumentException){context.Response.StatusCode=400;return;}
               catch(InvalidOperationException){context.Response.StatusCode=429;return;}
             using(lease) await next();
         });
-        server.MapGet("/api/health", () => Results.Ok(new { version = 3, mediaPreviews = true, recordDeletion = true, multiPhone = true, device = Environment.MachineName, addresses = LocalAddresses().Where(IsPrivateOrMesh).OrderByDescending(IsMesh).Take(8).ToArray() }));
-        server.MapGet("/api/items", (HttpContext ctx) => Results.Ok(PeerStore(ctx).List()));
+        server.MapGet("/api/health", () => Results.Ok(new { version = 3, mediaPreviews = true, recordDeletion = true, multiPhone = true, recordEvents = true, groupChats = true, device = Environment.MachineName, addresses = LocalAddresses().Where(IsPrivateOrMesh).OrderByDescending(IsMesh).Take(8).ToArray() }));
+        server.MapGet("/api/events", async (HttpContext ctx) =>
+        {
+            if (!ctx.Request.Headers.ContainsKey("X-LinkBridge-Phone")) { ctx.Response.StatusCode = 400; return; }
+            await events.HandleAsync(ctx, PeerStore(ctx));
+        });
+        server.MapGet("/api/groups", (HttpContext ctx) => Results.Ok(Groups.ForPhone((string)ctx.Items["phone-id"]!).Select(g=>new {g.Id,g.Name,memberCount=g.Members.Length+1})));
+        server.MapGet("/api/items", (HttpContext ctx) => Results.Ok(PeerStore(ctx).List().Select(i=>ForPhone(i,ctx))));
         server.MapDelete("/api/items/{id}", IResult (string id, HttpContext ctx) =>
         {
+            if(IsGroup(ctx) && PeerStore(ctx).Find(id)?.SenderId!=(string?)ctx.Items["phone-id"])return Results.StatusCode(403);
             try { return Results.Ok(new { deleted = PeerStore(ctx).DeleteRecord(id) }); }
             catch (ArgumentException e) { return Results.BadRequest(e.Message); }
             catch (InvalidOperationException e) { return Results.Conflict(e.Message); }
         });
         server.MapDelete("/api/items", IResult (HttpContext ctx) =>
         {
+            if(IsGroup(ctx))return Results.StatusCode(403);
             try { return Results.Ok(new { deleted = PeerStore(ctx).ClearRecords() }); }
             catch (InvalidOperationException e) { return Results.Conflict(e.Message); }
         });
@@ -126,7 +149,8 @@ public sealed class LinkService : IAsyncDisposable
             {
                 if (context.Request.ContentLength is null or > 262144) return Results.BadRequest("Invalid text body size");
                 using var reader = new StreamReader(context.Request.Body, Encoding.UTF8);
-                return Results.Ok(PeerStore(context).AddText(await reader.ReadToEndAsync(context.RequestAborted), "phone"));
+                var sender=GroupSender(context);
+                return Results.Ok(ForPhone(PeerStore(context).AddText(await reader.ReadToEndAsync(context.RequestAborted), "phone",sender,sender==null?null:Phones.Name(sender)),context));
             } catch (ArgumentException e) { return Results.BadRequest(e.Message); }
         });
         server.MapPost("/api/files", async (HttpContext context) =>
@@ -138,14 +162,15 @@ public sealed class LinkService : IAsyncDisposable
                 if (!size.HasValue || size.Value > TransferStore.MaxFileBytes || hash.Length != 64 || !hash.All(Uri.IsHexDigit))
                     return Results.BadRequest("Missing or invalid length/hash");
                 var item = await PeerStore(context).AddFileAsync(context.Request.Query["name"].ToString(), context.Request.Body,
-                    "phone", size, hash, context.RequestAborted);
-                return Results.Ok(item);
+                    "phone", size, hash, context.RequestAborted,GroupSender(context),GroupSender(context) is { } sender?Phones.Name(sender):null);
+                return Results.Ok(ForPhone(item,context));
             } catch (ArgumentException e) { return Results.BadRequest(e.Message); }
         });
         server.MapPost("/api/items/{id}/preview", async (string id, HttpContext ctx) =>
         {
             try
             {
+                if(IsGroup(ctx) && PeerStore(ctx).Find(id)?.SenderId!=(string?)ctx.Items["phone-id"])return Results.StatusCode(403);
                 var length = ctx.Request.ContentLength;
                 if (!length.HasValue || length < 8 || length > TransferStore.MaxPreviewBytes)
                     return Results.BadRequest("Invalid thumbnail size");
@@ -169,10 +194,11 @@ public sealed class LinkService : IAsyncDisposable
         {
             var store=PeerStore(ctx);
             var item = store.Find(id);
-            if(item is null || item.Kind != "file" || item.Direction != "pc" ||
+            if(item is null || item.Kind != "file" || (!IsGroup(ctx)&&item.Direction != "pc") ||
                !string.Equals(item.Sha256,ctx.Request.Headers["X-File-Sha256"].ToString(),StringComparison.OrdinalIgnoreCase))
                 return Results.BadRequest("Invalid receipt");
-            store.Report(id,"手机已接收",item.Size,item.Size,false);
+            if(ctx.Items["group"] is GroupDirectory.Group group)Groups.ReportDownload(group.Id,item,(string)ctx.Items["phone-id"]!,item.Size,false,true);
+            else store.Report(id,"手机已接收",item.Size,item.Size,false);
             return Results.Ok(new { received = true });
         });
         server.MapGet("/api/files/{id}", async (string id, HttpContext ctx) =>
@@ -180,17 +206,23 @@ public sealed class LinkService : IAsyncDisposable
             var store=PeerStore(ctx);
             var item = store.Find(id);
             if (item is null || item.Kind != "file" || !File.Exists(store.FilePath(item))) {ctx.Response.StatusCode=404;return;}
-            var track = item.Direction=="pc" && !ctx.Request.Headers.ContainsKey("Range");
+            var group=ctx.Items["group"] as GroupDirectory.Group;
+            var member=(string)ctx.Items["phone-id"]!;
+            var track = (group!=null?item.SenderId!=member:item.Direction=="pc") && !ctx.Request.Headers.ContainsKey("Range");
             if (!track)
             {
                 await Results.File(store.FilePath(item), "application/octet-stream", item.Name, enableRangeProcessing: true).ExecuteAsync(ctx);
                 return;
             }
-            store.Report(id,"发送中",0,item.Size,true);
+            void Report(string label,long bytes,bool active,bool failed=false){
+                if(group!=null)Groups.ReportDownload(group.Id,item,member,bytes,active);
+                else store.Report(id,label,bytes,item.Size,active,failed);
+            }
+            Report("发送中",0,true);
             await using var file = new FileStream(store.FilePath(item),FileMode.Open,FileAccess.Read,FileShare.Read,65536,true);
             await using var stream = new ProgressReadStream(file,
-                count => store.Report(id,"发送中",count,item.Size,true),
-                ok => store.Report(id,ok ? "已传出 · 等待校验确认" : "连接中断 · 等待重试",ok ? item.Size : 0,item.Size,false,!ok));
+                count => Report("发送中",count,true),
+                ok => Report(ok ? "已传出 · 等待校验确认" : "连接中断 · 等待重试",ok ? item.Size : 0,false,!ok));
             try
             {
                 await Results.File(stream,"application/octet-stream",item.Name,enableRangeProcessing:true).ExecuteAsync(ctx);

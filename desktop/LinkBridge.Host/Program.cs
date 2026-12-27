@@ -1,6 +1,7 @@
 using LinkBridge.Core;
 Console.InputEncoding = System.Text.Encoding.UTF8;
 Console.OutputEncoding = System.Text.Encoding.UTF8;
+if(args is ["--test-group-events"]){await GroupEventTest.RunAsync();return;}
 if(args is ["--test-multi-phone"]){await MultiPhoneTest.RunAsync();return;}
 if (args.Length == 2 && args[0] == "--test-updates")
 {
@@ -117,6 +118,12 @@ string path = args.Length > 0 ? args[0] : Path.Combine(Environment.GetFolderPath
 int port = args.Length > 1 ? int.Parse(args[1]) : 17443;
 await using var service = new LinkService(path, port);
 await service.StartAsync();
+if(Environment.GetEnvironmentVariable("LINKBRIDGE_TEST_GROUP_FIXTURE")=="1"){
+    string a=new('a',64),b=new('b',64);
+    using(service.Phones.Begin(a,"android",true,out _)){}
+    using(service.Phones.Begin(b,"ios",true,out _)){}
+    service.Groups.Save(null,"测试群",[PhoneDirectory.DeviceId(a),PhoneDirectory.DeviceId(b)]);
+}
 if (args.Length > 2 && Uri.TryCreate(args[2], UriKind.Absolute, out var relayEndpoint))
 {
     var enrollmentCode = Environment.GetEnvironmentVariable("LINKBRIDGE_TEST_ENROLLMENT");

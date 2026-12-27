@@ -10,7 +10,7 @@ with tempfile.TemporaryDirectory() as d:
     with socket.socket() as s:
         s.bind(("127.0.0.1",0));port=s.getsockname()[1]
     source=d/"pc.bin";source.write_bytes(bytes(i%251 for i in range(1024*1024)))
-    p=subprocess.Popen(["dotnet",str(root/"desktop/LinkBridge.Host/bin/Release/net10.0/LinkBridge.Host.dll"),str(d/"store"),str(port),os.environ["LINKBRIDGE_RELAY_TEST_ORIGIN"]],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,encoding="utf8")
+    p=subprocess.Popen(["dotnet",str(root/"desktop/LinkBridge.Host/bin/Release/net10.0/LinkBridge.Host.dll"),str(d/"store"),str(port),os.environ["LINKBRIDGE_RELAY_TEST_ORIGIN"]],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,encoding="utf8",env=dict(os.environ,LINKBRIDGE_TEST_GROUP_FIXTURE="1"))
     room=None
     try:
         line=p.stdout.readline().strip()
@@ -22,7 +22,7 @@ with tempfile.TemporaryDirectory() as d:
             if len(list((d/"store/Transfers").glob("*.json"))) >= 2: break
             time.sleep(.1)
         env=dict(os.environ,LINKBRIDGE_RELAY_TEST_PAIRING=line)
-        subprocess.run(["flutter","test","--no-pub","test/relay_live_test.dart"],cwd=root/"mobile",env=env,check=True,timeout=150)
+        subprocess.run(["flutter","test","--no-pub","test/relay_live_test.dart"],cwd=root/"mobile",env=env,check=True,timeout=200)
     finally:
         if p.poll() is None:
             p.stdin.write("/quit\n");p.stdin.flush()

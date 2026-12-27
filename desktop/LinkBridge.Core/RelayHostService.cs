@@ -16,6 +16,8 @@ public sealed class RelayHostService : IAsyncDisposable
     private readonly int localPort;
     private readonly CancellationTokenSource stop = new();
     private readonly Task[] slots;
+    // Six paired streams, but never more than three unpaired sockets.
+    private readonly SemaphoreSlim waitingSlots = new(3);
     private int online;
     public bool Online => Volatile.Read(ref online) > 0;
 
@@ -58,7 +60,7 @@ public sealed class RelayHostService : IAsyncDisposable
     {
         endpoint = ConnectionUri(baseUri, room, "host");
         this.localPort = localPort;
-        slots = Enumerable.Range(0, 3).Select(_ => RunSlotAsync()).ToArray();
+        slots = Enumerable.Range(0, 6).Select(_ => RunSlotAsync()).ToArray();
     }
 
     private async Task RunSlotAsync()
@@ -66,9 +68,10 @@ public sealed class RelayHostService : IAsyncDisposable
         var delay = TimeSpan.FromSeconds(1);
         while (!stop.IsCancellationRequested)
         {
-            bool connected = false;
+            bool connected = false, waiting = false;
             try
             {
+                await waitingSlots.WaitAsync(stop.Token); waiting = true;
                 using var socket = new ClientWebSocket();
                 socket.Options.KeepAliveInterval = TimeSpan.FromSeconds(20);
                 using (var connect = CancellationTokenSource.CreateLinkedTokenSource(stop.Token))
@@ -87,6 +90,7 @@ public sealed class RelayHostService : IAsyncDisposable
                     var message = Encoding.ASCII.GetString(buffer, 0, result.Count);
                     if (message == "waiting" || message == "pong") continue;
                     if (message != "ready") throw new IOException("Relay protocol mismatch");
+                    waitingSlots.Release(); waiting = false;
                     // The only possible destination is our own local TLS listener.
                     using var peer = new TcpClient(AddressFamily.InterNetwork);
                     using (var connect = CancellationTokenSource.CreateLinkedTokenSource(stop.Token))
@@ -101,7 +105,7 @@ public sealed class RelayHostService : IAsyncDisposable
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
             catch (Exception) { /* Do not log the room capability or user bytes. Retry with backoff. */ }
-            finally { if (connected) Interlocked.Decrement(ref online); }
+            finally { if (waiting) waitingSlots.Release(); if (connected) Interlocked.Decrement(ref online); }
             try { await Task.Delay(delay, stop.Token); }
             catch (OperationCanceledException) { break; }
             delay = TimeSpan.FromSeconds(Math.Min(30, delay.TotalSeconds * 2));
@@ -186,6 +190,8 @@ public sealed class RelayHostService : IAsyncDisposable
         await stop.CancelAsync();
         try { await Task.WhenAll(slots).WaitAsync(TimeSpan.FromSeconds(5)); }
         catch { }
+        // All slots are normally stopped by cancellation; do not dispose the semaphore
+        // while a delayed slot might still release it.
         stop.Dispose();
     }
 }

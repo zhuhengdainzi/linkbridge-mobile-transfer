@@ -49,3 +49,7 @@ print('PASS: file context menu opens file location.')
 assert any(x.get('{http://schemas.microsoft.com/winfx/2006/xaml}Name')=='Phones' for x in tree.findall('.//w:ListBox',ns))
 assert all(any(b.get('Click')==handler for b in tree.findall('.//w:Button',ns)) for handler in ['RenamePhone','SendGroup'])
 print('PASS: independent phone selector, nicknames and explicit group send entry.')
+
+assert all(any(b.get('Click')==handler for b in tree.findall('.//w:Button',ns)) for handler in ['CreateGroup','ManageGroup','CategorizePhone'])
+assert tree.findall('.//w:ListBox.GroupStyle',ns)
+print('PASS: grouped avatar contact list and persistent group management controls.')

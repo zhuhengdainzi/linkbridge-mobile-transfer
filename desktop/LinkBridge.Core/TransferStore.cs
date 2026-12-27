@@ -3,7 +3,7 @@ using System.Text.Json;
 
 namespace LinkBridge.Core;
 public sealed record TransferItem(string Id, string Kind, string Direction, string Text, string Name,
-    long Size, string Sha256, DateTimeOffset Time, string? PreviewSha256 = null, int? DurationSeconds = null);
+    long Size, string Sha256, DateTimeOffset Time, string? PreviewSha256 = null, int? DurationSeconds = null, string? SenderId = null, string? SenderName = null);
 public sealed class TransferStore
 {
     public const int MaxPreviewBytes = 512 * 1024;
@@ -15,6 +15,8 @@ public sealed class TransferStore
     private readonly Dictionary<string, TransferItem> pending = new();
     private readonly Dictionary<string, TransferProgress> progress = new();
     public event Action? Changed;
+    public event Action? RecordsChanged;
+    internal void NotifyRecordsChanged()=>RecordsChanged?.Invoke();
     public string DirectoryPath => root;
     public TransferStore(string path)
     {
@@ -112,7 +114,7 @@ public sealed class TransferStore
                 if (File.Exists(metadata + ".tmp")) File.Delete(metadata + ".tmp");
             }
         }
-        Changed?.Invoke();
+        RecordsChanged?.Invoke(); Changed?.Invoke();
         return updated;
     }
     private bool ActiveLocked(string id) => pending.ContainsKey(id) ||
@@ -138,7 +140,7 @@ public sealed class TransferStore
             var item = items.FirstOrDefault(x => x.Id == id);
             if (item is not null) { RemoveLocked(item); removed = true; }
         }
-        if (removed) Changed?.Invoke();
+        if (removed) { RecordsChanged?.Invoke(); Changed?.Invoke(); }
         return removed;
     }
 
@@ -154,7 +156,7 @@ public sealed class TransferStore
                 foreach (var item in items.ToArray()) { RemoveLocked(item); removed++; }
             }
         }
-        finally { if (removed > 0) Changed?.Invoke(); }
+        finally { if (removed > 0) { RecordsChanged?.Invoke(); Changed?.Invoke(); } }
         return removed;
     }
 
@@ -166,15 +168,15 @@ public sealed class TransferStore
             File.Move(final + ".tmp", final);
             items.Add(item); pending.Remove(item.Id);
         }
-        Changed?.Invoke(); return item;
+        RecordsChanged?.Invoke(); Changed?.Invoke(); return item;
     }
-    public TransferItem AddText(string text, string direction)
+    public TransferItem AddText(string text, string direction, string? senderId=null, string? senderName=null)
     {
         if (string.IsNullOrWhiteSpace(text) || text.Length > 65536) throw new ArgumentException("Text must be 1–65536 characters");
-        return Save(new(Guid.NewGuid().ToString("N"), "text", direction, text, "", 0, "", DateTimeOffset.UtcNow));
+        return Save(new(Guid.NewGuid().ToString("N"), "text", direction, text, "", 0, "", DateTimeOffset.UtcNow, SenderId:senderId, SenderName:senderName));
     }
     public async Task<TransferItem> AddFileAsync(string name, Stream input, string direction,
-        long? expectedSize, string? expectedHash, CancellationToken cancellation)
+        long? expectedSize, string? expectedHash, CancellationToken cancellation, string? senderId=null, string? senderName=null)
     {
         if (expectedSize is < 0 or > MaxFileBytes) throw new ArgumentException("File too large");
         name = Path.GetFileName(name.Replace('\\','/'));
@@ -182,7 +184,7 @@ public sealed class TransferStore
         var id = Guid.NewGuid().ToString("N"); var temp = Path.Combine(root, id + ".part"); var final = Path.Combine(root, id + ".bin");
         long size = 0; string hash;
         var started = DateTimeOffset.UtcNow;
-        lock (gate) pending[id] = new(id, "file", direction, "", name, expectedSize ?? 0, "", started);
+        lock (gate) pending[id] = new(id, "file", direction, "", name, expectedSize ?? 0, "", started, SenderId:senderId, SenderName:senderName);
         Report(id, direction == "pc" ? "准备文件" : "接收中", 0, expectedSize ?? 0, true);
         try
         {
@@ -204,7 +206,7 @@ public sealed class TransferStore
             if (expectedHash is not null && !string.Equals(hash, expectedHash, StringComparison.OrdinalIgnoreCase)) throw new ArgumentException("SHA256 mismatch");
             File.Move(temp, final);
             try {
-                var item=Save(new(id, "file", direction, "", name, size, hash, started));
+                var item=Save(new(id, "file", direction, "", name, size, hash, started, SenderId:senderId, SenderName:senderName));
                 Report(id, direction == "pc" ? "等待手机接收" : "已接收", direction == "pc" ? 0 : size, size, false);
                 return item;
             }

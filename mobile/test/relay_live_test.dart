@@ -49,7 +49,47 @@ void main() {
       ConnectionRouter.connect(unreachable,relayOrigin:Uri.parse(relay),phoneCredential:List.filled(64,'a').join()),
       ConnectionRouter.connect(unreachable,relayOrigin:Uri.parse(relay),phoneCredential:List.filled(64,'b').join()),
     ]);
+    final groupDir=await Directory.systemTemp.createTemp('lb-group-relay');
+    final outsider=await ConnectionRouter.connect(unreachable,relayOrigin:Uri.parse(relay),phoneCredential:List.filled(64,'c').join());
     try{
+      int eventA=0,eventB=0,eventC=0;
+      phones[0].service.startEvents(()=>eventA++);
+      phones[1].service.startEvents(()=>eventB++);
+      outsider.service.startEvents(()=>eventC++);
+      Future<void> until(bool Function() predicate) async {
+        for(var i=0;i<100&&!predicate();i++)await Future<void>.delayed(const Duration(milliseconds:150));
+        expect(predicate(),isTrue);
+      }
+      await until(()=>eventA>0&&eventB>0&&eventC>0);
+      expect(phones.every((p)=>p.service.eventsHealthy),isTrue);
+      final groups=await phones[0].service.groups();
+      expect(groups.single.name,'测试群');
+      expect((await outsider.service.groups()),isEmpty);
+      final group=groups.single.id;
+      final oldA=eventA,oldB=eventB,oldC=eventC;
+      phones[0].service.groupId=group;
+      phones[1].service.groupId=group;
+      await phones[0].service.sendText('shared group');
+      await until(()=>eventA>oldA&&eventB>oldB);
+      expect(eventC,oldC);
+      final groupItems=await phones[1].service.items();
+      expect(groupItems.single.text,'shared group');
+      expect(groupItems.single.direction,'pc');
+      expect(groupItems.single.senderName,isNotEmpty);
+      outsider.service.groupId=group;
+      await expectLater(outsider.service.items(),throwsA(isA<HttpException>()));
+      outsider.service.groupId=null;
+      final bytes=List<int>.generate(1024*1024,(i)=>i%251);
+      final source=await File('${groupDir.path}/shared.bin').writeAsBytes(bytes);
+      final groupFile=await phones[1].service.sendFile(source,'shared.bin',(_,__){});
+      final fromA=(await phones[0].service.items()).singleWhere((i)=>i.id==groupFile.id);
+      expect(await (await phones[0].service.receiveFile(fromA,(_,__){},baseDirectory:groupDir)).readAsBytes(),bytes);
+      phones[0].service.groupId=null;
+      phones[1].service.groupId=null;
+      expect(await phones[0].service.items(),isEmpty);
+      expect(await phones[1].service.items(),isEmpty);
+      // Once three event channels are open, independent HTTP transfers still
+      // acquire a relay slot and do not deadlock.
       await Future.wait([phones[0].service.sendText('phone-A-only'),phones[1].service.sendText('phone-B-only')]);
       final data=await Future.wait(phones.map((p)=>p.service.items()));
       expect(data[0].map((x)=>x.text),['phone-A-only']);
@@ -58,11 +98,11 @@ void main() {
       expect((await phones[0].service.items()).single.text,'phone-A-only');
       await phones[1].service.clearRecords();
       expect((await phones[0].service.items()).single.text,'phone-A-only');
-    }finally{for(final phone in phones){phone.service.close();}}
+    }finally{for(final phone in phones){phone.service.close();} outsider.service.close();await groupDir.delete(recursive:true);}
     // Same pairing must reconnect after balance/transport interruption.
     final again = await ConnectionRouter.connect(unreachable, relayOrigin:Uri.parse(relay));
     try { expect(again.service.isRelayed,isTrue); expect(await again.service.health(),peer.name); }
     finally { again.service.close(); }
   }, skip: encoded == null || relay == null ? 'Requires real relay fixture' : false,
-    timeout: const Timeout(Duration(minutes:2)));
+    timeout: const Timeout(Duration(minutes:3)));
 }

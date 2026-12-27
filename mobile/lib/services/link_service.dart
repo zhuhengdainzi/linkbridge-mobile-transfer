@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -7,36 +8,69 @@ import 'transfer_item.dart';
 export 'transfer_item.dart';
 import 'pairing.dart';
 import 'relay_tunnel.dart';
+import 'record_events.dart';
+
+class GroupInfo {
+  final String id, name;
+  final int memberCount;
+  GroupInfo.fromJson(Map<String,dynamic> j):id=j["id"] as String,name=j["name"] as String,memberCount=j["memberCount"] as int;
+}
 
 typedef Progress = void Function(int transferred, int total);
 
 class LinkService {
   static const maxBytes = 512 * 1024 * 1024;
   final Pairing pairing;
-  final HttpClient _client = HttpClient(context: SecurityContext(withTrustedRoots: false));
+  late final HttpClient _client;
+  RecordEvents? _events;
+  bool _supportsEvents = false;
+  bool _supportsGroups = false;
+  String? groupId;
+  static String conversationKey(String pin,String? group)=>group==null?pin:sha256.convert(utf8.encode("$pin:$group")).toString();
+  bool _closed = false;
+  DateTime _nextEventAttempt = DateTime.fromMillisecondsSinceEpoch(0);
+  bool get eventsHealthy => _events?.healthy == true;
   final RelayTunnel? relay;
   final String? phoneCredential;
   bool get isRelayed => relay != null;
   LinkService(this.pairing, {this.relay,this.phoneCredential}) {
-    _client.findProxy = (_) => 'DIRECT';
-    _client.connectionTimeout = const Duration(seconds: 8);
-    _client.idleTimeout = const Duration(seconds: 15);
-    _client.badCertificateCallback = (cert, host, port) =>
+    _client = _newClient();
+  }
+  HttpClient _newClient() {
+    final client = HttpClient(context: SecurityContext(withTrustedRoots: false));
+    client.findProxy = (_) => 'DIRECT';
+    client.connectionTimeout = const Duration(seconds: 8);
+    client.idleTimeout = const Duration(seconds: 15);
+    client.badCertificateCallback = (cert, host, port) =>
         host == pairing.uri.host &&
         port == pairing.uri.port &&
         sha256.convert(cert.der).toString() == pairing.pin &&
         DateTime.now().isAfter(cert.startValidity) &&
         DateTime.now().isBefore(cert.endValidity);
+    return client;
   }
-  void close() { _client.close(force: true); relay?.close(); }
+  void startEvents(void Function() invalidate) {
+    if (_closed || !_supportsEvents || phoneCredential == null ||
+      (_events != null && !_events!.finished) || DateTime.now().isBefore(_nextEventAttempt)) return;
+    _nextEventAttempt = DateTime.now().add(const Duration(seconds: 30));
+    final events = RecordEvents(_newClient(), pairing.uri.replace(scheme: 'wss', path: '/api/events'),
+      {'Authorization': 'Bearer ${pairing.key}', 'X-LinkBridge-Phone': phoneCredential!, 'X-LinkBridge-Platform': Platform.operatingSystem}, invalidate);
+    _events = events;
+    unawaited(events.run());
+  }
+  void stopEvents() { _events?.stop(); _events = null; _nextEventAttempt = DateTime.fromMillisecondsSinceEpoch(0); }
+  void close() { _closed = true; stopEvents(); _client.close(force: true); relay?.close(); }
 
   Future<HttpClientRequest> _request(String method, String route,
       {Map<String, String>? query}) async {
     final uri = pairing.uri.replace(path: route, queryParameters: query);
     final request = await _client.openUrl(method, uri).timeout(const Duration(seconds: 12));
     request.followRedirects = false;
+    // Idle HTTPS keep-alive streams must not consume scarce remote relay slots.
+    if (isRelayed) request.persistentConnection = false;
     request.headers.set('Authorization', 'Bearer ${pairing.key}');
     if(phoneCredential!=null){request.headers.set('X-LinkBridge-Phone',phoneCredential!);request.headers.set('X-LinkBridge-Platform',Platform.operatingSystem);}
+    if(groupId!=null && route!="/api/health" && route!="/api/groups")request.headers.set("X-LinkBridge-Group",groupId!);
     return request;
   }
 
@@ -52,11 +86,19 @@ class LinkService {
 
   Future<({String device, List<String> addresses})> healthDetails() async {
     final data = await _json(await _request('GET', '/api/health')) as Map<String, dynamic>;
+    _supportsEvents = data['recordEvents'] == true;
+    _supportsGroups = data['groupChats'] == true;
     final addresses = data['addresses'];
     return (device: data['device'] as String, addresses: addresses is List ? addresses.whereType<String>().toList() : <String>[]);
   }
 
   Future<String> health() async => (await healthDetails()).device;
+
+  Future<List<GroupInfo>> groups() async {
+    if(!_supportsGroups || phoneCredential==null)return [];
+    final data=await _json(await _request("GET","/api/groups")) as List;
+    return data.map((x)=>GroupInfo.fromJson(Map<String,dynamic>.from(x as Map))).toList();
+  }
 
   Future<List<TransferItem>> items() async {
     final data = await _json(await _request('GET', '/api/items')) as List;
@@ -143,7 +185,7 @@ class LinkService {
   }
 
   Future<File> receiveFile(TransferItem item, Progress progress, {Directory? baseDirectory}) async {
-    final store = LocalAttachmentStore(pairing.pin,baseDirectory:baseDirectory);
+    final store = LocalAttachmentStore(conversationKey(pairing.pin,groupId),baseDirectory:baseDirectory);
     final target = await store.target(item);
     final cached = await store.findVerified(item);
     if (cached != null) {

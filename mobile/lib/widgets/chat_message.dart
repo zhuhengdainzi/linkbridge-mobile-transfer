@@ -72,7 +72,7 @@ class ChatMessage extends StatelessWidget {
       ]);
       content=ConstrainedBox(constraints:BoxConstraints(maxWidth:w*.65),child:content);
     }
-    final bubble=GestureDetector(onLongPress:onMenu,onTap:text?null:onOpen,child:content);
+    final bubble=GestureDetector(onLongPress:onMenu,onTap:text?null:onOpen,child:item.senderName!=null&&!outgoing?Column(crossAxisAlignment:CrossAxisAlignment.start,mainAxisSize:MainAxisSize.min,children:[Text(item.senderName!,style:const TextStyle(fontSize:11,color:Color(0xFF64748B))),const SizedBox(height:3),content]):content);
     return Padding(padding:const EdgeInsets.symmetric(vertical:7),child:Row(
       mainAxisAlignment:outgoing?MainAxisAlignment.end:MainAxisAlignment.start,crossAxisAlignment:CrossAxisAlignment.start,
       children:outgoing?[if(favorite) const Icon(Icons.star,color:Colors.orange,size:16),Flexible(child:bubble),const SizedBox(width:9),avatar]:

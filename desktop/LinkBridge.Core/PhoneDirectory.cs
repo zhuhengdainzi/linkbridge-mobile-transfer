@@ -18,11 +18,12 @@ public sealed class PhoneDirectory
     private sealed class Entry(string id, string name, TransferStore store)
     {
         public string Id = id, Name = name;
+        public string Category = "未分组";
         public TransferStore Store = store;
         public DateTimeOffset Seen;
         public int Active;
     }
-    public sealed record Phone(string Id, string Name, bool Online, DateTimeOffset LastSeen, TransferStore Store)
+    public sealed record Phone(string Id, string Name, bool Online, DateTimeOffset LastSeen, TransferStore Store, string Category="未分组")
     {
         public string Display => Name + (Online ? " · 在线" : " · 离线");
     }
@@ -36,7 +37,8 @@ public sealed class PhoneDirectory
             var id=Path.GetFileName(dir);
             if(id.Length!=64||!id.All(Uri.IsHexDigit))continue;
             var name=File.Exists(Path.Combine(dir,"name.txt"))?File.ReadAllText(Path.Combine(dir,"name.txt")):"手机 "+id[..6];
-            Add(id,name,new TransferStore(Path.Combine(dir,"Transfers")));
+            var entry=Add(id,name,new TransferStore(Path.Combine(dir,"Transfers")));
+            if(File.Exists(Path.Combine(dir,"category.txt")))entry.Category=File.ReadAllText(Path.Combine(dir,"category.txt"));
         }
     }
     private Entry Add(string id,string name,TransferStore store)
@@ -49,10 +51,19 @@ public sealed class PhoneDirectory
     public Phone[] List()
     {
         lock(gate) return entries.Values.Where(e=>e.Id!=LegacyId||e.Seen!=default||e.Store.List().Length>0)
-            .Select(e=>new Phone(e.Id,e.Name,e.Active>0||clock()-e.Seen<=OfflineAfter,e.Seen,e.Store))
+            .Select(e=>new Phone(e.Id,e.Name,e.Active>0||clock()-e.Seen<=OfflineAfter,e.Seen,e.Store,e.Category))
             .OrderBy(e=>e.Id==LegacyId).ThenBy(e=>e.Name).ThenBy(e=>e.Id).ToArray();
     }
     public TransferStore? Find(string id){lock(gate)return entries.GetValueOrDefault(id)?.Store;}
+    public string Name(string id){lock(gate)return entries.GetValueOrDefault(id)?.Name??"手机";}
+    public void Categorize(string id,string category)
+    {
+        category=category.Trim();if(category.Length==0)category="未分组";
+        if(id==LegacyId||category.Length>40||category.Any(char.IsControl))throw new ArgumentException("分组名称须为 1–40 个字符");
+        lock(gate){var entry=entries.GetValueOrDefault(id)??throw new ArgumentException("手机不存在");
+        var file=Path.Combine(root,id,"category.txt");File.WriteAllText(file+".tmp",category);File.Move(file+".tmp",file,true);entry.Category=category;}
+        Changed?.Invoke();
+    }
     public void Rename(string id,string name)
     {
         name=name.Trim();

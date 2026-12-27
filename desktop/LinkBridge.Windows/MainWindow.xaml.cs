@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Collections.ObjectModel;
 using System.Windows.Controls;
+using System.Windows.Data;
 using System.Windows.Media;
 using System.IO;
 using System.Text;
@@ -18,10 +19,10 @@ public partial class MainWindow : Window
     private bool closed, closing, ready, starting, checkingUpdate;
     private string? pendingUpdate;
     private string? phoneId;
-    private bool syncingPhones;
+    private bool syncingPhones,hasShownPhone;
     private string phoneSignature="";
     private readonly Dictionary<string,string> drafts=new();
-    private TransferStore? CurrentStore=>phoneId is null?null:service?.Phones.Find(phoneId);
+    private TransferStore? CurrentStore=>phoneId is null?null:phoneId.StartsWith("group:")?service?.Groups.Find(phoneId[6..])?.Store:service?.Phones.Find(phoneId);
     private TransferStore RequireStore()=>CurrentStore??throw new InvalidOperationException("请先选择一台手机（扫码连接后显示）");
     private string startupError = "";
     private readonly ObservableCollection<Row> rows = new();
@@ -64,6 +65,7 @@ public partial class MainWindow : Window
                 try { if (service.RelayActivated) service.EnableRelay(relayEndpoint); } catch { /* LAN remains available. */ }
             }
             service.Phones.Changed += () => Dispatcher.InvokeAsync(()=>{RefreshPhones();RefreshHistory();});
+            service.Groups.Changed += () => Dispatcher.InvokeAsync(()=>{RefreshPhones();RefreshHistory();});
             ready = true;
             RetryButton.Visibility = Visibility.Collapsed;
             StatusText.Text = $"连接服务正常 · HTTPS {service.Port}";
@@ -179,34 +181,94 @@ public partial class MainWindow : Window
         buttons.Children.Add(copy); buttons.Children.Add(browser); buttons.Children.Add(close);
         panel.Children.Add(buttons); dialog.Content = panel; dialog.ShowDialog();
     }
+    public sealed record ChatEntry(string Id,string Name,string Category,string Detail,bool Online,bool IsGroup)
+    {
+        public string Avatar=>IsGroup?"群":Name.Length==0?"手":Name[..1];
+        public string AvatarColor=>IsGroup?"#438C74":"#5687B5";
+        public string StatusColor=>Online?"#26AD72":"#9AA3AE";
+        public string Display=>Name+" · "+(IsGroup?Detail.Split(" · ")[0]:Online?"在线":"离线");
+    }
+    private void SelectContextChat(object sender,System.Windows.Input.MouseButtonEventArgs e)
+    {
+        if(e.OriginalSource is DependencyObject element&&ItemsControl.ContainerFromElement(Phones,element) is ListBoxItem item)item.IsSelected=true;
+    }
+    private void SearchChatsChanged(object sender,TextChangedEventArgs e){phoneSignature="";RefreshPhones();}
     private void RefreshPhones()
     {
         if(service is null||closing)return;
-        var devices=service.Phones.List();
-        var signature=string.Join("|",devices.Select(p=>$"{p.Id}:{p.Online}:{p.Name}"));
+        var phones=service.Phones.List();
+        string Summary(TransferStore store,string status){
+            var item=store.List().FirstOrDefault();
+            return status+(item==null?"":" · "+(item.Kind=="file"?"[文件] "+item.Name:item.Text.Replace("\r"," ").Replace("\n"," ")));
+        }
+        var devices=phones.Select(p=>new ChatEntry(p.Id,p.Name,p.Category,Summary(p.Store,p.Online?"在线":"离线"),p.Online,false))
+          .Concat(service.Groups.List().Select(g=>new ChatEntry("group:"+g.Id,g.Name,"群聊",Summary(g.Store,$"{g.Members.Length+1} 人"),phones.Any(p=>g.Members.Contains(p.Id)&&p.Online),true))).ToArray();
+        var search=SearchChats.Text.Trim();
+        var visible=devices.Where(p=>p.Name.Contains(search,StringComparison.CurrentCultureIgnoreCase)).OrderBy(p=>p.Category).ThenBy(p=>p.Name).ToArray();
+        var signature=search+"|"+string.Join("|",visible.Select(p=>$"{p.Id}:{p.Online}:{p.Name}:{p.Category}:{p.Detail}"));
         if(signature==phoneSignature)return;
         phoneSignature=signature;
         syncingPhones=true;
         try{
-            Phones.ItemsSource=devices;
-            Phones.SelectedItem=devices.FirstOrDefault(p=>p.Id==phoneId);
+            var view=new ListCollectionView(visible);
+            view.GroupDescriptions.Add(new PropertyGroupDescription(nameof(ChatEntry.Category)));
+            Phones.ItemsSource=view;
+            Phones.SelectedItem=visible.FirstOrDefault(p=>p.Id==phoneId);
         }finally{syncingPhones=false;}
         if(phoneId is not null&&!devices.Any(p=>p.Id==phoneId)){
             drafts[phoneId]=MessageInput.Text;phoneId=null;MessageInput.Clear();rows.Clear();
         }
-        if(phoneId is null && devices.Length==1 && devices[0].Id!=PhoneDirectory.LegacyId)Phones.SelectedIndex=0;
-        ChatTitle.Text=devices.FirstOrDefault(p=>p.Id==phoneId)?.Display??"请选择手机会话";
+        if(!hasShownPhone&&phones.Any(p=>p.Id!=PhoneDirectory.LegacyId)){hasShownPhone=true;PairingSection.IsExpanded=false;}
+        if(phoneId is null&&visible.Length==1&&visible[0].Id!=PhoneDirectory.LegacyId)Phones.SelectedIndex=0;
+        ChatTitle.Text=devices.FirstOrDefault(p=>p.Id==phoneId)?.Display??"请选择会话";
     }
     private void PhoneChanged(object sender,SelectionChangedEventArgs e)
     {
-        if(syncingPhones||Phones.SelectedItem is not PhoneDirectory.Phone phone)return;
+        if(syncingPhones||Phones.SelectedItem is not ChatEntry phone)return;
         if(phoneId==phone.Id)return;
         if(phoneId is not null)drafts[phoneId]=MessageInput.Text;
         phoneId=phone.Id;
         MessageInput.Text=drafts.GetValueOrDefault(phone.Id,"");
         ChatTitle.Text=phone.Display;
-        rows.Clear();
-        RefreshHistory();
+        rows.Clear();RefreshHistory();
+    }
+    private void CategorizePhone(object sender,RoutedEventArgs e)
+    {
+        if(service is null||Phones.SelectedItem is not ChatEntry phone||phone.IsGroup||phone.Id==PhoneDirectory.LegacyId)return;
+        var values=PromptFields("设置分组（同名归入同一组）","分组名称（留空为未分组）");
+        if(values==null)return;
+        try{service.Phones.Categorize(phone.Id,values[0]);RefreshPhones();}catch(Exception error){StatusText.Text=error.Message;}
+    }
+    private void CreateGroup(object sender,RoutedEventArgs e)=>EditGroup(null);
+    private void ManageGroup(object sender,RoutedEventArgs e)
+    {
+        if(service is null||Phones.SelectedItem is not ChatEntry {IsGroup:true} entry)return;
+        EditGroup(service.Groups.Find(entry.Id[6..]));
+    }
+    private void EditGroup(GroupDirectory.Group? group)
+    {
+        if(service is null)return;
+        var devices=service.Phones.List().Where(p=>p.Id!=PhoneDirectory.LegacyId).ToArray();
+        if(devices.Length==0){MessageBox.Show(this,"请先扫码添加手机。");return;}
+        var dialog=new Window{Title=group==null?"创建群聊":"管理群聊",Owner=this,Width=400,Height=460,WindowStartupLocation=WindowStartupLocation.CenterOwner};
+        var panel=new DockPanel{Margin=new Thickness(15)};
+        var top=new StackPanel();DockPanel.SetDock(top,Dock.Top);panel.Children.Add(top);
+        top.Children.Add(new TextBlock{Text="群名称"});var name=new TextBox{Text=group?.Name??"",MaxLength=60,Padding=new Thickness(8),Margin=new Thickness(0,5,0,10)};top.Children.Add(name);
+        top.Children.Add(new TextBlock{Text="成员可共享群内全部历史和文件；移出后不能再从电脑下载。",TextWrapping=TextWrapping.Wrap,Foreground=Brushes.DarkSlateGray,Margin=new Thickness(0,0,0,10)});
+        var footer=new StackPanel();DockPanel.SetDock(footer,Dock.Bottom);panel.Children.Add(footer);
+        var save=new Button{Content="保存群聊",IsDefault=true,Margin=new Thickness(0,8,0,0)};footer.Children.Add(save);
+        var scroll=new ScrollViewer{VerticalScrollBarVisibility=ScrollBarVisibility.Auto};var members=new StackPanel();scroll.Content=members;panel.Children.Add(scroll);
+        var checks=devices.Select(p=>new CheckBox{Content=p.Display,Tag=p.Id,IsChecked=group?.Members.Contains(p.Id)==true,Margin=new Thickness(5,7,5,7)}).ToArray();
+        foreach(var check in checks)members.Children.Add(check);
+        save.Click+=(_,_)=>{
+            try{var result=service.Groups.Save(group?.Id,name.Text,checks.Where(c=>c.IsChecked==true).Select(c=>(string)c.Tag));
+                dialog.DialogResult=true;phoneSignature="";RefreshPhones();Phones.SelectedItem=Phones.Items.Cast<ChatEntry>().FirstOrDefault(c=>c.Id=="group:"+result.Id);}
+            catch(Exception ex){MessageBox.Show(dialog,ex.Message);}
+        };
+        if(group!=null){var remove=new Button{Content="解散群聊",Margin=new Thickness(0,8,0,0)};footer.Children.Add(remove);remove.Click+=(_,_)=>{
+            if(MessageBox.Show(dialog,"解散后所有手机不能再访问群聊。电脑文件保留。","解散群聊",MessageBoxButton.YesNo)==MessageBoxResult.Yes){service.Groups.Remove(group.Id);dialog.DialogResult=true;RefreshPhones();}
+        };}
+        dialog.Content=panel;dialog.ShowDialog();
     }
     private void RefreshHistory()
     {
@@ -346,7 +408,7 @@ public partial class MainWindow : Window
     }
     private void RenamePhone(object sender,RoutedEventArgs args)
     {
-        if(service is null||Phones.SelectedItem is not PhoneDirectory.Phone phone||phone.Id==PhoneDirectory.LegacyId)return;
+        if(service is null||Phones.SelectedItem is not ChatEntry phone||phone.IsGroup||phone.Id==PhoneDirectory.LegacyId)return;
         var dialog=new Window{Title="手机备注",Owner=this,Width=380,SizeToContent=SizeToContent.Height,WindowStartupLocation=WindowStartupLocation.CenterOwner};
         var panel=new StackPanel{Margin=new Thickness(16)};
         var input=new TextBox{Text=phone.Name,MaxLength=60,Padding=new Thickness(8)};
@@ -605,7 +667,7 @@ public partial class MainWindow : Window
         public bool IsVideo=>MediaKind=="video";
         public string Duration=>Item.DurationSeconds is int d?$"{d/60}:{d%60:00}":"";
         public string Time=>Item.Time.ToLocalTime().ToString("MM-dd HH:mm");
-        public string Direction=>IsOutgoing?"电脑":"手机";
+        public string Direction=>IsOutgoing?"电脑":Item.SenderName??"手机";
         public string Content=>IsFile?Item.Name:Item.Text;
         public string Size=>!IsFile?"":Item.Size<1024?$"{Item.Size} B":Item.Size<1048576?$"{Item.Size/1024.0:F1} KB":$"{Item.Size/1048576.0:F1} MB";
         public string Icon=>MediaKind switch{"audio"=>"♫","contact"=>"♙","location"=>"⬤","image"=>"▧","video"=>"▶",_=>"▤"};

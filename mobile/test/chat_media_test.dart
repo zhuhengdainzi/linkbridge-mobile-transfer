@@ -36,6 +36,20 @@ void main(){
     expect(find.byIcon(Icons.play_arrow_rounded),findsOneWidget);expect(find.text('2:06'),findsOneWidget);
     expect(t.takeException(),isNull);
   });
+  test('group history and attachment scopes are distinct from private and other groups',(){
+    final pin='a'*64;
+    final a=LinkService.conversationKey(pin,'1'*32),b=LinkService.conversationKey(pin,'2'*32);
+    expect(LinkService.conversationKey(pin,null),pin);
+    expect(a.length,64);expect(a,isNot(b));expect(a,isNot(pin));
+    expect(a,LinkService.conversationKey(pin,'1'*32));
+  });
+  testWidgets('incoming group message displays the original sender',(t)async{
+    final data=item('',kind:'text',text:'共享消息').toJson();
+    data['senderName']='手机甲';data['senderId']='a'*64;
+    await t.pumpWidget(MaterialApp(home:Scaffold(body:ChatMessage(item:TransferItem.fromJson(data),onOpen:(){},onMenu:(){}))));
+    expect(find.text('手机甲'),findsOneWidget);
+    expect(find.text('共享消息'),findsOneWidget);
+  });
   testWidgets('all attachment panel actions dispatch correct function',(t)async{
     ChatAction? selected;
     await t.pumpWidget(MaterialApp(home:Scaffold(body:AttachmentPanel(onAction:(a)=>selected=a))));
