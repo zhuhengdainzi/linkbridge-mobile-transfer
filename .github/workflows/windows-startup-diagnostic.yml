@@ -1,0 +1,49 @@
+name: Windows packaged launch diagnostic
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  actual-exe-startup:
+    runs-on: windows-2025
+    timeout-minutes: 8
+    steps:
+      - name: Download and verify published executables
+        shell: pwsh
+        run: |
+          $base = 'https://github.com/zhuhengdainzi/linkbridge-mobile-transfer/releases/download'
+          foreach ($v in @('0.4.0','0.4.1')) {
+            $name = "LinkBridge-Windows-x64-v$v.exe"
+            curl.exe -fL --retry 2 "$base/v$v-preview/$name" -o "$env:RUNNER_TEMP/$name"
+            if ($LASTEXITCODE -ne 0) { throw 'Download failed' }
+            $digest = (Get-FileHash "$env:RUNNER_TEMP/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
+            $expected = if ($v -eq '0.4.0') { '030c363ebf3b77f768d9b7bf0842ccfa0b1d613f78855ef91bd315ec8903a30c' } else { '09b9803505bfef0d7088c28b260602567d7a40e982148d73621caff764b72e8a' }
+            if ($digest -ne $expected) { throw "Hash mismatch $v" }
+          }
+      - name: Launch both released Windows apps on actual Windows
+        shell: pwsh
+        run: |
+          $results = @()
+          foreach ($v in @('0.4.0','0.4.1')) {
+            $start = Get-Date
+            $file = "$env:RUNNER_TEMP/LinkBridge-Windows-x64-v$v.exe"
+            $p = Start-Process -FilePath $file -PassThru
+            $window = $false
+            try {
+              for ($i=0; $i -lt 30; $i++) {
+                Start-Sleep -Seconds 1
+                $p.Refresh()
+                if ($p.HasExited) { break }
+                if ($p.MainWindowHandle -ne 0) { $window = $true; break }
+              }
+              $p.Refresh()
+              if ($p.HasExited) { Write-Host "VERSION $v exited $($p.ExitCode)" }
+              else { Write-Host "VERSION $v is alive; MainWindowHandle=$($p.MainWindowHandle); title=$($p.MainWindowTitle)" }
+              $results += [pscustomobject]@{Version=$v;Alive=(-not $p.HasExited);Window=$window;Title=$p.MainWindowTitle}
+              Get-WinEvent -FilterHashtable @{LogName='Application';StartTime=$start} -ErrorAction SilentlyContinue | Where-Object { $_.ProviderName -in @('.NET Runtime','Application Error','Windows Error Reporting') -and $_.Message -match 'LinkBridge' } | Select-Object -First 8 TimeCreated,ProviderName,Message | Format-List
+            } finally {
+              if (!$p.HasExited) { $null = $p.CloseMainWindow(); if (!$p.WaitForExit(5000)) { Stop-Process -Id $p.Id -Force } }
+            }
+          }
+          $results | Format-Table -AutoSize
+          if (!$results[1].Alive -or !$results[1].Window) { throw '0.4.1 production EXE startup failure' }
