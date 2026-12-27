@@ -1,0 +1,333 @@
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -104,3 +104,8 @@
+ ## 0.4.2 Windows 启动修复
+ 
+ 修复 0.4.1 WPF 主窗口初始化时因菜单事件连接错误导致的闪退。保留联系人分组和群聊，新增实际主窗口与群聊渲染测试、发布版 EXE 正常启动及监听自检，启动失败会展示明确错误并保存本地诊断日志。手机协议保持兼容，无需重新配对。更新提示始终显示官方下载地址和 SHA-256，可复制、浏览器下载或交给外部下载器，亦可使用应用内完整性校验下载。
++
++
++## 0.4.4 Windows 桌面快捷方式
++
++首次正常启动新版时，在当前用户实际桌面目录创建或更新 LinkBridge.lnk（不需要管理员权限）。应用内下载新版通过大小与 SHA-256 校验后，自动将相同快捷方式改为新版独立 EXE；下载失败、快捷方式保存失败时保留原快捷方式。启动旧版不会覆盖仍存在的更新版快捷方式。若桌面同名快捷方式不是 LinkBridge，则保留，并提示用户。旧版 0.4.3 下载本版本时请先运行新版一次以启用功能。原配对、聊天及文件不变，手机协议保持兼容。
+diff --git a/desktop/LinkBridge.Core/UpdateService.cs b/desktop/LinkBridge.Core/UpdateService.cs
+--- a/desktop/LinkBridge.Core/UpdateService.cs
++++ b/desktop/LinkBridge.Core/UpdateService.cs
+@@ -7,7 +7,7 @@
+ public sealed record UpdateInfo(Version Version, Uri Download, string Sha256, long Size);
+ public static class UpdateService
+ {
+-    public const string CurrentVersion = "0.4.3";
++    public const string CurrentVersion = "0.4.4";
+     private const string Repo = "https://github.com/zhuhengdainzi/linkbridge-mobile-transfer";
+     private const string Api = "https://api.github.com/repos/zhuhengdainzi/linkbridge-mobile-transfer/releases?per_page=20";
+     private static readonly string[] Names = ["LinkBridge-Windows-x64.exe", "LinkBridge-Android-arm64.apk", "LinkBridge-iOS-unsigned.ipa"];
+diff --git a/desktop/LinkBridge.Windows/App.xaml.cs b/desktop/LinkBridge.Windows/App.xaml.cs
+--- a/desktop/LinkBridge.Windows/App.xaml.cs
++++ b/desktop/LinkBridge.Windows/App.xaml.cs
+@@ -39,6 +39,15 @@
+             finally{try{if(Directory.Exists(dir))Directory.Delete(dir,true);}catch{} Shutdown(exitCode);}
+             return;
+         }
++        if(e.Args.Length==1&&e.Args[0]=="--smoke-shortcut")
++        {
++            var dir=Path.Combine(Path.GetTempPath(),"linkbridge-shortcut-"+Guid.NewGuid().ToString("N"));
++            int exitCode=1;
++            try { Directory.CreateDirectory(dir); await DesktopShortcutSmoke.VerifyAsync(dir); exitCode=0; }
++            catch(Exception ex){WriteStartupError(ex);}
++            finally{try{if(Directory.Exists(dir))Directory.Delete(dir,true);}catch{} Shutdown(exitCode);}
++            return;
++        }
+         try
+         {
+             var files=ExplorerShare.Files(e.Args);
+diff --git a/desktop/LinkBridge.Windows/DesktopShortcutService.cs b/desktop/LinkBridge.Windows/DesktopShortcutService.cs
+new file mode 100644
+--- /dev/null
++++ b/desktop/LinkBridge.Windows/DesktopShortcutService.cs
+@@ -0,0 +1,138 @@
++using System.Diagnostics;
++using System.IO;
++using System.Runtime.InteropServices;
++using System.Text.RegularExpressions;
++
++namespace LinkBridge.Windows;
++
++/// <summary>Owns only the current user's LinkBridge.lnk, never user data or other shortcuts.
++/// Call on the Windows UI (STA) thread after a successful startup or verified download.</summary>
++internal static class DesktopShortcutService
++{
++    internal const string Name = "LinkBridge.lnk";
++    private const string Marker = "LinkBridge - managed shortcut v";
++
++    internal sealed record LinkInfo(string TargetPath, string Description, string Arguments);
++
++    internal static bool TryPointTo(string? executable, Version version, out string? error)
++    {
++        try
++        {
++            if (string.IsNullOrWhiteSpace(executable))
++                throw new InvalidOperationException("无法确定程序位置");
++            PointTo(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), executable, version);
++            error = null;
++            return true;
++        }
++        catch (Exception ex)
++        {
++            error = ex.GetBaseException().Message;
++            return false;
++        }
++    }
++
++    /// <summary>Write to a new .lnk, validate it, then atomically replace the managed shortcut.
++    /// A failed save leaves the previous link untouched. Never downgrade an existing newer link.</summary>
++    internal static void PointTo(string desktop, string executable, Version version)
++    {
++        if (string.IsNullOrWhiteSpace(desktop) || !Directory.Exists(desktop))
++            throw new DirectoryNotFoundException("没有找到当前用户的桌面目录");
++        executable = Path.GetFullPath(executable);
++        if (!File.Exists(executable) || !Path.GetExtension(executable).Equals(".exe", StringComparison.OrdinalIgnoreCase))
++            throw new FileNotFoundException("快捷方式的程序文件不存在", executable);
++        string shortcut = Path.Combine(desktop, Name);
++        if (File.Exists(shortcut))
++        {
++            var old = Read(shortcut);
++            if (!old.Description.StartsWith(Marker, StringComparison.Ordinal) && !IsLinkBridgeExecutable(old.TargetPath))
++                throw new IOException("桌面已有同名的非 LinkBridge 快捷方式，已保留原文件");
++            if (File.Exists(old.TargetPath))
++            {
++                var previous = ReadVersion(old);
++                if (previous is not null && Normalize(previous) >= Normalize(version)) return;
++                if (string.Equals(old.TargetPath, executable, StringComparison.OrdinalIgnoreCase) &&
++                    old.Arguments.Length == 0 && old.Description == Marker + Normalize(version)) return;
++            }
++        }
++
++        string temporary = Path.Combine(desktop, ".LinkBridge-" + Guid.NewGuid().ToString("N") + ".lnk");
++        try
++        {
++            Write(temporary, executable, Marker + Normalize(version));
++            var check = Read(temporary);
++            if (!string.Equals(check.TargetPath, executable, StringComparison.OrdinalIgnoreCase) ||
++                check.Arguments.Length != 0 || check.Description != Marker + Normalize(version))
++                throw new IOException("快捷方式保存后校验失败");
++            File.Move(temporary, shortcut, overwrite: true);
++        }
++        finally
++        {
++            try { if (File.Exists(temporary)) File.Delete(temporary); } catch { }
++        }
++    }
++
++    private static Version Normalize(Version version) =>
++        new(version.Major, version.Minor, Math.Max(version.Build, 0));
++
++    private static Version? ReadVersion(LinkInfo link)
++    {
++        if (link.Description.StartsWith(Marker, StringComparison.Ordinal) &&
++            Version.TryParse(link.Description[Marker.Length..], out var recorded)) return recorded;
++        try
++        {
++            var info = FileVersionInfo.GetVersionInfo(link.TargetPath);
++            return info.FileMajorPart >= 0 && !string.IsNullOrWhiteSpace(info.FileVersion)
++                ? new Version(info.FileMajorPart, info.FileMinorPart, Math.Max(info.FileBuildPart, 0)) : null;
++        }
++        catch { return null; }
++    }
++
++    private static bool IsLinkBridgeExecutable(string path)
++    {
++        var name = Path.GetFileName(path);
++        return name.Equals("LinkBridge.exe", StringComparison.OrdinalIgnoreCase)
++            || name.Equals("LinkBridge.Windows.exe", StringComparison.OrdinalIgnoreCase)
++            || name.Equals("LinkBridge-Windows-x64.exe", StringComparison.OrdinalIgnoreCase)
++            || Regex.IsMatch(name, @"^LinkBridge-Windows-x64-v\d+\.\d+\.\d+\.exe$", RegexOptions.IgnoreCase);
++    }
++
++    private static object CreateShell() =>
++        Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell") ??
++            throw new InvalidOperationException("系统不支持快捷方式"))!;
++
++    internal static LinkInfo Read(string shortcut)
++    {
++        object shell = CreateShell();
++        object? link = null;
++        try
++        {
++            link = ((dynamic)shell).CreateShortcut(shortcut);
++            dynamic value = link;
++            return new LinkInfo((string)value.TargetPath, (string)value.Description, (string)value.Arguments);
++        }
++        finally { Release(link); Release(shell); }
++    }
++
++    private static void Write(string shortcut, string executable, string description)
++    {
++        object shell = CreateShell();
++        object? link = null;
++        try
++        {
++            link = ((dynamic)shell).CreateShortcut(shortcut);
++            dynamic value = link;
++            value.TargetPath = executable;
++            value.WorkingDirectory = Path.GetDirectoryName(executable)!;
++            value.IconLocation = executable + ",0";
++            value.Description = description;
++            value.Arguments = "";
++            value.Save();
++        }
++        finally { Release(link); Release(shell); }
++    }
++
++    private static void Release(object? value)
++    {
++        if (value is not null && Marshal.IsComObject(value)) Marshal.FinalReleaseComObject(value);
++    }
++}
+diff --git a/desktop/LinkBridge.Windows/DesktopShortcutSmoke.cs b/desktop/LinkBridge.Windows/DesktopShortcutSmoke.cs
+new file mode 100644
+--- /dev/null
++++ b/desktop/LinkBridge.Windows/DesktopShortcutSmoke.cs
+@@ -0,0 +1,72 @@
++using System.IO;
++using System.Security.Cryptography;
++using LinkBridge.Core;
++
++namespace LinkBridge.Windows;
++
++internal static class DesktopShortcutSmoke
++{
++    internal static async Task VerifyAsync(string root)
++    {
++        string desktop = Path.Combine(root, "桌面 test");
++        string updates = Path.Combine(root, "Updates");
++        Directory.CreateDirectory(desktop);
++        Directory.CreateDirectory(updates);
++        var v1 = new Version(0, 4, 4);
++        var v2 = new Version(0, 4, 5);
++        var old = Path.Combine(root, "LinkBridge-Windows-x64-v0.4.4.exe");
++        await File.WriteAllBytesAsync(old, new byte[] { 1, 2, 3 });
++        string shortcut = Path.Combine(desktop, DesktopShortcutService.Name);
++        DesktopShortcutService.PointTo(desktop, old, v1);
++        RequireTarget(old);
++        // Failed verification cannot call PointTo, and the old link stays in place.
++        byte[] payload = [4, 5, 6];
++        string digest = Convert.ToHexString(SHA256.HashData(payload));
++        string newerName = "LinkBridge-Windows-x64-v0.4.5.exe";
++        bool rejected = false;
++        try
++        {
++            using var bad = new MemoryStream(payload);
++            await UpdateDownloadService.WriteVerifiedAsync(bad, updates, newerName, payload.Length,
++                new string('0', 64), null, CancellationToken.None);
++        }
++        catch (InvalidDataException) { rejected = true; }
++        if (!rejected) throw new InvalidDataException("Corrupt download accepted");
++        RequireTarget(old);
++        using var good = new MemoryStream(payload);
++        string verified = await UpdateDownloadService.WriteVerifiedAsync(good, updates, newerName,
++            payload.Length, digest, null, CancellationToken.None);
++        DesktopShortcutService.PointTo(desktop, verified, v2);
++        RequireTarget(verified);
++        // Old EXE subsequently starts: it must not change the newer shortcut.
++        DesktopShortcutService.PointTo(desktop, old, v1);
++        RequireTarget(verified);
++        bool missingRejected = false;
++        try { DesktopShortcutService.PointTo(desktop, Path.Combine(root, "missing.exe"), new Version(9, 0, 0)); }
++        catch (FileNotFoundException) { missingRejected = true; }
++        if (!missingRejected) throw new InvalidDataException("Missing executable accepted");
++        RequireTarget(verified);
++        if (Directory.GetFiles(desktop, "*.lnk").Length != 1)
++            throw new InvalidDataException("Created duplicate shortcuts");
++        // A moved/deleted target can be repaired by a working executable.
++        File.Delete(verified);
++        DesktopShortcutService.PointTo(desktop, old, v1);
++        RequireTarget(old);
++        // An unrelated or damaged same-name link must not be overwritten.
++        File.Delete(shortcut);
++        var unrelated = new byte[] { 1, 3, 5, 7 };
++        await File.WriteAllBytesAsync(shortcut, unrelated);
++        bool collisionRejected = false;
++        try { DesktopShortcutService.PointTo(desktop, old, v1); }
++        catch { collisionRejected = true; }
++        if (!collisionRejected || !File.ReadAllBytes(shortcut).SequenceEqual(unrelated))
++            throw new InvalidDataException("Unrelated shortcut was overwritten");
++
++        void RequireTarget(string expected)
++        {
++            var link = DesktopShortcutService.Read(shortcut);
++            if (!string.Equals(link.TargetPath, expected, StringComparison.OrdinalIgnoreCase) || link.Arguments.Length != 0)
++                throw new InvalidDataException("Shortcut target incorrect: " + link.TargetPath);
++        }
++    }
++}
+diff --git a/desktop/LinkBridge.Windows/LinkBridge.Windows.csproj b/desktop/LinkBridge.Windows/LinkBridge.Windows.csproj
+--- a/desktop/LinkBridge.Windows/LinkBridge.Windows.csproj
++++ b/desktop/LinkBridge.Windows/LinkBridge.Windows.csproj
+@@ -1,5 +1,5 @@
+ <Project Sdk="Microsoft.NET.Sdk">
+-  <PropertyGroup><Version>0.4.3</Version><ApplicationIcon>Assets/LinkBridge.ico</ApplicationIcon><OutputType>WinExe</OutputType><TargetFramework>net10.0-windows</TargetFramework><UseWPF>true</UseWPF><EnableWindowsTargeting>true</EnableWindowsTargeting><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings></PropertyGroup>
++  <PropertyGroup><Version>0.4.4</Version><ApplicationIcon>Assets/LinkBridge.ico</ApplicationIcon><OutputType>WinExe</OutputType><TargetFramework>net10.0-windows</TargetFramework><UseWPF>true</UseWPF><EnableWindowsTargeting>true</EnableWindowsTargeting><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings></PropertyGroup>
+   <ItemGroup><Resource Include="Assets/LinkBridge.ico"/><Resource Include="Assets/LinkBridge.png"/></ItemGroup>
+   <ItemGroup><PackageReference Include="QRCoder" Version="1.6.0"/><ProjectReference Include="../LinkBridge.Core/LinkBridge.Core.csproj"/></ItemGroup>
+ </Project>
+diff --git a/desktop/LinkBridge.Windows/MainWindow.xaml.cs b/desktop/LinkBridge.Windows/MainWindow.xaml.cs
+--- a/desktop/LinkBridge.Windows/MainWindow.xaml.cs
++++ b/desktop/LinkBridge.Windows/MainWindow.xaml.cs
+@@ -105,6 +105,8 @@
+             ready = true;
+             RetryButton.Visibility = Visibility.Collapsed;
+             StatusText.Text = $"连接服务正常 · HTTPS {service.Port}";
++            if (DesktopShortcutService.TryPointTo(Environment.ProcessPath, Version.Parse(UpdateService.CurrentVersion), out var shortcutError) == false)
++                StatusText.Text += " · 桌面快捷方式未更新：" + shortcutError;
+ 
+         }
+         catch (Exception e)
+@@ -200,8 +202,10 @@
+         }
+         if (closing) return;
+         UpdateButton.Content = "下载完成";
++        bool shortcutOk = DesktopShortcutService.TryPointTo(path, update.Version, out var shortcutError);
++        string shortcutStatus = shortcutOk ? "桌面 LinkBridge 快捷方式已就绪。" : "桌面快捷方式未更新，原快捷方式已保留：" + shortcutError;
+         var answer = MessageBox.Show(this,
+-            $"新版已下载并通过 SHA-256 完整性校验。\n{path}\n\n是否关闭旧程序、立即运行新版？",
++            $"新版已下载并通过 SHA-256 完整性校验。\n{path}\n{shortcutStatus}\n\n是否关闭旧程序、立即运行新版？",
+             "更新下载成功", MessageBoxButton.YesNo, MessageBoxImage.Information);
+         if (answer == MessageBoxResult.Yes)
+         {
+diff --git a/mobile/lib/services/update_service.dart b/mobile/lib/services/update_service.dart
+--- a/mobile/lib/services/update_service.dart
++++ b/mobile/lib/services/update_service.dart
+@@ -10,7 +10,7 @@
+ }
+ 
+ class UpdateService {
+-  static const currentVersion = '0.4.3';
++  static const currentVersion = '0.4.4';
+   static const repo = 'https://github.com/zhuhengdainzi/linkbridge-mobile-transfer';
+   static const api = 'https://api.github.com/repos/zhuhengdainzi/linkbridge-mobile-transfer/releases?per_page=20';
+   static const names = [
+diff --git a/mobile/pubspec.yaml b/mobile/pubspec.yaml
+--- a/mobile/pubspec.yaml
++++ b/mobile/pubspec.yaml
+@@ -1,7 +1,7 @@
+ name: linkbridge
+ description: Secure phone and Windows file transfer.
+ publish_to: none
+-version: 0.4.3+18
++version: 0.4.4+19
+ environment:
+   sdk: '>=3.6.0 <4.0.0'
+ dependencies:
+diff --git a/mobile/test/home_test.dart b/mobile/test/home_test.dart
+--- a/mobile/test/home_test.dart
++++ b/mobile/test/home_test.dart
+@@ -39,7 +39,7 @@
+     expect(find.byTooltip('检查更新'),findsOneWidget);
+     await tester.tap(find.byTooltip('关于 LinkBridge'));
+     await tester.pumpAndSettle();
+-    expect(find.text('版本 0.4.3'),findsOneWidget);
++    expect(find.text('版本 0.4.4'),findsOneWidget);
+     expect(find.text('zhuhengdianzi@gmail.com'),findsOneWidget);
+     expect(find.text('主要功能'),findsOneWidget);
+     await tester.tap(find.text('关闭'));await tester.pumpAndSettle();
