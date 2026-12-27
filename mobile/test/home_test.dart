@@ -9,6 +9,7 @@ import 'package:linkbridge/services/link_service.dart';
 import 'package:linkbridge/services/transfer_progress.dart';
 import 'package:linkbridge/widgets/chat_message.dart';
 import 'package:linkbridge/services/share_inbox.dart';
+import 'package:linkbridge/services/relay_settings.dart';
 
 String link(String a,String b,String host)=>'linkbridge://$host:17443?pin=${a*64}&key=${b*64}';
 final a=SavedComputer(Pairing.parse(link('a','b','192.168.1.10')),'办公室电脑');
@@ -38,10 +39,32 @@ void main() {
     expect(find.byTooltip('检查更新'),findsOneWidget);
     await tester.tap(find.byTooltip('关于 LinkBridge'));
     await tester.pumpAndSettle();
-    expect(find.text('版本 0.4.2'),findsOneWidget);
+    expect(find.text('版本 0.4.3'),findsOneWidget);
     expect(find.text('zhuhengdianzi@gmail.com'),findsOneWidget);
     expect(find.text('主要功能'),findsOneWidget);
     await tester.tap(find.text('关闭'));await tester.pumpAndSettle();
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
+  testWidgets('switch remote server persists without altering remembered devices',(tester)async{
+    FlutterSecureStorage.setMockInitialValues({DeviceDirectory.key:jsonEncode([a.toJson(),b.toJson()])});
+    await tester.pumpWidget(const LinkBridgeApp(autoCheckUpdates:false,autoConnect:false));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('异地服务器：自动选择'));await tester.pumpAndSettle();
+    await tester.tap(find.text('我的服务器'));await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField),'wss://relay.example.com/linkbridge');
+    await tester.tap(find.text('保存'));await tester.pumpAndSettle();
+    expect(find.text('异地服务器：我的服务器'),findsOneWidget);
+    final restored=await RelaySettings.load(const FlutterSecureStorage());
+    expect(restored.origins.single.toString(),'wss://relay.example.com/linkbridge');
+    expect((await DeviceDirectory().load()).map((p)=>p.id),[a.id,b.id]);
+    await tester.tap(find.text('异地服务器：我的服务器'));await tester.pumpAndSettle();
+    await tester.tap(find.text('免费 Cloudflare'));await tester.pumpAndSettle();
+    await tester.tap(find.text('保存'));await tester.pumpAndSettle();
+    expect(find.text('异地服务器：免费 Cloudflare'),findsOneWidget);
+    final free=await RelaySettings.load(const FlutterSecureStorage());
+    expect(free.origins.single.host,'linkbridge-relay.zhuhengdianzi.workers.dev');
+    expect(free.customOrigin,restored.customOrigin);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 

@@ -10,7 +10,7 @@
   <Grid Margin="24">
     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
     <Border Padding="20,16" Background="#173B68" CornerRadius="15" Margin="0,0,0,18">
-      <DockPanel LastChildFill="True"><Button DockPanel.Dock="Right" Content="关于" Click="ShowAbout" Margin="10,0,0,0" VerticalAlignment="Center"/><Button x:Name="UpdateButton" DockPanel.Dock="Right" Content="检查更新" Click="CheckUpdate" Margin="10,0,0,0" VerticalAlignment="Center"/><Border DockPanel.Dock="Right" CornerRadius="12" Background="#305B8A" Padding="14,8" VerticalAlignment="Center"><TextBlock Text="HTTPS 加密 · v0.4.2" Foreground="#E5F3FF" FontWeight="SemiBold"/></Border>
+      <DockPanel LastChildFill="True"><Button DockPanel.Dock="Right" Content="关于" Click="ShowAbout" Margin="10,0,0,0" VerticalAlignment="Center"/><Button x:Name="UpdateButton" DockPanel.Dock="Right" Content="检查更新" Click="CheckUpdate" Margin="10,0,0,0" VerticalAlignment="Center"/><Border DockPanel.Dock="Right" CornerRadius="12" Background="#305B8A" Padding="14,8" VerticalAlignment="Center"><TextBlock Text="HTTPS 加密 · v0.4.3" Foreground="#E5F3FF" FontWeight="SemiBold"/></Border>
         <StackPanel Orientation="Horizontal"><Image Source="Assets/LinkBridge.png" Width="52" Height="52" Margin="0,0,14,0"/><StackPanel><TextBlock Text="LinkBridge" FontSize="29" FontWeight="Bold" Foreground="White"/><TextBlock Text="手机 ↔ 电脑  ·  跨设备互传" Foreground="#C3D9F4" FontSize="13" Margin="0,4,0,0"/></StackPanel></StackPanel>
       </DockPanel>
     </Border>
@@ -43,6 +43,8 @@
           <Border Background="#EDF5FF" CornerRadius="9" Padding="11"><StackPanel><TextBlock Text="局域网 / 远程连接" FontWeight="SemiBold" Foreground="#2766D2"/><TextBlock Text="手机扫码配对一次即可记住电脑。同一网络优先直连；异地通过加密中转自动连接，无需安装 VPN。电脑需保持开机。" Foreground="#45617E" Margin="0,5,0,0" FontSize="12"/></StackPanel></Border>
           <Button x:Name="RetryButton" Click="RetryService" Content="重试服务" Visibility="Collapsed" Margin="0,8,0,0"/>
           <Button x:Name="ActivateRemote" Click="ActivateRemoteClick" Content="首次激活异地互传" Visibility="Collapsed" Margin="0,8,0,0"/>
+          <Button Click="ConfigureCustomRelay" Content="配置我的中转服务器" Margin="0,8,0,0"/>
+          <TextBlock x:Name="CustomRelayHint" Foreground="#45617E" FontSize="12" Margin="0,4,0,0" TextWrapping="Wrap"/>
           <TextBlock x:Name="MeshHint" Foreground="#45617E" FontSize="12" Margin="0,8,0,0"/><TextBlock Text="二维码包含配对密钥，请勿截图公开。" Foreground="#64748B" FontSize="11" Margin="0,10,0,0"/>
         </StackPanel></Expander></StackPanel></ScrollViewer></Grid>
       </Border>

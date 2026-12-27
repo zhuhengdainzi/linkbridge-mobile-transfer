@@ -20,6 +20,8 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'services/link_service.dart';
 import 'services/pairing.dart';
 import 'services/connection_router.dart';
+import 'services/relay_tunnel.dart';
+import 'services/relay_settings.dart';
 import 'scan_page.dart';
 import 'services/transfer_actions.dart';
 import 'services/update_service.dart';
@@ -64,6 +66,7 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
   final Map<String,GlobalKey<_DeviceChatPageState>> _chatKeys={};
   String? _selected;
   bool _loading=true,_checkingUpdate=false;
+  RelaySettings _relaySettings=const RelaySettings();
   UpdateInfo? _availableUpdate;
   double? _updateProgress;
   final List<OutgoingAttachment> _shared=[];
@@ -120,7 +123,12 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
     }finally{_choosingShare=false;}
   }
   Future<void> _restoreDirectory() async {
-    try {final records=await _directory.load();if(mounted)setState(()=>_peers=records);}
+    try {
+      try{_relaySettings=await RelaySettings.load(_directory.storage);}catch(_){
+        if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('中转设置无法读取，暂用默认免费中转。')));
+      }
+      final records=await _directory.load();if(mounted)setState(()=>_peers=records);
+    }
     catch(_){if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('无法读取已配对电脑，请重新扫码。')));}
     finally{if(mounted)setState(()=>_loading=false);}
   }
@@ -214,6 +222,39 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
       }
     }
   }
+  Future<void> _configureRelay() async {
+    var mode=_relaySettings.mode;
+    final controller=TextEditingController(text:_relaySettings.customOrigin?.toString()??'');
+    String? error;
+    try{
+      final updated=await showDialog<RelaySettings>(context:context,builder:(ctx)=>StatefulBuilder(builder:(ctx,setDialog)=>AlertDialog(
+        title:const Text('异地中转服务器'),
+        content:SingleChildScrollView(child:Column(mainAxisSize:MainAxisSize.min,crossAxisAlignment:CrossAxisAlignment.start,children:[
+          const Text('局域网始终优先直连。仅异地连接使用此设置。'),
+          for(final option in RelayMode.values)RadioListTile<RelayMode>(value:option,groupValue:mode,onChanged:(v)=>setDialog(()=>mode=v!),
+            title:Text(switch(option){RelayMode.automatic=>'自动选择（自建优先）',RelayMode.free=>'免费 Cloudflare',RelayMode.custom=>'我的服务器'})),
+          TextField(controller:controller,keyboardType:TextInputType.url,autocorrect:false,decoration:InputDecoration(labelText:'自建 WSS 地址',hintText:'wss://relay.example.com',errorText:error)),
+          const SizedBox(height:8),const Text('自建服务须先部署，并在电脑端配置同一地址。切换不会删除配对记录或会话。',style:TextStyle(fontSize:12)),
+        ])),
+        actions:[TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('取消')),FilledButton(onPressed:(){
+          try{
+            final value=controller.text.trim();
+            final endpoint=value.isEmpty?null:RelaySettings.parseCustom(value);
+            if(mode==RelayMode.custom&&endpoint==null)throw const FormatException('请输入自建服务器地址');
+            Navigator.pop(ctx,RelaySettings(mode:mode,customOrigin:endpoint));
+          }on FormatException catch(e){setDialog(()=>error=e.message);}
+        },child:const Text('保存'))],
+      )));
+      if(updated==null||!mounted||updated==_relaySettings)return;
+      await updated.save(_directory.storage);
+      if(!mounted)return;
+      setState(()=>_relaySettings=updated);
+      await WidgetsBinding.instance.endOfFrame;
+      if(mounted)_refreshAll();
+    }catch(_){
+      if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('中转设置保存失败，已保留原设置')));
+    }finally{controller.dispose();}
+  }
   void _refreshAll(){for(final key in _chatKeys.values){unawaited(key.currentState?._refresh(forceHealth:true)??Future.value());}}
   List<SavedComputer> get _orderedPeers => List<SavedComputer>.of(_peers)..sort((a,b)=>(_summaries[b.id]?.last??DateTime.fromMillisecondsSinceEpoch(0)).compareTo(_summaries[a.id]?.last??DateTime.fromMillisecondsSinceEpoch(0)));
   Widget _directoryPage()=>Scaffold(
@@ -228,7 +269,8 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
       Container(color:Colors.white,padding:const EdgeInsets.fromLTRB(18,16,18,12),child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[
         const Text('我的电脑',style:TextStyle(fontSize:23,fontWeight:FontWeight.w700)),
         const SizedBox(height:5),Text('${_peers.length} 台已配对 · 局域网优先 · 异地自动连接',style:const TextStyle(color:Color(0xFF64748B),fontSize:12)),
-        const SizedBox(height:14),Row(children:[
+        TextButton.icon(onPressed:_loading?null:_configureRelay,icon:const Icon(Icons.cloud_outlined),label:Text('异地服务器：${_relaySettings.label}')),
+        const SizedBox(height:4),Row(children:[
           Expanded(child:FilledButton.icon(onPressed:_loading?null:_scan,icon:const Icon(Icons.add),label:const Text('扫码添加电脑'))),
           const SizedBox(width:10),OutlinedButton(onPressed:_loading?null:_pair,child:const Text('手动配对')),
         ]),
@@ -265,7 +307,7 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
     return PopScope(canPop:selected<0,onPopInvokedWithResult:(didPop,result){if(!didPop&&selected>=0)_back();},child:IndexedStack(index:selected+1,children:[
       _directoryPage(),
       for(final peer in _peers)_DeviceChatPage(key:_chatKeys.putIfAbsent(peer.id,()=>GlobalKey<_DeviceChatPageState>()),record:peer,
-        active:_selected==peer.id,autoConnect:widget.autoConnect,onBack:_back,onUpdated:_peerUpdated,onSummary:_summary),
+        active:_selected==peer.id,autoConnect:widget.autoConnect,relaySettings:_relaySettings,onBack:_back,onUpdated:_peerUpdated,onSummary:_summary),
     ]));
   }
 
@@ -399,9 +441,10 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
 }
 
 class _DeviceChatPage extends StatefulWidget {
-  const _DeviceChatPage({super.key,required this.record,required this.active,required this.autoConnect,required this.onBack,required this.onUpdated,required this.onSummary});
+  const _DeviceChatPage({super.key,required this.record,required this.active,required this.autoConnect,required this.relaySettings,required this.onBack,required this.onUpdated,required this.onSummary});
   final SavedComputer record;
   final bool active,autoConnect;
+  final RelaySettings relaySettings;
   final VoidCallback onBack;
   final void Function(String,Pairing,String) onUpdated;
   final void Function(String,_PeerSummary) onSummary;
@@ -421,6 +464,7 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
   String get _conversationKey=>LinkService.conversationKey(widget.record.id,_groupId);
   String get _groupName{for(final g in _groups){if(g.id==_groupId)return g.name;}return "群聊";}
   LinkService? _service;
+  RelaySettings? _appliedRelay;
   late Pairing _remembered;
   bool _connecting=false,_busy=false,_refreshing=false,_foreground=true;
   DateTime _lastHealth=DateTime.fromMillisecondsSinceEpoch(0),_lastRefresh=DateTime.fromMillisecondsSinceEpoch(0);
@@ -431,7 +475,7 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
   String _status='已配对 · 正在连接';
   String? _connectionError;
   bool get _connected=>_service!=null&&!_status.startsWith('连接中断');
-  String get _route=>_service==null?'':_service!.isRelayed?'异地中转':Pairing.isOverlay(_service!.pairing.uri.host)?'外网组网':'局域网直连';
+  String get _route=>_service==null?'':_service!.isRelayed?(_service!.relay!.isFree?'免费中转':'自建中转'):Pairing.isOverlay(_service!.pairing.uri.host)?'外网组网':'局域网直连';
   List<TransferItem> _items=[];
   bool _panelOpen=false,_emojiOpen=false;
   final Set<String> _favorites={};
@@ -456,7 +500,7 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
       if(!widget.autoConnect||!_foreground)return;
       _ensureEvents();
       final interval=_service?.eventsHealthy==true?const Duration(seconds:60):(widget.active?const Duration(seconds:3):_hiddenInterval);
-      if(_eventDirty||DateTime.now().difference(_lastRefresh)>=interval)unawaited(_refresh());
+      if(_appliedRelay!=widget.relaySettings||_eventDirty||DateTime.now().difference(_lastRefresh)>=interval)unawaited(_refresh());
     });
     WidgetsBinding.instance.addPostFrameCallback((_) {if(mounted){_notify();if(widget.autoConnect)unawaited(_refresh());}});
   }
@@ -504,12 +548,14 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
     if (_connecting) return;
     _connecting = true;
     try {
+      final settings=widget.relaySettings;
       final credential=await PhoneIdentity.credential(pairing.pin);
-      final peer = await ConnectionRouter.connect(pairing,phoneCredential:credential);
+      final peer = await ConnectionRouter.connect(pairing,phoneCredential:credential,relayOrigins:settings.origins);
       _phoneLabel=PhoneIdentity.shortId(credential);
       if (!mounted) { peer.service.close(); return; }
       _service?.close();
       _service = peer.service;
+      _appliedRelay=settings;
       _service!.groupId=_groupId;
       _deviceName = peer.name;
       _lastHealth = DateTime.now();
@@ -562,6 +608,7 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
     await _refresh();
   }
   String _friendlyError(Object e) {
+    if (e is RelayConnectionException) return e.failure.message;
     if (e is HandshakeException) return '加密连接失败。请确认两端版本和电脑身份，必要时重新扫码。';
     if (e is SocketException || e is TimeoutException) return _networkHelp;
     return '操作失败：$e';
@@ -575,6 +622,9 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
     _refreshing = true;
     _eventDirty = false;
     LinkService? service = _service;
+    if(service?.isRelayed==true&&_appliedRelay!=widget.relaySettings){
+      service!.close();_service=null;service=null;
+    }else if(service!=null){_appliedRelay=widget.relaySettings;}
     try {
       if (service == null) {
         setState(() => _status = '已配对 · 正在自动连接');
@@ -639,7 +689,7 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
         _service = null;
         setState(() {
           _status = '连接中断，正在自动重连…';
-          _connectionError = _friendlyError(e);
+          _connectionError = service?.relay?.lastFailure?.message ?? _friendlyError(e);
         });
       }
     } finally {
@@ -827,12 +877,14 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
       ListTile(leading:Icon(_favorites.contains(item.id)?Icons.star:Icons.star_border),title:Text(_favorites.contains(item.id)?'取消收藏':'收藏'),onTap:()=>Navigator.pop(ctx,'favorite')),
       if(item.kind=='file')ListTile(leading:const Icon(Icons.download),title:const Text('保存原文件'),onTap:()=>Navigator.pop(ctx,'save'))
       else ListTile(leading:const Icon(Icons.copy),title:const Text('复制文字'),onTap:()=>Navigator.pop(ctx,'copy')),
+      ListTile(leading:const Icon(Icons.ios_share),title:const Text('转发到其他应用'),subtitle:const Text('微信、钉钉等'),onTap:()=>Navigator.pop(ctx,'share')),
       if(_groupId==null||item.direction=='phone')ListTile(leading:const Icon(Icons.delete_outline,color:Colors.red),title:const Text('删除记录',style:TextStyle(color:Colors.red)),onTap:()=>Navigator.pop(ctx,'delete')),
     ])));
     if(!mounted||action==null)return;
     if(action=='favorite')await _toggleFavorite(item);
     if(action=='copy')await TransferActions.copyText(item.text);
     if(action=='save')await _openFile(item,saveOnly:true);
+    if(action=='share')await _shareItem(item);
     if(action=='delete')await _deleteRecords(item);
   }
   Future<void> _deleteRecords([TransferItem? item]) async {
@@ -866,6 +918,15 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
     if (_service == null) throw SocketException(_networkHelp);
     return _receive(item);
   });
+
+  Future<void> _shareItem(TransferItem item) => _task(() async {
+    // Verify cached attachments first; only fetch from the paired computer on cache miss.
+    final path=item.kind=='file'?(await _resolveAttachment(item)).path:null;
+    if(!mounted||!widget.active)return;
+    final opened=path==null?await TransferActions.shareText(item.text):await TransferActions.shareFile(path);
+    if(!opened&&mounted&&widget.active)ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content:Text('无法打开分享菜单，请保存原文件后从系统文件管理器分享。')));
+  },requireConnection:false);
 
   Future<void> _openFile(TransferItem item,{bool saveOnly=false}) => _task(() async {
     final file = await _resolveAttachment(item);

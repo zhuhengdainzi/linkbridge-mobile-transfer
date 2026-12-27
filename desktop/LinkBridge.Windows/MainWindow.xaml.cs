@@ -99,6 +99,7 @@ public partial class MainWindow : Window
             {
                 try { if (service.RelayActivated) service.EnableRelay(relayEndpoint); } catch { /* LAN remains available. */ }
             }
+            try{service.RestoreCustomRelay();}catch{/* Custom configuration never blocks LAN or free relay. */}
             service.Phones.Changed += () => Dispatcher.InvokeAsync(()=>{RefreshPhones();RefreshHistory();});
             service.Groups.Changed += () => Dispatcher.InvokeAsync(()=>{RefreshPhones();RefreshHistory();});
             ready = true;
@@ -383,9 +384,40 @@ public partial class MainWindow : Window
     {
         if (closing || service is null || !ready) return;
         if (service.RelayOnline && PairingQr.Source is null && Addresses.Items.Count == 0) UpdateQr();
-        ActivateRemote.Visibility = service.RelayActivated && service.RelayOnline ? Visibility.Collapsed : Visibility.Visible;
-        MeshHint.Text = service.RelayOnline ? "异地互传在线 · 无需额外 VPN，手机将自动连接。"
-            : service.RelayConfigured ? "异地互传正在连接或重试；局域网不受影响。" : "首次激活异地互传后，手机扫码即可自动连接；局域网不受影响。";
+        ActivateRemote.Visibility = service.RelayActivated && service.FreeRelayOnline ? Visibility.Collapsed : Visibility.Visible;
+        MeshHint.Text = service.FreeRelayOnline ? "免费中转 · 异地互传在线"
+            : service.RelayConfigured ? "免费中转正在连接或重试；局域网不受影响。" : "免费中转尚未激活。";
+        CustomRelayHint.Text=service.CustomRelayEndpoint is null?"自建中转：未配置":
+            $"自建中转：{(service.CustomRelayOnline?"在线":"正在连接或重试")} · {service.CustomRelayEndpoint.Host}";
+    }
+    private async void ConfigureCustomRelay(object sender,RoutedEventArgs args)
+    {
+        if(service is null||!ready||closing)return;
+        var dialog=new Window{Title="我的中转服务器",Owner=this,Width=460,SizeToContent=SizeToContent.Height,
+            WindowStartupLocation=WindowStartupLocation.CenterOwner,ResizeMode=ResizeMode.NoResize,Background=Brushes.White};
+        var panel=new StackPanel{Margin=new Thickness(18)};
+        panel.Children.Add(new TextBlock{Text="配置已部署的自建 LinkBridge 中转服务。免费 Cloudflare 与自建服务器可同时在线，手机可自行切换。",TextWrapping=TextWrapping.Wrap});
+        var endpoint=new TextBox{Text=service.CustomRelayEndpoint?.AbsoluteUri??"",Margin=new Thickness(0,10,0,4),Padding=new Thickness(8)};
+        panel.Children.Add(new TextBlock{Text="服务器 WSS 地址（例如 wss://relay.example.com）",Margin=new Thickness(0,8,0,0)});
+        panel.Children.Add(endpoint);
+        panel.Children.Add(new TextBlock{Text="自建服务器的激活码（仅配置时使用）",Margin=new Thickness(0,8,0,0)});
+        var code=new PasswordBox{Margin=new Thickness(0,4,0,10),Padding=new Thickness(8)};panel.Children.Add(code);
+        var row=new StackPanel{Orientation=Orientation.Horizontal,HorizontalAlignment=HorizontalAlignment.Right};
+        var disable=new Button{Content="停用自建",Margin=new Thickness(4),IsEnabled=service.CustomRelayEndpoint is not null};
+        var cancel=new Button{Content="取消",IsCancel=true,Margin=new Thickness(4)};
+        var save=new Button{Content="激活并保存",IsDefault=true,Margin=new Thickness(4)};
+        var removing=false;
+        disable.Click+=(_,_)=>{removing=true;dialog.DialogResult=true;};
+        save.Click+=(_,_)=>dialog.DialogResult=true;row.Children.Add(disable);row.Children.Add(cancel);row.Children.Add(save);panel.Children.Add(row);
+        dialog.Content=panel;
+        if(dialog.ShowDialog()!=true)return;
+        var secret=code.Password;code.Clear();
+        if(sender is Button b)b.IsEnabled=false;
+        try{
+            if(removing){await service.DisableCustomRelayAsync();StatusText.Text="已停用自建中转，免费中转不受影响";}
+            else{await service.ActivateCustomRelayAsync(LinkService.ParseCustomRelay(endpoint.Text),secret,stopping.Token);StatusText.Text="自建服务器激活成功";}
+        }catch(Exception){StatusText.Text="配置自建中转失败，请检查 WSS 地址、证书和激活码。";}
+        finally{if(sender is Button button)button.IsEnabled=true;UpdateRemoteHint();}
     }
     private async void ActivateRemoteClick(object sender, RoutedEventArgs args)
     {

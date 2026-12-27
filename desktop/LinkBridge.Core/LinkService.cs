@@ -16,7 +16,11 @@ public sealed class LinkService : IAsyncDisposable
     private readonly RecordEventService events = new();
     private readonly X509Certificate2 certificate;
     private readonly string token;
-    private RelayHostService? relay;
+    private RelayHostService? relay, customRelay;
+    private readonly string customRelayMarker;
+    public Uri? CustomRelayEndpoint { get; private set; }
+    public bool CustomRelayOnline => customRelay?.Online == true;
+    public bool FreeRelayOnline => relay?.Online == true;
     private readonly string relayMarker;
     public bool RelayActivated
     {
@@ -26,7 +30,7 @@ public sealed class LinkService : IAsyncDisposable
             catch (IOException) { return false; }
         }
     }
-    public bool RelayOnline => relay?.Online == true;
+    public bool RelayOnline => FreeRelayOnline || CustomRelayOnline;
     public bool RelayConfigured => relay is not null;
     public int Port { get; }
     public string Fingerprint => Convert.ToHexString(SHA256.HashData(certificate.RawData)).ToLowerInvariant();
@@ -41,6 +45,7 @@ public sealed class LinkService : IAsyncDisposable
     {
         Port = port; Directory.CreateDirectory(directory);
         relayMarker = Path.Combine(directory, "relay-activated-v1");
+        customRelayMarker=Path.Combine(directory,"custom-relay-v1.json");
         string tokenFile = Path.Combine(directory, "pairing.key");
         if (!File.Exists(tokenFile)) File.WriteAllText(tokenFile, Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant());
         token = File.ReadAllText(tokenFile).Trim();
@@ -258,8 +263,48 @@ public sealed class LinkService : IAsyncDisposable
         if (app is null || relay is not null) throw new InvalidOperationException("HTTPS listener must be started first, once");
         relay = new RelayHostService(endpoint, RelayHostService.Room(token, Fingerprint), Port);
     }
+    public static Uri ParseCustomRelay(string value)
+    {
+        if (!Uri.TryCreate(value.Trim(), UriKind.Absolute, out var endpoint) || endpoint.Scheme!="wss" ||
+            !string.IsNullOrEmpty(endpoint.UserInfo) || !string.IsNullOrEmpty(endpoint.Query) ||
+            !string.IsNullOrEmpty(endpoint.Fragment) || endpoint.AbsolutePath is not ("/" or "/linkbridge" or "/linkbridge/") || endpoint.Host.Length==0)
+            throw new ArgumentException("请输入 wss://服务器域名 或 wss://服务器域名:端口");
+        return endpoint;
+    }
+    private sealed record CustomRelayConfig(string Endpoint,string Room);
+    public void RestoreCustomRelay()
+    {
+        if(app is null||customRelay is not null||!File.Exists(customRelayMarker))return;
+        var config=System.Text.Json.JsonSerializer.Deserialize<CustomRelayConfig>(File.ReadAllText(customRelayMarker));
+        if(config is null||config.Room!=RelayHostService.Room(token,Fingerprint))return;
+        var endpoint=ParseCustomRelay(config.Endpoint);
+        customRelay=new RelayHostService(endpoint,config.Room,Port);
+        CustomRelayEndpoint=endpoint;
+    }
+    public async Task ActivateCustomRelayAsync(Uri endpoint,string code,CancellationToken ct)
+    {
+        if(app is null)throw new InvalidOperationException("传输服务未启动");
+        endpoint=ParseCustomRelay(endpoint.AbsoluteUri);
+        var room=RelayHostService.Room(token,Fingerprint);
+        await RelayHostService.ActivateAsync(endpoint,room,code,ct);
+        var config=System.Text.Json.JsonSerializer.Serialize(new CustomRelayConfig(endpoint.AbsoluteUri,room));
+        var temp=customRelayMarker+".tmp";
+        try{await File.WriteAllTextAsync(temp,config,ct);File.Move(temp,customRelayMarker,true);}
+        finally{if(File.Exists(temp))File.Delete(temp);}
+        var previous=customRelay;
+        customRelay=new RelayHostService(endpoint,room,Port);
+        CustomRelayEndpoint=endpoint;
+        if(previous is not null)await previous.DisposeAsync();
+    }
+    public async Task DisableCustomRelayAsync()
+    {
+        if(File.Exists(customRelayMarker))File.Delete(customRelayMarker);
+        var previous=customRelay;customRelay=null;CustomRelayEndpoint=null;
+        if(previous is not null)await previous.DisposeAsync();
+    }
     public async ValueTask DisposeAsync()
     {
+        if(customRelay is not null){await customRelay.DisposeAsync();customRelay=null;}
         if (relay is not null) { await relay.DisposeAsync(); relay = null; }
         if (app is not null) { await app.StopAsync(); await app.DisposeAsync(); app = null; }
         certificate.Dispose();

@@ -13,7 +13,12 @@ void main() {
     // The real PC listener is deliberately inaccessible through this saved LAN address.
     final unreachable = Pairing.parse(Uri(scheme:'linkbridge',host:'192.0.2.7',
       port:original.uri.port,queryParameters:{'pin':original.pin,'key':original.key}).toString());
-    final peer = await ConnectionRouter.connect(unreachable, relayOrigin: Uri.parse(relay!));
+    final rejected=await HttpServer.bind(InternetAddress.loopbackIPv4,0);
+    rejected.listen((req)async{req.response.statusCode=403;await req.response.close();});
+    final peer=await ConnectionRouter.connect(unreachable,relayOrigins:[
+      Uri.parse('ws://127.0.0.1:${rejected.port}'),Uri.parse(relay!)
+    ]).whenComplete(()=>rejected.close(force:true));
+
     final dir = await Directory.systemTemp.createTemp('lb-relay-test');
     try {
       expect(peer.service.isRelayed, isTrue);

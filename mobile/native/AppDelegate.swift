@@ -16,21 +16,50 @@ final class DocumentInbox: NSObject, UIDocumentInteractionControllerDelegate {
                 result(self?.open(arguments?["path"] as? String) ?? false)
                 return
             }
+            if call.method=="shareFile" || call.method=="shareText" {
+                let arguments=call.arguments as? [String:Any]
+                if call.method=="shareFile" {
+                    guard let path=arguments?["path"] as? String,let url=self?.verifiedAttachment(path) else { result(false);return }
+                    result(self?.share(url) ?? false)
+                } else {
+                    guard let text=arguments?["text"] as? String,!text.isEmpty else { result(false); return }
+                    result(self?.share(text) ?? false)
+                }
+                return
+            }
             guard call.method == "take" else { result(FlutterMethodNotImplemented); return }
             let data=self?.entries ?? []
             self?.entries.removeAll()
             result(data)
         }
     }
-    func open(_ path: String?) -> Bool {
-        guard let path=path else { return false }
+    private func verifiedAttachment(_ path: String) -> URL? {
         let url=URL(fileURLWithPath:path).resolvingSymlinksInPath()
         let base=FileManager.default.urls(for:.documentDirectory,in:.userDomainMask)[0]
           .appendingPathComponent("LinkBridge",isDirectory:true).resolvingSymlinksInPath().path+"/"
-        guard url.path.hasPrefix(base),FileManager.default.fileExists(atPath:url.path) else { return false }
+        guard url.path.hasPrefix(base),let values=try? url.resourceValues(forKeys:[.isRegularFileKey,.fileSizeKey]),
+              values.isRegularFile==true,let size=values.fileSize,size<=512*1024*1024 else { return nil }
+        return url
+    }
+    private func currentController() -> UIViewController? {
         let windows=UIApplication.shared.connectedScenes.compactMap{$0 as? UIWindowScene}.flatMap{$0.windows}
-        guard var controller=windows.first(where:{$0.isKeyWindow})?.rootViewController else { return false }
+        guard var controller=windows.first(where:{$0.isKeyWindow})?.rootViewController else { return nil }
         while let next=controller.presentedViewController { controller=next }
+        return controller
+    }
+    private func share(_ item: Any) -> Bool {
+        guard let controller=currentController(),controller.viewIfLoaded?.window != nil,
+              !controller.isBeingDismissed,!controller.isBeingPresented else { return false }
+        let activity=UIActivityViewController(activityItems:[item],applicationActivities:nil)
+        if let popover=activity.popoverPresentationController {
+            popover.sourceView=controller.view
+            popover.sourceRect=CGRect(x:controller.view.bounds.midX,y:controller.view.bounds.midY,width:1,height:1)
+        }
+        controller.present(activity,animated:true)
+        return true
+    }
+    func open(_ path: String?) -> Bool {
+        guard let path=path,let url=verifiedAttachment(path),let controller=currentController() else { return false }
         presenting=controller
         let doc=UIDocumentInteractionController(url:url)
         doc.delegate=self

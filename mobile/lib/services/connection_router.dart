@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'link_service.dart';
 import 'pairing.dart';
 import 'relay_tunnel.dart';
@@ -39,7 +40,7 @@ class ConnectionRouter {
     }
   }
 
-  static Future<ConnectedPeer> connect(Pairing pairing, {Uri? relayOrigin, bool allowRelay = true,String? phoneCredential}) async {
+  static Future<ConnectedPeer> connect(Pairing pairing, {Uri? relayOrigin, List<Uri>? relayOrigins, bool allowRelay = true,String? phoneCredential}) async {
     final candidates = pairing.candidates;
     // Give the remembered LAN a head start. Race remaining authenticated routes
     // together so an unreachable virtual adapter cannot delay remote use.
@@ -68,16 +69,22 @@ class ConnectionRouter {
       if (direct != null) return direct;
     }
     if (!allowRelay) throw last ?? const FormatException('无可用直连');
-    final origin = relayOrigin ?? (RelayTunnel.productionEndpoint.isEmpty
-      ? null : Uri.tryParse(RelayTunnel.productionEndpoint));
-    if (origin == null) throw last ?? const FormatException('无可用连接');
-    final tunnel = await RelayTunnel.start(origin, pairing);
-    try {
-      return await _probe(pairing, pairing.withLocalRelay(tunnel.port),
-        const Duration(seconds: 18), relay: tunnel,phoneCredential:phoneCredential);
-    } catch (_) {
-      tunnel.close();
-      throw TimeoutException('远程连接失败，请确认电脑仍在线');
+    final origins=relayOrigins??[if(relayOrigin!=null)relayOrigin else Uri.parse(RelayTunnel.productionEndpoint)];
+    RelayConnectionException? remoteFailure;
+    for(final origin in origins){
+      RelayTunnel? tunnel;
+      try {
+        tunnel=await RelayTunnel.start(origin,pairing);
+        return await _probe(pairing,pairing.withLocalRelay(tunnel.port),const Duration(seconds:18),
+          relay:tunnel,phoneCredential:phoneCredential);
+      } catch (e) {
+        final failure=tunnel?.lastFailure ??
+            (e is HandshakeException ? RelayFailure.innerTls : RelayFailure.request);
+        tunnel?.close();
+        remoteFailure=RelayConnectionException(failure);
+      }
     }
+    throw remoteFailure??const FormatException('尚未配置可用的异地中转服务器');
+
   }
 }

@@ -1,6 +1,7 @@
 package com.linkbridge.linkbridge
 
 import android.content.Intent
+import android.content.ClipData
 import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
@@ -23,7 +24,19 @@ class MainActivity : FlutterActivity() {
         channel=MethodChannel(flutterEngine.dartExecutor.binaryMessenger,"linkbridge/share")
         channel?.setMethodCallHandler { call,result ->
             if(call.method=="take"){val paths=queued.toList();queued.clear();result.success(paths)}
-            else if(call.method=="open"){
+            else if(call.method=="shareText"){
+                val text=call.argument<String>("text")
+                try {
+                    if(text.isNullOrEmpty())result.success(false)
+                    else{
+                        val send=Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT,text)
+                        startActivity(Intent.createChooser(send,"转发到其他应用"))
+                        result.success(true)
+                    }
+                }catch(_:Exception){result.success(false)}
+            }
+            else if(call.method=="open" || call.method=="shareFile"){
+                val share=call.method=="shareFile"
                 val path=call.argument<String>("path")
                 if(path==null) result.success(false) else Thread {
                     var opened:Intent?=null
@@ -31,11 +44,19 @@ class MainActivity : FlutterActivity() {
                         val source=File(path).canonicalFile
                         val root=File(getDir("flutter",MODE_PRIVATE),"LinkBridge").canonicalPath+File.separator
                         if(source.path.startsWith(root)&&source.isFile&&source.length()<=maxBytes){
-                            val folder=File(cacheDir,"LinkBridge/open/"+UUID.randomUUID());folder.mkdirs()
-                            val copy=source.copyTo(File(folder,source.name))
+                            val base=File(cacheDir,"LinkBridge/open")
+                            base.listFiles()?.filter { it.isDirectory && System.currentTimeMillis()-it.lastModified()>7L*24*60*60*1000 }?.forEach { it.deleteRecursively() }
+                            val folder=File(base,UUID.randomUUID().toString());folder.mkdirs()
+                            val copy=try { source.copyTo(File(folder,source.name)) } catch(e:Exception) { folder.deleteRecursively();throw e }
                             val uri=FileProvider.getUriForFile(this,packageName+".attachment",copy)
                             val mime=MimeTypeMap.getSingleton().getMimeTypeFromExtension(copy.extension.lowercase())?:"*/*"
-                            opened=Intent(Intent.ACTION_VIEW).setDataAndType(uri,mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            opened=if(share) {
+                                val send=Intent(Intent.ACTION_SEND).setType(mime)
+                                    .putExtra(Intent.EXTRA_STREAM,uri)
+                                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                send.clipData=ClipData.newUri(contentResolver,copy.name,uri)
+                                Intent.createChooser(send,"转发到其他应用")
+                            } else Intent(Intent.ACTION_VIEW).setDataAndType(uri,mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                         }
                     }catch(_:Exception){}
                     runOnUiThread {

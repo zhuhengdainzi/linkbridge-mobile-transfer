@@ -21,3 +21,12 @@ for icon in json.loads((catalog/'Contents.json').read_text())['images']:
  assert struct.unpack('>II',actual[16:24])==(size,size)
  assert actual==(root/'assets/icons'/f'icon-{size}.png').read_bytes()
 print('PASS: native Android share target, scoped FileProvider, iOS document registration and branded icon dimensions.')
+
+kotlin=(root/'native/MainActivity.kt').read_text()
+swift=(root/'native/AppDelegate.swift').read_text()
+assert 'Intent.ACTION_SEND' in kotlin and 'Intent.createChooser(send' in kotlin
+assert 'Intent.EXTRA_STREAM,uri' in kotlin and 'ClipData.newUri' in kotlin and 'FLAG_GRANT_READ_URI_PERMISSION' in kotlin
+assert 'source.path.startsWith(root)' in kotlin and 'source.length()<=maxBytes' in kotlin
+assert 'UIActivityViewController(activityItems:[item]' in swift and 'popover.sourceView' in swift
+assert 'url.path.hasPrefix(base)' in swift and 'values.isRegularFile==true' in swift
+print('PASS: outbound share sheet, scoped file access, iPad popover and text forwarding.')

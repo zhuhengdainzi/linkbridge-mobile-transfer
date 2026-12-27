@@ -2,6 +2,8 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:linkbridge/services/connection_router.dart';
 import 'package:linkbridge/services/pairing.dart';
+import 'package:linkbridge/services/relay_tunnel.dart';
+import 'package:linkbridge/services/relay_settings.dart';
 
 void main() {
   final pin = List.filled(64, 'a').join();
@@ -58,4 +60,43 @@ void main() {
     expect(learned.alternateHosts, isNot(contains('8.8.8.8')));
     expect(learned.pin, pin);
   });
+
+  test('custom server mode uses only selected relay, automatic has ordered fallback',(){
+    final custom=RelaySettings.parseCustom('wss://relay.example.com/linkbridge/');
+    final auto=RelaySettings(customOrigin:custom);
+    expect(auto.origins.map((u)=>u.host),['relay.example.com','linkbridge-relay.zhuhengdianzi.workers.dev']);
+    expect(RelaySettings(mode:RelayMode.custom,customOrigin:custom).origins,[custom]);
+    expect(RelaySettings(mode:RelayMode.free,customOrigin:custom).origins.single.host,'linkbridge-relay.zhuhengdianzi.workers.dev');
+    expect(RelayTunnel.connectionUri(custom,pairing).path,'/linkbridge/v1/connect/${RelayTunnel.room(pairing)}/phone');
+    expect(()=>RelaySettings.parseCustom('ws://relay.example.com'),throwsFormatException);
+    expect(()=>RelaySettings.parseCustom('wss://user:password@relay.example.com'),throwsFormatException);
+    expect(()=>RelaySettings.parseCustom('wss://relay.example.com/private'),throwsFormatException);
+  });
+
+  test('relay rejection reports actionable safe diagnostics without room keys', () async {
+    HttpOverrides.global=null;
+    for(final entry in {403:RelayFailure.unauthorized,429:RelayFailure.busy}.entries){
+      final server=await HttpServer.bind(InternetAddress.loopbackIPv4,0);
+      server.listen((request) async {
+        request.response.statusCode=entry.key;
+        await request.response.close();
+      });
+      final tunnel=await RelayTunnel.start(Uri.parse('ws://127.0.0.1:${server.port}'),pairing);
+      final socket=await Socket.connect(InternetAddress.loopbackIPv4,tunnel.port);
+      try {
+        for(var i=0;i<100&&tunnel.lastFailure==null;i++){
+          await Future<void>.delayed(const Duration(milliseconds:50));
+        }
+        expect(tunnel.lastFailure,entry.value);
+        final message=RelayConnectionException(tunnel.lastFailure!).toString();
+        expect(message,isNot(contains(RelayTunnel.room(pairing))));
+        expect(message,isNot(contains(key)));
+      }finally {
+        socket.destroy();
+        tunnel.close();
+        await server.close(force:true);
+      }
+    }
+  });
+
 }

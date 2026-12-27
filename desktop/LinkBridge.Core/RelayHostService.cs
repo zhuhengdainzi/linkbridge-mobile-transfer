@@ -31,11 +31,12 @@ public sealed class RelayHostService : IAsyncDisposable
     {
         if ((baseUri.Scheme != "wss" && !(baseUri.Scheme == "ws" && baseUri.IsLoopback)) ||
             !string.IsNullOrEmpty(baseUri.UserInfo) || !string.IsNullOrEmpty(baseUri.Query) ||
-            !string.IsNullOrEmpty(baseUri.Fragment) || baseUri.AbsolutePath != "/")
+            !string.IsNullOrEmpty(baseUri.Fragment) || baseUri.AbsolutePath is not ("/" or "/linkbridge" or "/linkbridge/"))
             throw new ArgumentException("Relay address must be a WSS origin");
         if (room.Length != 64 || !room.All(Uri.IsHexDigit) || role is not ("host" or "phone"))
             throw new ArgumentException("Invalid relay route");
-        return new Uri(baseUri, $"/v1/connect/{room}/{role}");
+        var prefix=baseUri.AbsolutePath.StartsWith("/linkbridge",StringComparison.Ordinal)?"/linkbridge":"";
+        return new Uri(baseUri, $"{prefix}/v1/connect/{room}/{role}");
     }
 
     public static async Task ActivateAsync(Uri baseUri, string room, string code, CancellationToken ct)
@@ -44,7 +45,7 @@ public sealed class RelayHostService : IAsyncDisposable
         _ = ConnectionUri(baseUri, room, "host");
         if (code.Length < 16 || code.Length > 128) throw new ArgumentException("无效的激活码");
         var address = new UriBuilder(baseUri) { Scheme = baseUri.Scheme == "wss" ? "https" : "http",
-            Path = "/v1/enroll/" + room };
+            Path = (baseUri.AbsolutePath.StartsWith("/linkbridge",StringComparison.Ordinal)?"/linkbridge":"") + "/v1/enroll/" + room };
         // UriBuilder may preserve implicit 443; that is exactly the WSS origin.
         using var handler = new HttpClientHandler { AllowAutoRedirect = false };
         using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(12) };
