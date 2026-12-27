@@ -1,0 +1,1616 @@
+diff --git a/README.md b/README.md
+index 8213484..053514a 100644
+--- a/README.md
++++ b/README.md
+@@ -92,3 +92,11 @@ Windows 传输记录改为微信式聊天气泡，电脑发出消息右侧浅绿
+ - Windows lists remembered phones with heartbeat-based online state, independent chats, per-phone remarks/drafts, and explicit multi-select group text/file sending. A 45-second timeout marks inactive phones offline. Large active requests remain online. Offline messages remain queued locally until the phone reconnects.
+ - Both ends must be upgraded for separate phone conversations. Old shared histories remain on Windows under the explicitly labelled legacy conversation, not silently copied to new phones. Original payloads are preserved. Old PCs ignore the new header; upgrade Windows first. Old clients access only the separate legacy store.
+ - Pinned TLS and existing encrypted relay remain unchanged. No new Cloudflare service or activation.
++
++## 0.4.1 实时通知、微信式会话与真正群聊
++
++- Windows 左侧头像会话列表支持搜索、联系人分组、备注、在线状态、群聊创建及成员管理。选中单独会话或群聊后发送文字、照片和文件；旧版单向群发仍保留。
++- 群成员由 Windows 管理，手机在已配对电脑下发现群聊；电脑版和各手机均可在同一群内发送。消息及文件只存一份于电脑的群存储，接收人可见原发送者；私聊和各群互相隔离。新增成员可读取该群历史（建群/管理成员时明确提示），移除成员后新请求无法访问该群，已保存在成员设备本地的文件不会被远程撤回。手机客户端只可删除自己在群内发送的记录，不可清空其他成员的记录。
++- 每台电脑/手机组合只维持一个经过证书指纹与配对密钥认证的 WebSocket 通知连接。消息变更、群成员调整触发同步，HTTPS 承载数据和文件，丢失通知可自动重连或通过轮询补偿。旧版电脑及中转资源繁忙时保留 3/15 秒轮询；通知正常时每 60 秒做安全同步。App 离开前台会释放通知连接，以符合 iOS 后台运行限制。
++- 现有 Cloudflare Worker 不需要升级或购买额外服务；中转 TCP 池最多 6 条配对连接，等待连接不超过 3 条，最多 3 个异地实时通知保留剩余文件传输容量，其余手机客户端自动轮询补偿。实际 Cloudflare 免费额度、蜂窝网络及真机使用仍需观察，不承诺后台实时到达。
++- 群文件显示按接收成员验证的进度；手机继续校验文件大小、SHA-256，并优先使用经过验证的本地缓存。Windows / Android / iOS 同时升级使用完整功能。
+diff --git a/desktop/LinkBridge.Core/GroupDirectory.cs b/desktop/LinkBridge.Core/GroupDirectory.cs
+new file mode 100644
+index 0000000..aed4781
+--- /dev/null
++++ b/desktop/LinkBridge.Core/GroupDirectory.cs
+@@ -0,0 +1,113 @@
++using System.Text.Json;
++
++namespace LinkBridge.Core;
++
++public sealed class GroupDirectory
++{
++    public sealed record Definition(string Id, string Name, string[] Members);
++    public sealed record Group(string Id, string Name, string[] Members, TransferStore Store);
++    private readonly object gate = new();
++    private readonly string root;
++    private readonly PhoneDirectory phones;
++    private readonly Dictionary<string, Group> groups = new();
++    private sealed record Receipt(long Bytes,bool Active,bool Verified);
++    private readonly Dictionary<(string Group,string Item),Dictionary<string,Receipt>> receipts=new();
++    public event Action? Changed;
++
++    public GroupDirectory(string root, PhoneDirectory phones)
++    {
++        this.root = root; this.phones = phones;
++        Directory.CreateDirectory(root);
++        string manifest=Path.Combine(root,"groups.json");
++        if (!File.Exists(manifest)) return;
++        foreach(var item in JsonSerializer.Deserialize<Definition[]>(File.ReadAllText(manifest))??[])
++        {
++            if(!ValidId(item.Id) || item.Members.Any(m=>m==PhoneDirectory.LegacyId || phones.Find(m)==null)) continue;
++            var store=new TransferStore(Path.Combine(root,item.Id,"Transfers"));
++            groups.Add(item.Id,new(item.Id,item.Name,item.Members,store));
++            Wire(item.Id,store);
++        }
++    }
++    private static bool ValidId(string id)=>id.Length==32 && id.All(Uri.IsHexDigit);
++    private void Wire(string id,TransferStore store)
++    {
++        store.Changed+=()=>Changed?.Invoke();
++        store.RecordsChanged+=()=>{
++            var group=Find(id);
++            if(group!=null)Notify(group.Members);
++        };
++    }
++    private void Notify(IEnumerable<string> members)
++    {
++        foreach(var member in members.Distinct())phones.Find(member)?.NotifyRecordsChanged();
++    }
++    public Group[] List(){lock(gate)return groups.Values.Select(Snapshot).OrderBy(g=>g.Name).ToArray();}
++    private static Group Snapshot(Group group)=>group with {Members=group.Members.ToArray()};
++    public Group? Find(string id){lock(gate)return groups.TryGetValue(id,out var g)?Snapshot(g):null;}
++    public Group[] ForPhone(string id)=>List().Where(g=>g.Members.Contains(id)).ToArray();
++    public Group? Authorized(string id,string member)=>ValidId(id)&&Find(id) is { } g&&g.Members.Contains(member)?g:null;
++    public Group Save(string? id,string name,IEnumerable<string> memberIds)
++    {
++        name=name.Trim();
++        var members=memberIds.Distinct().ToArray();
++        if(name.Length is <1 or >60 || name.Any(char.IsControl))throw new ArgumentException("群名称须为 1–60 个字符");
++        if(members.Length<1 || members.Length>128 || members.Any(m=>m==PhoneDirectory.LegacyId||phones.Find(m)==null))throw new ArgumentException("请选择至少一台已配对手机");
++        Group next; string[] affected;
++        lock(gate)
++        {
++            Group? old=null;
++            if(id!=null&&!groups.TryGetValue(id,out old))throw new ArgumentException("群聊不存在");
++            if(old==null&&groups.Count>=128)throw new InvalidOperationException("群聊数量达到上限");
++            id??=Guid.NewGuid().ToString("N");
++            var store=old?.Store??new TransferStore(Path.Combine(root,id,"Transfers"));
++            next=new(id,name,members,store);
++            var previous=groups.Values.Where(x=>x.Id!=id).Append(next).Select(x=>new Definition(x.Id,x.Name,x.Members)).ToArray();
++            var file=Path.Combine(root,"groups.json");
++            File.WriteAllText(file+".tmp",JsonSerializer.Serialize(previous));
++            File.Move(file+".tmp",file,true);
++            groups[id]=next;
++            if(old==null)Wire(id,store);
++            affected=(old?.Members??[]).Concat(members).Distinct().ToArray();
++        }
++        Notify(affected); Changed?.Invoke();return Snapshot(next);
++    }
++    // The shared file is stored once; each receiving member has its own verified receipt.
++    public void ReportDownload(string id,TransferItem item,string member,long bytes,bool active,bool verified=false)
++    {
++        Group? group;
++        long completedBytes,total;
++        int confirmed,recipientCount;bool anyActive;
++        lock(gate)
++        {
++            if(!groups.TryGetValue(id,out group)||!group.Members.Contains(member)||item.SenderId==member)return;
++            var key=(id,item.Id);
++            if(!receipts.TryGetValue(key,out var map)){
++                if(receipts.Count>1000) foreach(var old in receipts.Keys.Where(k=>!groups.ContainsKey(k.Group)||groups[k.Group].Store.Find(k.Item)==null).ToArray())receipts.Remove(old);
++                map=new();receipts[key]=map;
++            }
++            if(map.TryGetValue(member,out var prior)&&prior.Verified)return;
++            map[member]=new(Math.Clamp(bytes,0,item.Size),active,verified);
++            var targets=group.Members.Where(m=>m!=item.SenderId).ToArray();
++            recipientCount=targets.Length;confirmed=targets.Count(m=>map.GetValueOrDefault(m)?.Verified==true);
++            anyActive=targets.Any(m=>map.GetValueOrDefault(m)?.Active==true);
++            total=item.Size*recipientCount;
++            completedBytes=targets.Sum(m=>map.GetValueOrDefault(m)?.Bytes??0);
++        }
++        group.Store.Report(item.Id,$"群文件 · {confirmed}/{recipientCount} 人已校验",completedBytes,total,anyActive);
++    }
++    public void Remove(string id)
++    {
++        string[] members;
++        lock(gate)
++        {
++            if(!groups.TryGetValue(id,out var group))return;
++            var file=Path.Combine(root,"groups.json");
++            File.WriteAllText(file+".tmp",JsonSerializer.Serialize(groups.Values.Where(g=>g.Id!=id).Select(g=>new Definition(g.Id,g.Name,g.Members))));
++            File.Move(file+".tmp",file,true);
++            groups.Remove(id); members=group.Members;
++            foreach(var key in receipts.Keys.Where(k=>k.Group==id).ToArray())receipts.Remove(key);
++            // Preserve files/history on disk, but remove every remote access route.
++        }
++        Notify(members);Changed?.Invoke();
++    }
++}
+diff --git a/desktop/LinkBridge.Core/LinkService.cs b/desktop/LinkBridge.Core/LinkService.cs
+index 7b0c045..b68aa45 100644
+--- a/desktop/LinkBridge.Core/LinkService.cs
++++ b/desktop/LinkBridge.Core/LinkService.cs
+@@ -13,6 +13,7 @@ namespace LinkBridge.Core;
+ public sealed class LinkService : IAsyncDisposable
+ {
+     private WebApplication? app;
++    private readonly RecordEventService events = new();
+     private readonly X509Certificate2 certificate;
+     private readonly string token;
+     private RelayHostService? relay;
+@@ -31,6 +32,10 @@ public sealed class LinkService : IAsyncDisposable
+     public string Fingerprint => Convert.ToHexString(SHA256.HashData(certificate.RawData)).ToLowerInvariant();
+     public TransferStore Store { get; }
+     public PhoneDirectory Phones { get; }
++    public GroupDirectory Groups { get; }
++    private static string? GroupSender(HttpContext c)=>c.Items.ContainsKey("group")?(string?)c.Items["phone-id"]:null;
++    private static bool IsGroup(HttpContext c)=>c.Items.ContainsKey("group");
++    private TransferItem ForPhone(TransferItem item,HttpContext ctx)=>!IsGroup(ctx)?item:item with {Direction=item.SenderId==(string?)ctx.Items["phone-id"]?"phone":"pc",SenderName=item.SenderName??"电脑"};
+     private static TransferStore PeerStore(HttpContext ctx) => (TransferStore)ctx.Items["phone-store"]!;
+     public LinkService(string directory, int port = 17443)
+     {
+@@ -59,6 +64,7 @@ public sealed class LinkService : IAsyncDisposable
+         certificate = X509CertificateLoader.LoadPkcs12FromFile(certPath, token, flags);
+         Store = new TransferStore(Path.Combine(directory, "Transfers"));
+         Phones = new PhoneDirectory(Path.Combine(directory,"Phones"), Store);
++        Groups = new GroupDirectory(Path.Combine(directory,"Groups"), Phones);
+     }
+     public string Pairing(string host)
+     {
+@@ -93,6 +99,7 @@ public sealed class LinkService : IAsyncDisposable
+             k.ListenAnyIP(Port, listen => { listen.Protocols = HttpProtocols.Http1; listen.UseHttps(certificate); });
+         });
+         var server = builder.Build();
++        server.UseWebSockets(new WebSocketOptions { KeepAliveInterval = TimeSpan.FromSeconds(15), KeepAliveTimeout = TimeSpan.FromSeconds(15) });
+         server.Use(async (context, next) =>
+         {
+             var actual = context.Request.Headers.Authorization.ToString();
+@@ -103,20 +110,36 @@ public sealed class LinkService : IAsyncDisposable
+                 var credential = context.Request.Headers.ContainsKey("X-LinkBridge-Phone") ? context.Request.Headers["X-LinkBridge-Phone"].ToString() : null;
+                 lease=Phones.Begin(credential,context.Request.Headers["X-LinkBridge-Platform"].ToString(),context.Request.Path=="/api/health",out var store);
+                 context.Items["phone-store"]=store;
++                var id=credential is null?PhoneDirectory.LegacyId:PhoneDirectory.DeviceId(credential);
++                context.Items["phone-id"]=id;
++                var groupId=context.Request.Headers["X-LinkBridge-Group"].ToString();
++                if(groupId.Length>0){
++                    var group=Groups.Authorized(groupId,id);
++                    if(group==null||context.Request.Path=="/api/events"||context.Request.Path=="/api/groups"||context.Request.Path=="/api/health"){lease.Dispose();context.Response.StatusCode=403;return;}
++                    context.Items["group"]=group;context.Items["phone-store"]=group.Store;
++                }
+             } catch(ArgumentException){context.Response.StatusCode=400;return;}
+               catch(InvalidOperationException){context.Response.StatusCode=429;return;}
+             using(lease) await next();
+         });
+-        server.MapGet("/api/health", () => Results.Ok(new { version = 3, mediaPreviews = true, recordDeletion = true, multiPhone = true, device = Environment.MachineName, addresses = LocalAddresses().Where(IsPrivateOrMesh).OrderByDescending(IsMesh).Take(8).ToArray() }));
+-        server.MapGet("/api/items", (HttpContext ctx) => Results.Ok(PeerStore(ctx).List()));
++        server.MapGet("/api/health", () => Results.Ok(new { version = 3, mediaPreviews = true, recordDeletion = true, multiPhone = true, recordEvents = true, groupChats = true, device = Environment.MachineName, addresses = LocalAddresses().Where(IsPrivateOrMesh).OrderByDescending(IsMesh).Take(8).ToArray() }));
++        server.MapGet("/api/events", async (HttpContext ctx) =>
++        {
++            if (!ctx.Request.Headers.ContainsKey("X-LinkBridge-Phone")) { ctx.Response.StatusCode = 400; return; }
++            await events.HandleAsync(ctx, PeerStore(ctx));
++        });
++        server.MapGet("/api/groups", (HttpContext ctx) => Results.Ok(Groups.ForPhone((string)ctx.Items["phone-id"]!).Select(g=>new {g.Id,g.Name,memberCount=g.Members.Length+1})));
++        server.MapGet("/api/items", (HttpContext ctx) => Results.Ok(PeerStore(ctx).List().Select(i=>ForPhone(i,ctx))));
+         server.MapDelete("/api/items/{id}", IResult (string id, HttpContext ctx) =>
+         {
++            if(IsGroup(ctx) && PeerStore(ctx).Find(id)?.SenderId!=(string?)ctx.Items["phone-id"])return Results.StatusCode(403);
+             try { return Results.Ok(new { deleted = PeerStore(ctx).DeleteRecord(id) }); }
+             catch (ArgumentException e) { return Results.BadRequest(e.Message); }
+             catch (InvalidOperationException e) { return Results.Conflict(e.Message); }
+         });
+         server.MapDelete("/api/items", IResult (HttpContext ctx) =>
+         {
++            if(IsGroup(ctx))return Results.StatusCode(403);
+             try { return Results.Ok(new { deleted = PeerStore(ctx).ClearRecords() }); }
+             catch (InvalidOperationException e) { return Results.Conflict(e.Message); }
+         });
+@@ -126,7 +149,8 @@ public sealed class LinkService : IAsyncDisposable
+             {
+                 if (context.Request.ContentLength is null or > 262144) return Results.BadRequest("Invalid text body size");
+                 using var reader = new StreamReader(context.Request.Body, Encoding.UTF8);
+-                return Results.Ok(PeerStore(context).AddText(await reader.ReadToEndAsync(context.RequestAborted), "phone"));
++                var sender=GroupSender(context);
++                return Results.Ok(ForPhone(PeerStore(context).AddText(await reader.ReadToEndAsync(context.RequestAborted), "phone",sender,sender==null?null:Phones.Name(sender)),context));
+             } catch (ArgumentException e) { return Results.BadRequest(e.Message); }
+         });
+         server.MapPost("/api/files", async (HttpContext context) =>
+@@ -138,14 +162,15 @@ public sealed class LinkService : IAsyncDisposable
+                 if (!size.HasValue || size.Value > TransferStore.MaxFileBytes || hash.Length != 64 || !hash.All(Uri.IsHexDigit))
+                     return Results.BadRequest("Missing or invalid length/hash");
+                 var item = await PeerStore(context).AddFileAsync(context.Request.Query["name"].ToString(), context.Request.Body,
+-                    "phone", size, hash, context.RequestAborted);
+-                return Results.Ok(item);
++                    "phone", size, hash, context.RequestAborted,GroupSender(context),GroupSender(context) is { } sender?Phones.Name(sender):null);
++                return Results.Ok(ForPhone(item,context));
+             } catch (ArgumentException e) { return Results.BadRequest(e.Message); }
+         });
+         server.MapPost("/api/items/{id}/preview", async (string id, HttpContext ctx) =>
+         {
+             try
+             {
++                if(IsGroup(ctx) && PeerStore(ctx).Find(id)?.SenderId!=(string?)ctx.Items["phone-id"])return Results.StatusCode(403);
+                 var length = ctx.Request.ContentLength;
+                 if (!length.HasValue || length < 8 || length > TransferStore.MaxPreviewBytes)
+                     return Results.BadRequest("Invalid thumbnail size");
+@@ -169,10 +194,11 @@ public sealed class LinkService : IAsyncDisposable
+         {
+             var store=PeerStore(ctx);
+             var item = store.Find(id);
+-            if(item is null || item.Kind != "file" || item.Direction != "pc" ||
++            if(item is null || item.Kind != "file" || (!IsGroup(ctx)&&item.Direction != "pc") ||
+                !string.Equals(item.Sha256,ctx.Request.Headers["X-File-Sha256"].ToString(),StringComparison.OrdinalIgnoreCase))
+                 return Results.BadRequest("Invalid receipt");
+-            store.Report(id,"手机已接收",item.Size,item.Size,false);
++            if(ctx.Items["group"] is GroupDirectory.Group group)Groups.ReportDownload(group.Id,item,(string)ctx.Items["phone-id"]!,item.Size,false,true);
++            else store.Report(id,"手机已接收",item.Size,item.Size,false);
+             return Results.Ok(new { received = true });
+         });
+         server.MapGet("/api/files/{id}", async (string id, HttpContext ctx) =>
+@@ -180,17 +206,23 @@ public sealed class LinkService : IAsyncDisposable
+             var store=PeerStore(ctx);
+             var item = store.Find(id);
+             if (item is null || item.Kind != "file" || !File.Exists(store.FilePath(item))) {ctx.Response.StatusCode=404;return;}
+-            var track = item.Direction=="pc" && !ctx.Request.Headers.ContainsKey("Range");
++            var group=ctx.Items["group"] as GroupDirectory.Group;
++            var member=(string)ctx.Items["phone-id"]!;
++            var track = (group!=null?item.SenderId!=member:item.Direction=="pc") && !ctx.Request.Headers.ContainsKey("Range");
+             if (!track)
+             {
+                 await Results.File(store.FilePath(item), "application/octet-stream", item.Name, enableRangeProcessing: true).ExecuteAsync(ctx);
+                 return;
+             }
+-            store.Report(id,"发送中",0,item.Size,true);
++            void Report(string label,long bytes,bool active,bool failed=false){
++                if(group!=null)Groups.ReportDownload(group.Id,item,member,bytes,active);
++                else store.Report(id,label,bytes,item.Size,active,failed);
++            }
++            Report("发送中",0,true);
+             await using var file = new FileStream(store.FilePath(item),FileMode.Open,FileAccess.Read,FileShare.Read,65536,true);
+             await using var stream = new ProgressReadStream(file,
+-                count => store.Report(id,"发送中",count,item.Size,true),
+-                ok => store.Report(id,ok ? "已传出 · 等待校验确认" : "连接中断 · 等待重试",ok ? item.Size : 0,item.Size,false,!ok));
++                count => Report("发送中",count,true),
++                ok => Report(ok ? "已传出 · 等待校验确认" : "连接中断 · 等待重试",ok ? item.Size : 0,false,!ok));
+             try
+             {
+                 await Results.File(stream,"application/octet-stream",item.Name,enableRangeProcessing:true).ExecuteAsync(ctx);
+diff --git a/desktop/LinkBridge.Core/PhoneDirectory.cs b/desktop/LinkBridge.Core/PhoneDirectory.cs
+index db564c6..16b8903 100644
+--- a/desktop/LinkBridge.Core/PhoneDirectory.cs
++++ b/desktop/LinkBridge.Core/PhoneDirectory.cs
+@@ -18,11 +18,12 @@ public sealed class PhoneDirectory
+     private sealed class Entry(string id, string name, TransferStore store)
+     {
+         public string Id = id, Name = name;
++        public string Category = "未分组";
+         public TransferStore Store = store;
+         public DateTimeOffset Seen;
+         public int Active;
+     }
+-    public sealed record Phone(string Id, string Name, bool Online, DateTimeOffset LastSeen, TransferStore Store)
++    public sealed record Phone(string Id, string Name, bool Online, DateTimeOffset LastSeen, TransferStore Store, string Category="未分组")
+     {
+         public string Display => Name + (Online ? " · 在线" : " · 离线");
+     }
+@@ -36,7 +37,8 @@ public sealed class PhoneDirectory
+             var id=Path.GetFileName(dir);
+             if(id.Length!=64||!id.All(Uri.IsHexDigit))continue;
+             var name=File.Exists(Path.Combine(dir,"name.txt"))?File.ReadAllText(Path.Combine(dir,"name.txt")):"手机 "+id[..6];
+-            Add(id,name,new TransferStore(Path.Combine(dir,"Transfers")));
++            var entry=Add(id,name,new TransferStore(Path.Combine(dir,"Transfers")));
++            if(File.Exists(Path.Combine(dir,"category.txt")))entry.Category=File.ReadAllText(Path.Combine(dir,"category.txt"));
+         }
+     }
+     private Entry Add(string id,string name,TransferStore store)
+@@ -49,10 +51,19 @@ public sealed class PhoneDirectory
+     public Phone[] List()
+     {
+         lock(gate) return entries.Values.Where(e=>e.Id!=LegacyId||e.Seen!=default||e.Store.List().Length>0)
+-            .Select(e=>new Phone(e.Id,e.Name,e.Active>0||clock()-e.Seen<=OfflineAfter,e.Seen,e.Store))
++            .Select(e=>new Phone(e.Id,e.Name,e.Active>0||clock()-e.Seen<=OfflineAfter,e.Seen,e.Store,e.Category))
+             .OrderBy(e=>e.Id==LegacyId).ThenBy(e=>e.Name).ThenBy(e=>e.Id).ToArray();
+     }
+     public TransferStore? Find(string id){lock(gate)return entries.GetValueOrDefault(id)?.Store;}
++    public string Name(string id){lock(gate)return entries.GetValueOrDefault(id)?.Name??"手机";}
++    public void Categorize(string id,string category)
++    {
++        category=category.Trim();if(category.Length==0)category="未分组";
++        if(id==LegacyId||category.Length>40||category.Any(char.IsControl))throw new ArgumentException("分组名称须为 1–40 个字符");
++        lock(gate){var entry=entries.GetValueOrDefault(id)??throw new ArgumentException("手机不存在");
++        var file=Path.Combine(root,id,"category.txt");File.WriteAllText(file+".tmp",category);File.Move(file+".tmp",file,true);entry.Category=category;}
++        Changed?.Invoke();
++    }
+     public void Rename(string id,string name)
+     {
+         name=name.Trim();
+diff --git a/desktop/LinkBridge.Core/RecordEventService.cs b/desktop/LinkBridge.Core/RecordEventService.cs
+new file mode 100644
+index 0000000..81c5536
+--- /dev/null
++++ b/desktop/LinkBridge.Core/RecordEventService.cs
+@@ -0,0 +1,92 @@
++using System.Net;
++using System.Net.WebSockets;
++using System.Threading.Channels;
++using Microsoft.AspNetCore.Http;
++using Microsoft.Extensions.DependencyInjection;
++using Microsoft.Extensions.Hosting;
++
++namespace LinkBridge.Core;
++
++// Push only an invalidation, never private contents or file bytes. The
++// existing authenticated, per-phone HTTP store remains the source of truth.
++public sealed class RecordEventService
++{
++    private readonly object gate = new();
++    private readonly HashSet<TransferStore> active = new();
++    private int relayed;
++    public const int RemoteLimit = 3;
++
++    public async Task HandleAsync(HttpContext context, TransferStore store)
++    {
++        if (!context.WebSockets.IsWebSocketRequest) { context.Response.StatusCode = 400; return; }
++        // The relay terminates its inner TCP connection at our loopback listener.
++        bool remote = context.Connection.RemoteIpAddress is { } ip && IPAddress.IsLoopback(ip.IsIPv4MappedToIPv6 ? ip.MapToIPv4() : ip);
++        lock (gate)
++        {
++            if (active.Contains(store) || (remote && relayed >= RemoteLimit))
++            { context.Response.StatusCode = 429; return; }
++            active.Add(store);
++            if (remote) relayed++;
++        }
++        var changed = Channel.CreateBounded<bool>(new BoundedChannelOptions(1) { FullMode = BoundedChannelFullMode.DropWrite, SingleReader = true });
++        void Notify() => changed.Writer.TryWrite(true);
++        store.RecordsChanged += Notify;
++        try
++        {
++            using var socket = await context.WebSockets.AcceptWebSocketAsync();
++            using var stop = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted, context.RequestServices.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping);
++            async Task Send(string message)
++            {
++                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
++                timeout.CancelAfter(TimeSpan.FromSeconds(10));
++                await socket.SendAsync(System.Text.Encoding.ASCII.GetBytes(message), WebSocketMessageType.Text, true, timeout.Token);
++            }
++            async Task Write()
++            {
++                // Subscribed before ready, so the initial HTTP synchronization
++                // cannot miss a change between subscription and history read.
++                await Send("ready");
++                while (!stop.IsCancellationRequested)
++                {
++                    using var heartbeat = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
++                    heartbeat.CancelAfter(TimeSpan.FromSeconds(15));
++                    try
++                    {
++                        await changed.Reader.ReadAsync(heartbeat.Token);
++                        await Send("changed");
++                    }
++                    catch (OperationCanceledException) when (!stop.IsCancellationRequested && heartbeat.IsCancellationRequested)
++                    { await Send("heartbeat"); }
++                }
++            }
++            async Task Read()
++            {
++                byte[] buffer = new byte[64];
++                while (!stop.IsCancellationRequested)
++                {
++                    var result = await socket.ReceiveAsync(new ArraySegment<byte>(buffer), stop.Token);
++                    // No client application messages are accepted on this channel.
++                    if (result.MessageType == WebSocketMessageType.Close) return;
++                    throw new IOException("Unexpected event-channel message");
++                }
++            }
++            Task writer = Write(), reader = Read();
++            try { await await Task.WhenAny(writer, reader); }
++            finally
++            {
++                await stop.CancelAsync();
++                socket.Abort();
++                try { await Task.WhenAll(writer, reader); } catch { }
++            }
++        }
++        catch (OperationCanceledException) { }
++        catch (WebSocketException) { }
++        catch (IOException) { }
++        finally
++        {
++            store.RecordsChanged -= Notify;
++            changed.Writer.TryComplete();
++            lock (gate) { active.Remove(store); if (remote) relayed--; }
++        }
++    }
++}
+diff --git a/desktop/LinkBridge.Core/RelayHostService.cs b/desktop/LinkBridge.Core/RelayHostService.cs
+index 6791691..0bf26d3 100644
+--- a/desktop/LinkBridge.Core/RelayHostService.cs
++++ b/desktop/LinkBridge.Core/RelayHostService.cs
+@@ -16,6 +16,8 @@ public sealed class RelayHostService : IAsyncDisposable
+     private readonly int localPort;
+     private readonly CancellationTokenSource stop = new();
+     private readonly Task[] slots;
++    // Six paired streams, but never more than three unpaired sockets.
++    private readonly SemaphoreSlim waitingSlots = new(3);
+     private int online;
+     public bool Online => Volatile.Read(ref online) > 0;
+ 
+@@ -58,7 +60,7 @@ public sealed class RelayHostService : IAsyncDisposable
+     {
+         endpoint = ConnectionUri(baseUri, room, "host");
+         this.localPort = localPort;
+-        slots = Enumerable.Range(0, 3).Select(_ => RunSlotAsync()).ToArray();
++        slots = Enumerable.Range(0, 6).Select(_ => RunSlotAsync()).ToArray();
+     }
+ 
+     private async Task RunSlotAsync()
+@@ -66,9 +68,10 @@ public sealed class RelayHostService : IAsyncDisposable
+         var delay = TimeSpan.FromSeconds(1);
+         while (!stop.IsCancellationRequested)
+         {
+-            bool connected = false;
++            bool connected = false, waiting = false;
+             try
+             {
++                await waitingSlots.WaitAsync(stop.Token); waiting = true;
+                 using var socket = new ClientWebSocket();
+                 socket.Options.KeepAliveInterval = TimeSpan.FromSeconds(20);
+                 using (var connect = CancellationTokenSource.CreateLinkedTokenSource(stop.Token))
+@@ -87,6 +90,7 @@ public sealed class RelayHostService : IAsyncDisposable
+                     var message = Encoding.ASCII.GetString(buffer, 0, result.Count);
+                     if (message == "waiting" || message == "pong") continue;
+                     if (message != "ready") throw new IOException("Relay protocol mismatch");
++                    waitingSlots.Release(); waiting = false;
+                     // The only possible destination is our own local TLS listener.
+                     using var peer = new TcpClient(AddressFamily.InterNetwork);
+                     using (var connect = CancellationTokenSource.CreateLinkedTokenSource(stop.Token))
+@@ -101,7 +105,7 @@ public sealed class RelayHostService : IAsyncDisposable
+             }
+             catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+             catch (Exception) { /* Do not log the room capability or user bytes. Retry with backoff. */ }
+-            finally { if (connected) Interlocked.Decrement(ref online); }
++            finally { if (waiting) waitingSlots.Release(); if (connected) Interlocked.Decrement(ref online); }
+             try { await Task.Delay(delay, stop.Token); }
+             catch (OperationCanceledException) { break; }
+             delay = TimeSpan.FromSeconds(Math.Min(30, delay.TotalSeconds * 2));
+@@ -186,6 +190,8 @@ public sealed class RelayHostService : IAsyncDisposable
+         await stop.CancelAsync();
+         try { await Task.WhenAll(slots).WaitAsync(TimeSpan.FromSeconds(5)); }
+         catch { }
++        // All slots are normally stopped by cancellation; do not dispose the semaphore
++        // while a delayed slot might still release it.
+         stop.Dispose();
+     }
+ }
+diff --git a/desktop/LinkBridge.Core/TransferStore.cs b/desktop/LinkBridge.Core/TransferStore.cs
+index d530758..67723d9 100644
+--- a/desktop/LinkBridge.Core/TransferStore.cs
++++ b/desktop/LinkBridge.Core/TransferStore.cs
+@@ -3,7 +3,7 @@ using System.Text.Json;
+ 
+ namespace LinkBridge.Core;
+ public sealed record TransferItem(string Id, string Kind, string Direction, string Text, string Name,
+-    long Size, string Sha256, DateTimeOffset Time, string? PreviewSha256 = null, int? DurationSeconds = null);
++    long Size, string Sha256, DateTimeOffset Time, string? PreviewSha256 = null, int? DurationSeconds = null, string? SenderId = null, string? SenderName = null);
+ public sealed class TransferStore
+ {
+     public const int MaxPreviewBytes = 512 * 1024;
+@@ -15,6 +15,8 @@ public sealed class TransferStore
+     private readonly Dictionary<string, TransferItem> pending = new();
+     private readonly Dictionary<string, TransferProgress> progress = new();
+     public event Action? Changed;
++    public event Action? RecordsChanged;
++    internal void NotifyRecordsChanged()=>RecordsChanged?.Invoke();
+     public string DirectoryPath => root;
+     public TransferStore(string path)
+     {
+@@ -112,7 +114,7 @@ public sealed class TransferStore
+                 if (File.Exists(metadata + ".tmp")) File.Delete(metadata + ".tmp");
+             }
+         }
+-        Changed?.Invoke();
++        RecordsChanged?.Invoke(); Changed?.Invoke();
+         return updated;
+     }
+     private bool ActiveLocked(string id) => pending.ContainsKey(id) ||
+@@ -138,7 +140,7 @@ public sealed class TransferStore
+             var item = items.FirstOrDefault(x => x.Id == id);
+             if (item is not null) { RemoveLocked(item); removed = true; }
+         }
+-        if (removed) Changed?.Invoke();
++        if (removed) { RecordsChanged?.Invoke(); Changed?.Invoke(); }
+         return removed;
+     }
+ 
+@@ -154,7 +156,7 @@ public sealed class TransferStore
+                 foreach (var item in items.ToArray()) { RemoveLocked(item); removed++; }
+             }
+         }
+-        finally { if (removed > 0) Changed?.Invoke(); }
++        finally { if (removed > 0) { RecordsChanged?.Invoke(); Changed?.Invoke(); } }
+         return removed;
+     }
+ 
+@@ -166,15 +168,15 @@ public sealed class TransferStore
+             File.Move(final + ".tmp", final);
+             items.Add(item); pending.Remove(item.Id);
+         }
+-        Changed?.Invoke(); return item;
++        RecordsChanged?.Invoke(); Changed?.Invoke(); return item;
+     }
+-    public TransferItem AddText(string text, string direction)
++    public TransferItem AddText(string text, string direction, string? senderId=null, string? senderName=null)
+     {
+         if (string.IsNullOrWhiteSpace(text) || text.Length > 65536) throw new ArgumentException("Text must be 1–65536 characters");
+-        return Save(new(Guid.NewGuid().ToString("N"), "text", direction, text, "", 0, "", DateTimeOffset.UtcNow));
++        return Save(new(Guid.NewGuid().ToString("N"), "text", direction, text, "", 0, "", DateTimeOffset.UtcNow, SenderId:senderId, SenderName:senderName));
+     }
+     public async Task<TransferItem> AddFileAsync(string name, Stream input, string direction,
+-        long? expectedSize, string? expectedHash, CancellationToken cancellation)
++        long? expectedSize, string? expectedHash, CancellationToken cancellation, string? senderId=null, string? senderName=null)
+     {
+         if (expectedSize is < 0 or > MaxFileBytes) throw new ArgumentException("File too large");
+         name = Path.GetFileName(name.Replace('\\','/'));
+@@ -182,7 +184,7 @@ public sealed class TransferStore
+         var id = Guid.NewGuid().ToString("N"); var temp = Path.Combine(root, id + ".part"); var final = Path.Combine(root, id + ".bin");
+         long size = 0; string hash;
+         var started = DateTimeOffset.UtcNow;
+-        lock (gate) pending[id] = new(id, "file", direction, "", name, expectedSize ?? 0, "", started);
++        lock (gate) pending[id] = new(id, "file", direction, "", name, expectedSize ?? 0, "", started, SenderId:senderId, SenderName:senderName);
+         Report(id, direction == "pc" ? "准备文件" : "接收中", 0, expectedSize ?? 0, true);
+         try
+         {
+@@ -204,7 +206,7 @@ public sealed class TransferStore
+             if (expectedHash is not null && !string.Equals(hash, expectedHash, StringComparison.OrdinalIgnoreCase)) throw new ArgumentException("SHA256 mismatch");
+             File.Move(temp, final);
+             try {
+-                var item=Save(new(id, "file", direction, "", name, size, hash, started));
++                var item=Save(new(id, "file", direction, "", name, size, hash, started, SenderId:senderId, SenderName:senderName));
+                 Report(id, direction == "pc" ? "等待手机接收" : "已接收", direction == "pc" ? 0 : size, size, false);
+                 return item;
+             }
+diff --git a/desktop/LinkBridge.Core/UpdateService.cs b/desktop/LinkBridge.Core/UpdateService.cs
+index 268aabc..1f341ec 100644
+--- a/desktop/LinkBridge.Core/UpdateService.cs
++++ b/desktop/LinkBridge.Core/UpdateService.cs
+@@ -7,7 +7,7 @@ namespace LinkBridge.Core;
+ public sealed record UpdateInfo(Version Version, Uri Download, string Sha256, long Size);
+ public static class UpdateService
+ {
+-    public const string CurrentVersion = "0.4.0";
++    public const string CurrentVersion = "0.4.1";
+     private const string Repo = "https://github.com/zhuhengdainzi/linkbridge-mobile-transfer";
+     private const string Api = "https://api.github.com/repos/zhuhengdainzi/linkbridge-mobile-transfer/releases?per_page=20";
+     private static readonly string[] Names = ["LinkBridge-Windows-x64.exe", "LinkBridge-Android-arm64.apk", "LinkBridge-iOS-unsigned.ipa"];
+diff --git a/desktop/LinkBridge.Host/GroupEventTest.cs b/desktop/LinkBridge.Host/GroupEventTest.cs
+new file mode 100644
+index 0000000..7985f86
+--- /dev/null
++++ b/desktop/LinkBridge.Host/GroupEventTest.cs
+@@ -0,0 +1,87 @@
++using LinkBridge.Core;
++using System.Net;
++using System.Net.Http.Json;
++using System.Net.WebSockets;
++using System.Security.Cryptography;
++using System.Text;
++
++internal static class GroupEventTest
++{
++    public static async Task RunAsync()
++    {
++        string root=Path.Combine(Path.GetTempPath(),"lb-group-"+Guid.NewGuid().ToString("N"));Directory.CreateDirectory(root);
++        string[] creds=["a".PadLeft(64,'a'),"b".PadLeft(64,'b'),"c".PadLeft(64,'c'),"d".PadLeft(64,'d')];
++        string[] ids=creds.Select(PhoneDirectory.DeviceId).ToArray();
++        string groupId="";
++        try{
++            await using(var host=new LinkService(root,17445)){
++                await host.StartAsync();
++                string key=File.ReadAllText(Path.Combine(root,"pairing.key")).Trim();
++                bool Pin(System.Security.Cryptography.X509Certificates.X509Certificate? cert)=>cert!=null&&Convert.ToHexString(SHA256.HashData(cert.GetRawCertData())).Equals(host.Fingerprint,StringComparison.OrdinalIgnoreCase);
++                HttpClient Client(int i,string? group=null){
++                    var c=new HttpClient(new HttpClientHandler{UseProxy=false,ServerCertificateCustomValidationCallback=(_,cert,_,_)=>Pin(cert)}){BaseAddress=new Uri("https://127.0.0.1:17445/"),Timeout=TimeSpan.FromSeconds(10)};
++                    c.DefaultRequestHeaders.Authorization=new("Bearer",key);c.DefaultRequestHeaders.Add("X-LinkBridge-Phone",creds[i]);c.DefaultRequestHeaders.Add("X-LinkBridge-Platform","android");
++                    if(group!=null)c.DefaultRequestHeaders.Add("X-LinkBridge-Group",group);
++                    return c;
++                }
++                async Task<ClientWebSocket> Events(int i){
++                    var ws=new ClientWebSocket();ws.Options.Proxy=null;ws.Options.RemoteCertificateValidationCallback=(_,cert,_,_)=>Pin(cert);
++                    ws.Options.SetRequestHeader("Authorization","Bearer "+key);ws.Options.SetRequestHeader("X-LinkBridge-Phone",creds[i]);
++                    try{await ws.ConnectAsync(new Uri("wss://127.0.0.1:17445/api/events"),CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(8));return ws;}
++                    catch{ws.Dispose();throw;}
++                }
++                async Task<string> Next(ClientWebSocket ws){
++                    using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(8));
++                    var buffer=new byte[128];var r=await ws.ReceiveAsync(new ArraySegment<byte>(buffer),timeout.Token);
++                    return Encoding.ASCII.GetString(buffer,0,r.Count);
++                }
++                using var a=Client(0);using var b=Client(1);using var c=Client(2);using var d=Client(3);
++                await Task.WhenAll(a.GetStringAsync("api/health"),b.GetStringAsync("api/health"),c.GetStringAsync("api/health"),d.GetStringAsync("api/health"));
++                using var ea=await Events(0);using var eb=await Events(1);using var ec=await Events(2);
++                Check(await Next(ea)=="ready"&&await Next(eb)=="ready"&&await Next(ec)=="ready","independent ready");
++                try{using var fourth=await Events(3);throw new Exception("fourth remote event accepted");}catch(WebSocketException){}
++                var group=host.Groups.Save(null,"测试群",[ids[0],ids[1]]);groupId=group.Id;
++                Check(await Next(ea)=="changed"&&await Next(eb)=="changed","membership notified");
++                var noLeak=Next(ec);
++                host.Phones.Categorize(ids[0],"工作");
++                host.Phones.Rename(ids[0],"手机A");
++                using var ga=Client(0,groupId);using var gb=Client(1,groupId);using var gc=Client(2,groupId);
++                using(var res=await gc.GetAsync("api/items"))Check(res.StatusCode==HttpStatusCode.Forbidden,"outsider cannot read");
++                using(var res=await ga.PostAsync("api/text",new StringContent("group-A")))res.EnsureSuccessStatusCode();
++                Check(await Next(ea)=="changed"&&await Next(eb)=="changed","group event to both");
++                Check(!noLeak.IsCompleted,"outsider not notified");
++                host.Phones.SendText([ids[2]],"private-C");
++                Check(await noLeak=="changed","outsider receives own private event");
++                var listA=(await ga.GetFromJsonAsync<TransferItem[]>("api/items"))!;
++                var listB=(await gb.GetFromJsonAsync<TransferItem[]>("api/items"))!;
++                Check(listA.Single().Direction=="phone"&&listB.Single().Direction=="pc"&&listB.Single().SenderName=="手机A","sender projection");
++                Check((await a.GetFromJsonAsync<TransferItem[]>("api/items"))!.Length==0,"private store isolated");
++                Check((await c.GetStringAsync("api/groups"))=="[]","outsider cannot discover group");
++                byte[] bytes=RandomNumberGenerator.GetBytes(1024*1024);
++                using var upload=new ByteArrayContent(bytes);upload.Headers.Add("X-File-Sha256",Convert.ToHexString(SHA256.HashData(bytes)));
++                using var response=await gb.PostAsync("api/files?name=shared.bin",upload);response.EnsureSuccessStatusCode();
++                var item=(await response.Content.ReadFromJsonAsync<TransferItem>())!;
++                Check(await Next(ea)=="changed"&&await Next(eb)=="changed","file event");
++                Check((await ga.GetByteArrayAsync("api/files/"+item.Id)).SequenceEqual(bytes),"group verified file");
++                using(var receipt=new HttpRequestMessage(HttpMethod.Post,"api/items/"+item.Id+"/received")){receipt.Headers.Add("X-File-Sha256",item.Sha256);using var r=await ga.SendAsync(receipt);r.EnsureSuccessStatusCode();}
++                Check(group.Store.DisplayList().Single(x=>x.Item.Id==item.Id).Progress?.Label.Contains("1/1")==true,"per-recipient group receipt");
++                using(var res=await gc.GetAsync("api/files/"+item.Id))Check(res.StatusCode==HttpStatusCode.Forbidden,"file inaccessible outsider");
++                using(var res=await ga.DeleteAsync("api/items/"+item.Id))Check(res.StatusCode==HttpStatusCode.Forbidden,"cannot delete other member");
++                using(var res=await ga.DeleteAsync("api/items"))Check(res.StatusCode==HttpStatusCode.Forbidden,"cannot clear group");
++                host.Groups.Save(groupId,"测试群",[ids[0]]);
++                Check(await Next(ea)=="changed"&&await Next(eb)=="changed","revocation notified");
++                using(var res=await gb.GetAsync("api/files/"+item.Id))Check(res.StatusCode==HttpStatusCode.Forbidden,"revoked member denied");
++                Check((await gb.GetAsync("api/items")).StatusCode==HttpStatusCode.Forbidden,"revoked history denied");
++                ea.Abort();eb.Abort();ec.Abort();
++            }
++            await using(var restarted=new LinkService(root,17445)){
++                Check(restarted.Groups.Find(groupId)?.Members.SequenceEqual([ids[0]])==true,"members persist");
++                Check(restarted.Groups.Find(groupId)?.Store.List().Length==2,"group records persist");
++                Check(restarted.Phones.List().Single(p=>p.Id==ids[0]).Category=="工作","category persists");
++                restarted.Groups.Remove(groupId);Check(restarted.Groups.Find(groupId)==null,"dissolved");
++            }
++            Console.WriteLine("PASS: pinned WebSocket notifications, member isolation, remote slot cap, true group messages/files, sender mapping, membership revocation, persisted groups/category and separate private conversations.");
++        }finally{Directory.Delete(root,true);}
++    }
++    private static void Check(bool value,string test){if(!value)throw new Exception("Group/event test: "+test);}
++}
+diff --git a/desktop/LinkBridge.Host/Program.cs b/desktop/LinkBridge.Host/Program.cs
+index 38dd76c..40a6b52 100644
+--- a/desktop/LinkBridge.Host/Program.cs
++++ b/desktop/LinkBridge.Host/Program.cs
+@@ -1,6 +1,7 @@
+ using LinkBridge.Core;
+ Console.InputEncoding = System.Text.Encoding.UTF8;
+ Console.OutputEncoding = System.Text.Encoding.UTF8;
++if(args is ["--test-group-events"]){await GroupEventTest.RunAsync();return;}
+ if(args is ["--test-multi-phone"]){await MultiPhoneTest.RunAsync();return;}
+ if (args.Length == 2 && args[0] == "--test-updates")
+ {
+@@ -117,6 +118,12 @@ string path = args.Length > 0 ? args[0] : Path.Combine(Environment.GetFolderPath
+ int port = args.Length > 1 ? int.Parse(args[1]) : 17443;
+ await using var service = new LinkService(path, port);
+ await service.StartAsync();
++if(Environment.GetEnvironmentVariable("LINKBRIDGE_TEST_GROUP_FIXTURE")=="1"){
++    string a=new('a',64),b=new('b',64);
++    using(service.Phones.Begin(a,"android",true,out _)){}
++    using(service.Phones.Begin(b,"ios",true,out _)){}
++    service.Groups.Save(null,"测试群",[PhoneDirectory.DeviceId(a),PhoneDirectory.DeviceId(b)]);
++}
+ if (args.Length > 2 && Uri.TryCreate(args[2], UriKind.Absolute, out var relayEndpoint))
+ {
+     var enrollmentCode = Environment.GetEnvironmentVariable("LINKBRIDGE_TEST_ENROLLMENT");
+diff --git a/desktop/LinkBridge.Windows/LinkBridge.Windows.csproj b/desktop/LinkBridge.Windows/LinkBridge.Windows.csproj
+index d0cd79e..aa6e82b 100644
+--- a/desktop/LinkBridge.Windows/LinkBridge.Windows.csproj
++++ b/desktop/LinkBridge.Windows/LinkBridge.Windows.csproj
+@@ -1,5 +1,5 @@
+ <Project Sdk="Microsoft.NET.Sdk">
+-  <PropertyGroup><Version>0.4.0</Version><ApplicationIcon>Assets/LinkBridge.ico</ApplicationIcon><OutputType>WinExe</OutputType><TargetFramework>net10.0-windows</TargetFramework><UseWPF>true</UseWPF><EnableWindowsTargeting>true</EnableWindowsTargeting><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings></PropertyGroup>
++  <PropertyGroup><Version>0.4.1</Version><ApplicationIcon>Assets/LinkBridge.ico</ApplicationIcon><OutputType>WinExe</OutputType><TargetFramework>net10.0-windows</TargetFramework><UseWPF>true</UseWPF><EnableWindowsTargeting>true</EnableWindowsTargeting><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings></PropertyGroup>
+   <ItemGroup><Resource Include="Assets/LinkBridge.ico"/><Resource Include="Assets/LinkBridge.png"/></ItemGroup>
+   <ItemGroup><PackageReference Include="QRCoder" Version="1.6.0"/><ProjectReference Include="../LinkBridge.Core/LinkBridge.Core.csproj"/></ItemGroup>
+ </Project>
+diff --git a/desktop/LinkBridge.Windows/MainWindow.xaml b/desktop/LinkBridge.Windows/MainWindow.xaml
+index 511743e..68bd0ec 100644
+--- a/desktop/LinkBridge.Windows/MainWindow.xaml
++++ b/desktop/LinkBridge.Windows/MainWindow.xaml
+@@ -10,22 +10,32 @@
+   <Grid Margin="24">
+     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+     <Border Padding="20,16" Background="#173B68" CornerRadius="15" Margin="0,0,0,18">
+-      <DockPanel LastChildFill="True"><Button DockPanel.Dock="Right" Content="关于" Click="ShowAbout" Margin="10,0,0,0" VerticalAlignment="Center"/><Button x:Name="UpdateButton" DockPanel.Dock="Right" Content="检查更新" Click="CheckUpdate" Margin="10,0,0,0" VerticalAlignment="Center"/><Border DockPanel.Dock="Right" CornerRadius="12" Background="#305B8A" Padding="14,8" VerticalAlignment="Center"><TextBlock Text="HTTPS 加密 · v0.4.0" Foreground="#E5F3FF" FontWeight="SemiBold"/></Border>
++      <DockPanel LastChildFill="True"><Button DockPanel.Dock="Right" Content="关于" Click="ShowAbout" Margin="10,0,0,0" VerticalAlignment="Center"/><Button x:Name="UpdateButton" DockPanel.Dock="Right" Content="检查更新" Click="CheckUpdate" Margin="10,0,0,0" VerticalAlignment="Center"/><Border DockPanel.Dock="Right" CornerRadius="12" Background="#305B8A" Padding="14,8" VerticalAlignment="Center"><TextBlock Text="HTTPS 加密 · v0.4.1" Foreground="#E5F3FF" FontWeight="SemiBold"/></Border>
+         <StackPanel Orientation="Horizontal"><Image Source="Assets/LinkBridge.png" Width="52" Height="52" Margin="0,0,14,0"/><StackPanel><TextBlock Text="LinkBridge" FontSize="29" FontWeight="Bold" Foreground="White"/><TextBlock Text="手机 ↔ 电脑  ·  跨设备互传" Foreground="#C3D9F4" FontSize="13" Margin="0,4,0,0"/></StackPanel></StackPanel>
+       </DockPanel>
+     </Border>
+     <Grid Grid.Row="1">
+       <Grid.ColumnDefinitions><ColumnDefinition Width="310"/><ColumnDefinition Width="18"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+-      <Border Background="White" CornerRadius="15" Padding="20">
+-        <ScrollViewer VerticalScrollBarVisibility="Auto"><StackPanel>
+-          <TextBlock Text="手机会话" FontSize="20" FontWeight="Bold"/>
+-          <TextBlock Text="点击手机切换独立聊天；旧版会话不隔离，请更新手机端" Foreground="#64748B" FontSize="12" Margin="0,4,0,8"/>
+-          <ListBox x:Name="Phones" SelectionChanged="PhoneChanged" DisplayMemberPath="Display" MinHeight="68" MaxHeight="180" BorderBrush="#CBD8E8" Padding="4"/>
+-          <Button Click="RenamePhone" Content="修改手机备注" Margin="0,6,0,0"/>
+-          <Button Click="SendGroup" Content="多选手机 · 群发" Margin="0,8,0,14" Style="{StaticResource Primary}"/>
++      <Border Background="White" CornerRadius="15" Padding="12">
++        <Grid><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
++        <StackPanel Grid.Row="0">
++          <DockPanel><Button DockPanel.Dock="Right" Click="CreateGroup" Content="＋ 建群" Padding="9,6" Style="{StaticResource Primary}"/><TextBlock Text="会话" FontSize="22" FontWeight="Bold" VerticalAlignment="Center"/></DockPanel>
++          <TextBox x:Name="SearchChats" TextChanged="SearchChatsChanged" Margin="0,9,0,8" Padding="8" ToolTip="搜索手机或群名称"/>
++        </StackPanel>
++        <ListBox x:Name="Phones" Grid.Row="1" PreviewMouseRightButtonDown="SelectContextChat" SelectionChanged="PhoneChanged" BorderThickness="0" ScrollViewer.HorizontalScrollBarVisibility="Disabled" Background="#F6F8FA">
++          <ListBox.GroupStyle><GroupStyle><GroupStyle.HeaderTemplate><DataTemplate><TextBlock Text="{Binding Name}" FontWeight="SemiBold" Foreground="#687B8A" Margin="7,12,0,4"/></DataTemplate></GroupStyle.HeaderTemplate></GroupStyle></ListBox.GroupStyle>
++          <ListBox.ItemContainerStyle><Style TargetType="ListBoxItem"><Setter Property="HorizontalContentAlignment" Value="Stretch"/><Setter Property="Padding" Value="7,8"/><Setter Property="Margin" Value="0,1"/><Setter Property="ContextMenu"><Setter.Value><ContextMenu><MenuItem Header="修改备注" Click="RenamePhone"/><MenuItem Header="设置联系人分组" Click="CategorizePhone"/><MenuItem Header="管理群成员" Click="ManageGroup"/></ContextMenu></Setter.Value></Setter></Style></ListBox.ItemContainerStyle>
++          <ListBox.ItemTemplate><DataTemplate><Grid><Grid.ColumnDefinitions><ColumnDefinition Width="52"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
++            <Grid Width="44" Height="44" HorizontalAlignment="Left"><Border Background="{Binding AvatarColor}" CornerRadius="9"><TextBlock Text="{Binding Avatar}" FontSize="19" Foreground="White" FontWeight="SemiBold" TextWrapping="NoWrap" VerticalAlignment="Center" HorizontalAlignment="Center"/></Border><Ellipse Fill="{Binding StatusColor}" Stroke="White" StrokeThickness="2" Width="12" Height="12" HorizontalAlignment="Right" VerticalAlignment="Bottom"/></Grid>
++            <StackPanel Grid.Column="1" VerticalAlignment="Center"><TextBlock Text="{Binding Name}" FontSize="15" FontWeight="SemiBold" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis"/><TextBlock Text="{Binding Detail}" FontSize="12" Foreground="#718096" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" Margin="0,4,0,0"/></StackPanel>
++          </Grid></DataTemplate></ListBox.ItemTemplate>
++        </ListBox>
++        <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto" MaxHeight="300"><StackPanel>
++          <WrapPanel Margin="0,8,0,6"><Button Click="RenamePhone" Content="备注" Padding="9,5" Margin="2"/><Button Click="CategorizePhone" Content="分组" Padding="9,5" Margin="2"/><Button Click="ManageGroup" Content="群管理" Padding="9,5" Margin="2"/><Button Click="SendGroup" Content="群发" Padding="9,5" Margin="2"/></WrapPanel>
++          <Expander Header="扫码添加手机 / 网络设置" IsExpanded="True" x:Name="PairingSection" FontWeight="SemiBold"><StackPanel Margin="0,9,0,0">
+           <TextBlock Text="扫码添加手机" FontSize="16" FontWeight="Bold"/>
+           <TextBlock Text="打开手机客户端，扫一扫即可配对" Foreground="#64748B" Margin="0,6,0,12"/>
+-          <Border Background="#F5F8FC" CornerRadius="12" Padding="12"><Image x:Name="PairingQr" Height="206" Width="206" Stretch="Uniform" RenderOptions.BitmapScalingMode="NearestNeighbor"/></Border>
++          <Border Background="#F5F8FC" CornerRadius="12" Padding="12"><Image x:Name="PairingQr" Height="150" Width="150" Stretch="Uniform" RenderOptions.BitmapScalingMode="NearestNeighbor"/></Border>
+           <TextBlock x:Name="PairingHint" Text="正在准备二维码…" FontSize="12" Foreground="#64748B" HorizontalAlignment="Center" Margin="0,8,0,16"/>
+           <TextBlock Text="电脑网络地址" FontWeight="SemiBold" Margin="0,0,0,6"/>
+           <ComboBox x:Name="Addresses" SelectionChanged="AddressChanged" Height="34" Padding="6"/>
+@@ -34,7 +44,7 @@
+           <Button x:Name="RetryButton" Click="RetryService" Content="重试服务" Visibility="Collapsed" Margin="0,8,0,0"/>
+           <Button x:Name="ActivateRemote" Click="ActivateRemoteClick" Content="首次激活异地互传" Visibility="Collapsed" Margin="0,8,0,0"/>
+           <TextBlock x:Name="MeshHint" Foreground="#45617E" FontSize="12" Margin="0,8,0,0"/><TextBlock Text="二维码包含配对密钥，请勿截图公开。" Foreground="#64748B" FontSize="11" Margin="0,10,0,0"/>
+-        </StackPanel></ScrollViewer>
++        </StackPanel></Expander></StackPanel></ScrollViewer></Grid>
+       </Border>
+       <Border Grid.Column="2" Background="White" CornerRadius="15" Padding="20">
+         <Grid>
+@@ -64,7 +74,7 @@
+               <DataTemplate>
+                 <Grid Margin="0,2">
+                   <Border x:Name="Avatar" Width="36" Height="36" HorizontalAlignment="Left" VerticalAlignment="Top" Background="#DCE8F7" CornerRadius="6" Margin="4,4,0,0">
+-                    <TextBlock Text="{Binding Direction}" FontSize="11" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="#315A82"/>
++                    <TextBlock Text="{Binding Direction}" TextTrimming="CharacterEllipsis" FontSize="10" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="#315A82"/>
+                   </Border>
+                   <Border x:Name="Bubble" HorizontalAlignment="Left" MaxWidth="370" CornerRadius="7" Background="White" Padding="12,9" Margin="50,0,50,0">
+                     <StackPanel>
+diff --git a/desktop/LinkBridge.Windows/MainWindow.xaml.cs b/desktop/LinkBridge.Windows/MainWindow.xaml.cs
+index ae02161..13292bf 100644
+--- a/desktop/LinkBridge.Windows/MainWindow.xaml.cs
++++ b/desktop/LinkBridge.Windows/MainWindow.xaml.cs
+@@ -1,6 +1,7 @@
+ using System.ComponentModel;
+ using System.Collections.ObjectModel;
+ using System.Windows.Controls;
++using System.Windows.Data;
+ using System.Windows.Media;
+ using System.IO;
+ using System.Text;
+@@ -18,10 +19,10 @@ public partial class MainWindow : Window
+     private bool closed, closing, ready, starting, checkingUpdate;
+     private string? pendingUpdate;
+     private string? phoneId;
+-    private bool syncingPhones;
++    private bool syncingPhones,hasShownPhone;
+     private string phoneSignature="";
+     private readonly Dictionary<string,string> drafts=new();
+-    private TransferStore? CurrentStore=>phoneId is null?null:service?.Phones.Find(phoneId);
++    private TransferStore? CurrentStore=>phoneId is null?null:phoneId.StartsWith("group:")?service?.Groups.Find(phoneId[6..])?.Store:service?.Phones.Find(phoneId);
+     private TransferStore RequireStore()=>CurrentStore??throw new InvalidOperationException("请先选择一台手机（扫码连接后显示）");
+     private string startupError = "";
+     private readonly ObservableCollection<Row> rows = new();
+@@ -64,6 +65,7 @@ public partial class MainWindow : Window
+                 try { if (service.RelayActivated) service.EnableRelay(relayEndpoint); } catch { /* LAN remains available. */ }
+             }
+             service.Phones.Changed += () => Dispatcher.InvokeAsync(()=>{RefreshPhones();RefreshHistory();});
++            service.Groups.Changed += () => Dispatcher.InvokeAsync(()=>{RefreshPhones();RefreshHistory();});
+             ready = true;
+             RetryButton.Visibility = Visibility.Collapsed;
+             StatusText.Text = $"连接服务正常 · HTTPS {service.Port}";
+@@ -179,34 +181,94 @@ public partial class MainWindow : Window
+         buttons.Children.Add(copy); buttons.Children.Add(browser); buttons.Children.Add(close);
+         panel.Children.Add(buttons); dialog.Content = panel; dialog.ShowDialog();
+     }
++    public sealed record ChatEntry(string Id,string Name,string Category,string Detail,bool Online,bool IsGroup)
++    {
++        public string Avatar=>IsGroup?"群":Name.Length==0?"手":Name[..1];
++        public string AvatarColor=>IsGroup?"#438C74":"#5687B5";
++        public string StatusColor=>Online?"#26AD72":"#9AA3AE";
++        public string Display=>Name+" · "+(IsGroup?Detail.Split(" · ")[0]:Online?"在线":"离线");
++    }
++    private void SelectContextChat(object sender,System.Windows.Input.MouseButtonEventArgs e)
++    {
++        if(e.OriginalSource is DependencyObject element&&ItemsControl.ContainerFromElement(Phones,element) is ListBoxItem item)item.IsSelected=true;
++    }
++    private void SearchChatsChanged(object sender,TextChangedEventArgs e){phoneSignature="";RefreshPhones();}
+     private void RefreshPhones()
+     {
+         if(service is null||closing)return;
+-        var devices=service.Phones.List();
+-        var signature=string.Join("|",devices.Select(p=>$"{p.Id}:{p.Online}:{p.Name}"));
++        var phones=service.Phones.List();
++        string Summary(TransferStore store,string status){
++            var item=store.List().FirstOrDefault();
++            return status+(item==null?"":" · "+(item.Kind=="file"?"[文件] "+item.Name:item.Text.Replace("\r"," ").Replace("\n"," ")));
++        }
++        var devices=phones.Select(p=>new ChatEntry(p.Id,p.Name,p.Category,Summary(p.Store,p.Online?"在线":"离线"),p.Online,false))
++          .Concat(service.Groups.List().Select(g=>new ChatEntry("group:"+g.Id,g.Name,"群聊",Summary(g.Store,$"{g.Members.Length+1} 人"),phones.Any(p=>g.Members.Contains(p.Id)&&p.Online),true))).ToArray();
++        var search=SearchChats.Text.Trim();
++        var visible=devices.Where(p=>p.Name.Contains(search,StringComparison.CurrentCultureIgnoreCase)).OrderBy(p=>p.Category).ThenBy(p=>p.Name).ToArray();
++        var signature=search+"|"+string.Join("|",visible.Select(p=>$"{p.Id}:{p.Online}:{p.Name}:{p.Category}:{p.Detail}"));
+         if(signature==phoneSignature)return;
+         phoneSignature=signature;
+         syncingPhones=true;
+         try{
+-            Phones.ItemsSource=devices;
+-            Phones.SelectedItem=devices.FirstOrDefault(p=>p.Id==phoneId);
++            var view=new ListCollectionView(visible);
++            view.GroupDescriptions.Add(new PropertyGroupDescription(nameof(ChatEntry.Category)));
++            Phones.ItemsSource=view;
++            Phones.SelectedItem=visible.FirstOrDefault(p=>p.Id==phoneId);
+         }finally{syncingPhones=false;}
+         if(phoneId is not null&&!devices.Any(p=>p.Id==phoneId)){
+             drafts[phoneId]=MessageInput.Text;phoneId=null;MessageInput.Clear();rows.Clear();
+         }
+-        if(phoneId is null && devices.Length==1 && devices[0].Id!=PhoneDirectory.LegacyId)Phones.SelectedIndex=0;
+-        ChatTitle.Text=devices.FirstOrDefault(p=>p.Id==phoneId)?.Display??"请选择手机会话";
++        if(!hasShownPhone&&phones.Any(p=>p.Id!=PhoneDirectory.LegacyId)){hasShownPhone=true;PairingSection.IsExpanded=false;}
++        if(phoneId is null&&visible.Length==1&&visible[0].Id!=PhoneDirectory.LegacyId)Phones.SelectedIndex=0;
++        ChatTitle.Text=devices.FirstOrDefault(p=>p.Id==phoneId)?.Display??"请选择会话";
+     }
+     private void PhoneChanged(object sender,SelectionChangedEventArgs e)
+     {
+-        if(syncingPhones||Phones.SelectedItem is not PhoneDirectory.Phone phone)return;
++        if(syncingPhones||Phones.SelectedItem is not ChatEntry phone)return;
+         if(phoneId==phone.Id)return;
+         if(phoneId is not null)drafts[phoneId]=MessageInput.Text;
+         phoneId=phone.Id;
+         MessageInput.Text=drafts.GetValueOrDefault(phone.Id,"");
+         ChatTitle.Text=phone.Display;
+-        rows.Clear();
+-        RefreshHistory();
++        rows.Clear();RefreshHistory();
++    }
++    private void CategorizePhone(object sender,RoutedEventArgs e)
++    {
++        if(service is null||Phones.SelectedItem is not ChatEntry phone||phone.IsGroup||phone.Id==PhoneDirectory.LegacyId)return;
++        var values=PromptFields("设置分组（同名归入同一组）","分组名称（留空为未分组）");
++        if(values==null)return;
++        try{service.Phones.Categorize(phone.Id,values[0]);RefreshPhones();}catch(Exception error){StatusText.Text=error.Message;}
++    }
++    private void CreateGroup(object sender,RoutedEventArgs e)=>EditGroup(null);
++    private void ManageGroup(object sender,RoutedEventArgs e)
++    {
++        if(service is null||Phones.SelectedItem is not ChatEntry {IsGroup:true} entry)return;
++        EditGroup(service.Groups.Find(entry.Id[6..]));
++    }
++    private void EditGroup(GroupDirectory.Group? group)
++    {
++        if(service is null)return;
++        var devices=service.Phones.List().Where(p=>p.Id!=PhoneDirectory.LegacyId).ToArray();
++        if(devices.Length==0){MessageBox.Show(this,"请先扫码添加手机。");return;}
++        var dialog=new Window{Title=group==null?"创建群聊":"管理群聊",Owner=this,Width=400,Height=460,WindowStartupLocation=WindowStartupLocation.CenterOwner};
++        var panel=new DockPanel{Margin=new Thickness(15)};
++        var top=new StackPanel();DockPanel.SetDock(top,Dock.Top);panel.Children.Add(top);
++        top.Children.Add(new TextBlock{Text="群名称"});var name=new TextBox{Text=group?.Name??"",MaxLength=60,Padding=new Thickness(8),Margin=new Thickness(0,5,0,10)};top.Children.Add(name);
++        top.Children.Add(new TextBlock{Text="成员可共享群内全部历史和文件；移出后不能再从电脑下载。",TextWrapping=TextWrapping.Wrap,Foreground=Brushes.DarkSlateGray,Margin=new Thickness(0,0,0,10)});
++        var footer=new StackPanel();DockPanel.SetDock(footer,Dock.Bottom);panel.Children.Add(footer);
++        var save=new Button{Content="保存群聊",IsDefault=true,Margin=new Thickness(0,8,0,0)};footer.Children.Add(save);
++        var scroll=new ScrollViewer{VerticalScrollBarVisibility=ScrollBarVisibility.Auto};var members=new StackPanel();scroll.Content=members;panel.Children.Add(scroll);
++        var checks=devices.Select(p=>new CheckBox{Content=p.Display,Tag=p.Id,IsChecked=group?.Members.Contains(p.Id)==true,Margin=new Thickness(5,7,5,7)}).ToArray();
++        foreach(var check in checks)members.Children.Add(check);
++        save.Click+=(_,_)=>{
++            try{var result=service.Groups.Save(group?.Id,name.Text,checks.Where(c=>c.IsChecked==true).Select(c=>(string)c.Tag));
++                dialog.DialogResult=true;phoneSignature="";RefreshPhones();Phones.SelectedItem=Phones.Items.Cast<ChatEntry>().FirstOrDefault(c=>c.Id=="group:"+result.Id);}
++            catch(Exception ex){MessageBox.Show(dialog,ex.Message);}
++        };
++        if(group!=null){var remove=new Button{Content="解散群聊",Margin=new Thickness(0,8,0,0)};footer.Children.Add(remove);remove.Click+=(_,_)=>{
++            if(MessageBox.Show(dialog,"解散后所有手机不能再访问群聊。电脑文件保留。","解散群聊",MessageBoxButton.YesNo)==MessageBoxResult.Yes){service.Groups.Remove(group.Id);dialog.DialogResult=true;RefreshPhones();}
++        };}
++        dialog.Content=panel;dialog.ShowDialog();
+     }
+     private void RefreshHistory()
+     {
+@@ -346,7 +408,7 @@ public partial class MainWindow : Window
+     }
+     private void RenamePhone(object sender,RoutedEventArgs args)
+     {
+-        if(service is null||Phones.SelectedItem is not PhoneDirectory.Phone phone||phone.Id==PhoneDirectory.LegacyId)return;
++        if(service is null||Phones.SelectedItem is not ChatEntry phone||phone.IsGroup||phone.Id==PhoneDirectory.LegacyId)return;
+         var dialog=new Window{Title="手机备注",Owner=this,Width=380,SizeToContent=SizeToContent.Height,WindowStartupLocation=WindowStartupLocation.CenterOwner};
+         var panel=new StackPanel{Margin=new Thickness(16)};
+         var input=new TextBox{Text=phone.Name,MaxLength=60,Padding=new Thickness(8)};
+@@ -605,7 +667,7 @@ public partial class MainWindow : Window
+         public bool IsVideo=>MediaKind=="video";
+         public string Duration=>Item.DurationSeconds is int d?$"{d/60}:{d%60:00}":"";
+         public string Time=>Item.Time.ToLocalTime().ToString("MM-dd HH:mm");
+-        public string Direction=>IsOutgoing?"电脑":"手机";
++        public string Direction=>IsOutgoing?"电脑":Item.SenderName??"手机";
+         public string Content=>IsFile?Item.Name:Item.Text;
+         public string Size=>!IsFile?"":Item.Size<1024?$"{Item.Size} B":Item.Size<1048576?$"{Item.Size/1024.0:F1} KB":$"{Item.Size/1048576.0:F1} MB";
+         public string Icon=>MediaKind switch{"audio"=>"♫","contact"=>"♙","location"=>"⬤","image"=>"▧","video"=>"▶",_=>"▤"};
+diff --git a/mobile/lib/main.dart b/mobile/lib/main.dart
+index f607b98..fbd85cd 100644
+--- a/mobile/lib/main.dart
++++ b/mobile/lib/main.dart
+@@ -54,7 +54,8 @@ class _PeerSummary {
+   final String status,detail;
+   final bool online,busy;
+   final DateTime? last;
+-  const _PeerSummary(this.status,this.detail,this.online,this.busy,this.last);
++  final List<GroupInfo> groups;
++  const _PeerSummary(this.status,this.detail,this.online,this.busy,this.last,[this.groups=const []]);
+ }
+ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver {
+   late final DeviceDirectory _directory;
+@@ -109,6 +110,10 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
+       await WidgetsBinding.instance.endOfFrame;
+       final chat=_chatKeys[peer.id]?.currentState;
+       if(chat==null||!mounted)return;
++      if(chat._groupId!=null){
++        await chat._selectConversation(null);
++        if(chat._groupId!=null)return;
++      }
+       await chat._sendImported(batch,(attachment){
+         if(mounted)setState(()=>_shared.remove(attachment));
+       });
+@@ -137,6 +142,12 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
+     setState(()=>_peers[index]=old.updated(pairing,name));unawaited(_save());
+   }
+   void _open(String id){FocusManager.instance.primaryFocus?.unfocus();setState(()=>_selected=id);}
++  Future<void> _openChat(String id,String? group) async {
++    _open(id);
++    await WidgetsBinding.instance.endOfFrame;
++    final chat=_chatKeys[id]?.currentState;
++    if(chat!=null&&mounted)await chat._selectConversation(group);
++  }
+   void _back(){FocusManager.instance.primaryFocus?.unfocus();setState(()=>_selected=null);}
+   Future<void> _add(String raw) async{
+     try{
+@@ -230,8 +241,8 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
+       ])):ListView.separated(padding:const EdgeInsets.symmetric(vertical:8),itemCount:_peers.length,separatorBuilder:(_,__)=>const Divider(height:1,indent:80,color:Color(0xFFE5E9EF)),itemBuilder:(ctx,i){
+         final peer=_orderedPeers[i];final summary=_summaries[peer.id];final online=summary?.online==true;
+         final last=summary?.last?.toLocal();final time=last==null?'':'${last.hour.toString().padLeft(2,'0')}:${last.minute.toString().padLeft(2,'0')}';
+-        return Material(color:Colors.white,child:ListTile(contentPadding:const EdgeInsets.symmetric(horizontal:16,vertical:10),
+-          onTap:()=>_open(peer.id),onLongPress:()=>_manage(peer),
++        return Material(color:Colors.white,child:Column(children:[ListTile(contentPadding:const EdgeInsets.symmetric(horizontal:16,vertical:10),
++          onTap:()=>_openChat(peer.id,null),onLongPress:()=>_manage(peer),
+           leading:Stack(clipBehavior:Clip.none,children:[
+             Container(width:54,height:54,decoration:BoxDecoration(color:const Color(0xFFE0ECF9),borderRadius:BorderRadius.circular(9)),child:const Icon(Icons.desktop_windows_rounded,color:Color(0xFF315A82),size:31)),
+             Positioned(bottom:-1,right:-1,child:Container(width:13,height:13,decoration:BoxDecoration(color:online?const Color(0xFF23A36D):const Color(0xFF9099A5),shape:BoxShape.circle,border:Border.all(color:Colors.white,width:2))))
+@@ -239,7 +250,13 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
+           title:Text(peer.displayName,maxLines:1,overflow:TextOverflow.ellipsis,style:const TextStyle(fontSize:17,fontWeight:FontWeight.w600)),
+           subtitle:Text('${summary?.status??'正在连接'}${summary?.detail.isNotEmpty==true?' · ${summary!.detail}':''}',maxLines:1,overflow:TextOverflow.ellipsis),
+           trailing:SizedBox(width:48,child:Column(mainAxisSize:MainAxisSize.min,children:[Text(time,style:const TextStyle(fontSize:11,color:Colors.grey)),if(summary?.busy==true)const Icon(Icons.swap_horiz,color:Color(0xFF159B57),size:18)else GestureDetector(onTap:()=>_manage(peer),child:const Padding(padding:EdgeInsets.symmetric(vertical:8,horizontal:6),child:Icon(Icons.more_horiz,size:19)))])),
+-        ));
++        ),
++        for(final g in summary?.groups??<GroupInfo>[]) ListTile(
++          dense:true,contentPadding:const EdgeInsets.only(left:32,right:16),
++          leading:const CircleAvatar(backgroundColor:Color(0xFFE1F1E8),child:Icon(Icons.groups,color:Color(0xFF438C74))),
++          title:Text(g.name,maxLines:1,overflow:TextOverflow.ellipsis),subtitle:Text('${g.memberCount} 人 · ${peer.displayName}'),
++          onTap:()=>_openChat(peer.id,g.id)),
++        ]));
+       })),
+     ])),
+   );
+@@ -375,8 +392,14 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
+   final _inputFocus=FocusNode();
+   final _attachments=AttachmentPicker();
+   final _storage=const FlutterSecureStorage();
+-  late final SessionHistory _history;
+-  late final LocalAttachmentStore _attachmentsOnDisk;
++  late SessionHistory _history;
++  late LocalAttachmentStore _attachmentsOnDisk;
++  String? _groupId;
++  List<GroupInfo> _groups=[];
++  final Map<String,String> _drafts={};
++  final Map<String,Map<String,PendingFile>> _pendingByConversation={};
++  String get _conversationKey=>LinkService.conversationKey(widget.record.id,_groupId);
++  String get _groupName{for(final g in _groups){if(g.id==_groupId)return g.name;}return "群聊";}
+   LinkService? _service;
+   late Pairing _remembered;
+   bool _connecting=false,_busy=false,_refreshing=false,_foreground=true;
+@@ -384,6 +407,7 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
+   late String _deviceName;
+   String _phoneLabel='';
+   Timer? _timer;
++  bool _eventDirty = false;
+   String _status='已配对 · 正在连接';
+   String? _connectionError;
+   bool get _connected=>_service!=null&&!_status.startsWith('连接中断');
+@@ -408,7 +432,12 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
+     _inputFocus.addListener((){if(_inputFocus.hasFocus&&mounted&&(_panelOpen||_emojiOpen))setState((){_panelOpen=false;_emojiOpen=false;});});
+     _restoreFavorites();
+     unawaited(_loadHistory());
+-    _timer=Timer.periodic(const Duration(seconds:3),(_){if(widget.autoConnect&&_foreground&&(widget.active||DateTime.now().difference(_lastRefresh)>=_hiddenInterval))unawaited(_refresh());});
++    _timer=Timer.periodic(const Duration(seconds:3),(_){
++      if(!widget.autoConnect||!_foreground)return;
++      _ensureEvents();
++      final interval=_service?.eventsHealthy==true?const Duration(seconds:60):(widget.active?const Duration(seconds:3):_hiddenInterval);
++      if(_eventDirty||DateTime.now().difference(_lastRefresh)>=interval)unawaited(_refresh());
++    });
+     WidgetsBinding.instance.addPostFrameCallback((_) {if(mounted){_notify();if(widget.autoConnect)unawaited(_refresh());}});
+   }
+   @override void didUpdateWidget(covariant _DeviceChatPage oldWidget){
+@@ -417,18 +446,29 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
+   }
+   @override void didChangeAppLifecycleState(AppLifecycleState state){
+     _foreground=state==AppLifecycleState.resumed;
+-    if(_foreground&&widget.autoConnect)unawaited(_refresh());
++    if(_foreground&&widget.autoConnect){_ensureEvents();unawaited(_refresh());}
++    else {_service?.stopEvents();}
++  }
++  void _ensureEvents(){
++    final service=_service;
++    if(!_foreground||service==null||!mounted||!widget.autoConnect)return;
++    service.startEvents((){
++      if(!mounted||!_foreground||!identical(service,_service))return;
++      _eventDirty=true;
++      if(!_refreshing&&!_busy&&!_connecting)unawaited(_refresh());
++    });
+   }
+   Future<void> _loadHistory() async {
+-    final cached=await _history.load();
+-    if(mounted&&!_hasSynced&&cached.isNotEmpty){setState(()=>_items=cached);_seenFiles.addAll(cached.where((x)=>x.kind=='file').map((x)=>x.id));_historySignature=_signature(cached);_hasSynced=true;_notify();}
++    final history=_history;
++    final cached=await history.load();
++    if(mounted&&identical(history,_history)&&!_hasSynced&&cached.isNotEmpty){setState(()=>_items=cached);_seenFiles.addAll(cached.where((x)=>x.kind=='file').map((x)=>x.id));_historySignature=_signature(cached);_hasSynced=true;_notify();}
+   }
+   String _signature(List<TransferItem> records)=>records.take(100).map((x)=>"${x.id}:${x.previewSha256??''}").join("|");
+   void _notify(){
+     if(!mounted)return;
+     final recent=_items.isEmpty?null:_items.first;
+     widget.onSummary(widget.record.id,_PeerSummary(_connected?(_route+' · 在线'):(_connecting?'正在连接':'未连接 · 自动重试'),
+-      _busy?'正在传输':recent==null?'':recent.kind=='file'?'[文件] ${recent.name}':recent.text,_connected,_busy,recent?.time));
++      _busy?'正在传输':recent==null?'':recent.kind=='file'?'[文件] ${recent.name}':recent.text,_connected,_busy,recent?.time,List<GroupInfo>.of(_groups)));
+   }
+   Future<void> _persist(Pairing pairing) async {
+     _remembered=pairing;
+@@ -450,6 +490,7 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
+       if (!mounted) { peer.service.close(); return; }
+       _service?.close();
+       _service = peer.service;
++      _service!.groupId=_groupId;
+       _deviceName = peer.name;
+       _lastHealth = DateTime.now();
+       await _persist(peer.pairing);
+@@ -463,6 +504,43 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
+     }
+   }
+ 
++  void _resetConversation(String? group){
++    final previous=_conversationKey;
++    _drafts[previous]=_message.text;
++    _pendingByConversation[previous]=Map.of(_pending);
++    _groupId=group;_service?.groupId=group;
++    _historyRevision++;_hasSynced=false;_historySignature="";
++    _history=SessionHistory(_conversationKey);_attachmentsOnDisk=LocalAttachmentStore(_conversationKey);
++    _items=[];_favorites.clear();_previewCache.clear();_progressById.clear();_pending.clear();_seenFiles.clear();_autoReceiveQueue.clear();
++    _pending.addAll(_pendingByConversation[_conversationKey]??{});
++    for(final p in _pending.values)_progressById[p.item.id]=FileTransferProgress('发送失败 · 点击重试',0,p.item.size,failed:true);
++    _message.text=_drafts[_conversationKey]??'';
++    _panelOpen=false;_emojiOpen=false;
++    unawaited(_restoreFavorites());unawaited(_loadHistory());
++  }
++  Future<void> _chooseConversation() async {
++    if(_busy||_connecting||_refreshing)return;
++    final chosen=await showModalBottomSheet<String>(context:context,builder:(ctx)=>SafeArea(child:ListView(shrinkWrap:true,children:[
++      const ListTile(title:Text('选择会话')),
++      ListTile(leading:const Icon(Icons.computer),title:Text(widget.record.displayName),subtitle:const Text('与电脑私聊'),onTap:()=>Navigator.pop(ctx,'')),
++      for(final g in _groups)ListTile(leading:const Icon(Icons.groups),title:Text(g.name),subtitle:Text('${g.memberCount} 人 · 群聊'),onTap:()=>Navigator.pop(ctx,g.id)),
++    ])));
++    if(chosen==null||!mounted)return;
++    await _selectConversation(chosen.isEmpty?null:chosen);
++  }
++  Future<void> _selectConversation(String? id) async {
++    if(!mounted||id==_groupId)return;
++    // A running send must retain its original conversation.
++    if(_busy){ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('传输中，请等待完成后再切换群聊。')));return;}
++    if(_connecting||_refreshing){
++      for(var i=0;i<30&&mounted&&(_connecting||_refreshing)&&!_busy;i++)await Future<void>.delayed(const Duration(milliseconds:200));
++    }
++    if(!mounted||_busy||_connecting||_refreshing)return;
++    if(id!=null&&!_groups.any((g)=>g.id==id))return;
++    setState(()=>_resetConversation(id));
++    _inputFocus.unfocus();
++    await _refresh();
++  }
+   String _friendlyError(Object e) {
+     if (e is HandshakeException) return '加密连接失败。请确认两端版本和电脑身份，必要时重新扫码。';
+     if (e is SocketException || e is TimeoutException) return _networkHelp;
+@@ -475,6 +553,7 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
+     if (_refreshing || _connecting || _busy || !mounted || !widget.autoConnect) return;
+     _lastRefresh=DateTime.now();
+     _refreshing = true;
++    _eventDirty = false;
+     LinkService? service = _service;
+     try {
+       if (service == null) {
+@@ -484,6 +563,14 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
+       }
+       if (service == null || !mounted) return;
+       // Bound disconnected Wi-Fi polling so the next retry reaches the mesh quickly.
++      final available=await service.groups().timeout(const Duration(seconds:8));
++      if(!mounted||!identical(service,_service))return;
++      if(_groupId!=null&&!available.any((g)=>g.id==_groupId)){
++        // Exit a revoked/dissolved group immediately; cached prior files stay local.
++        _resetConversation(null);
++        if(widget.active)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('群聊已解散或你已被移出群聊。')));
++      }
++      _groups=available;
+       final revision = _historyRevision;
+       final data = await service.items().timeout(const Duration(seconds: 6));
+       if (mounted && identical(service, _service) && revision==_historyRevision) {
+@@ -512,7 +599,7 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
+           try {
+             final direct = await ConnectionRouter.connect(_remembered, allowRelay:false,phoneCredential:await PhoneIdentity.credential(_remembered.pin));
+             if (mounted && !_busy && identical(service, _service)) {
+-              _service = direct.service; _deviceName = direct.name; service.close();
++              _service = direct.service; _service!.groupId=_groupId; _deviceName = direct.name; service.close();
+               service = direct.service;
+               await _persist(direct.pairing);
+               if (mounted) setState(() => _status = '已连接 · $_deviceName');
+@@ -537,7 +624,7 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
+       }
+     } finally {
+       _refreshing = false;
+-      if(mounted){_notify();if(_foreground&&_connected&&_autoReceiveQueue.isNotEmpty)unawaited(_receiveQueued());}
++      if(mounted){_ensureEvents();_notify();if(_foreground&&_connected&&_autoReceiveQueue.isNotEmpty)unawaited(_receiveQueued());else if(_foreground&&_eventDirty&&!_busy)unawaited(_refresh());}
+     }
+   }
+ 
+@@ -619,20 +706,21 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
+ 
+   Future<void> _restoreFavorites() async {
+     try {
+-      var saved=await _storage.read(key:'favorites-v2-${widget.record.id}');
+-      if(saved==null){
++      final scope=_conversationKey;
++      var saved=await _storage.read(key:'favorites-v2-$scope');
++      if(saved==null&&_groupId==null){
+         final legacy=await _storage.read(key:'pairing');
+         if(legacy!=null&&Pairing.parse(legacy).pin==widget.record.id){
+           saved=await _storage.read(key:'favorites-v1');
+-          if(saved!=null)await _storage.write(key:'favorites-v2-${widget.record.id}',value:saved);
++          if(saved!=null)await _storage.write(key:'favorites-v2-$_conversationKey',value:saved);
+         }
+       }
+-      if(saved!=null&&mounted)setState(()=>_favorites.addAll((jsonDecode(saved!) as List).whereType<String>()));
++      if(saved!=null&&mounted&&scope==_conversationKey)setState(()=>_favorites.addAll((jsonDecode(saved!) as List).whereType<String>()));
+     }catch(_){}
+   }
+   Future<void> _toggleFavorite(TransferItem item) async {
+     setState((){if(!_favorites.add(item.id))_favorites.remove(item.id);});
+-    try{await _storage.write(key:'favorites-v2-${widget.record.id}',value:jsonEncode(_favorites.toList()));}catch(_){}
++    try{await _storage.write(key:'favorites-v2-$_conversationKey',value:jsonEncode(_favorites.toList()));}catch(_){}
+   }
+   Future<Uint8List?>? _preview(TransferItem item) {
+     final hash=item.previewSha256;
+@@ -719,7 +807,7 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
+       ListTile(leading:Icon(_favorites.contains(item.id)?Icons.star:Icons.star_border),title:Text(_favorites.contains(item.id)?'取消收藏':'收藏'),onTap:()=>Navigator.pop(ctx,'favorite')),
+       if(item.kind=='file')ListTile(leading:const Icon(Icons.download),title:const Text('保存原文件'),onTap:()=>Navigator.pop(ctx,'save'))
+       else ListTile(leading:const Icon(Icons.copy),title:const Text('复制文字'),onTap:()=>Navigator.pop(ctx,'copy')),
+-      ListTile(leading:const Icon(Icons.delete_outline,color:Colors.red),title:const Text('删除记录',style:TextStyle(color:Colors.red)),onTap:()=>Navigator.pop(ctx,'delete')),
++      if(_groupId==null||item.direction=='phone')ListTile(leading:const Icon(Icons.delete_outline,color:Colors.red),title:const Text('删除记录',style:TextStyle(color:Colors.red)),onTap:()=>Navigator.pop(ctx,'delete')),
+     ])));
+     if(!mounted||action==null)return;
+     if(action=='favorite')await _toggleFavorite(item);
+@@ -730,9 +818,10 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
+   Future<void> _deleteRecords([TransferItem? item]) async {
+     if (_busy || !mounted) return;
+     final all=item==null;
++    if(_groupId!=null&&(all||item.direction!='phone'))return;
+     final confirmed=await showDialog<bool>(context:context,builder:(ctx)=>AlertDialog(
+       title:Text(all?'清空当前会话记录？':'删除这条记录？'),
+-      content:const Text('手机和这台电脑的聊天记录将同步删除。原文件、另存文件保留，其他电脑不受影响。请在电脑在线时操作。'),
++      content:Text(_groupId!=null?'这条你发送的群消息将在所有群成员的聊天记录中删除，已保存的文件不会删除。':'手机和这台电脑的聊天记录将同步删除。原文件、另存文件保留，其他电脑不受影响。请在电脑在线时操作。'),
+       actions:[TextButton(onPressed:()=>Navigator.pop(ctx,false),child:const Text('取消')),
+         FilledButton(onPressed:()=>Navigator.pop(ctx,true),child:Text(all?'清空记录':'删除'))]));
+     if(confirmed!=true||!mounted)return;
+@@ -745,7 +834,7 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
+         else{_items.removeWhere((x)=>x.id==item.id);_autoReceiveQueue.remove(item.id);_favorites.remove(item.id);_progressById.remove(item.id);_previewCache.removeWhere((key,_)=>key.startsWith('${item.id}:'));}
+       });
+       await _history.save(_items);_historySignature=_signature(_items);
+-      try{await _storage.write(key:'favorites-v2-${widget.record.id}',value:jsonEncode(_favorites.toList()));}catch(_){}
++      try{await _storage.write(key:'favorites-v2-$_conversationKey',value:jsonEncode(_favorites.toList()));}catch(_){}
+     });
+   }
+ 
+@@ -806,9 +895,9 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
+     appBar: AppBar(backgroundColor:const Color(0xFF173B68),foregroundColor:Colors.white,
+       leading:IconButton(onPressed:widget.onBack,icon:const Icon(Icons.arrow_back),tooltip:'返回电脑列表'),
+       title:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[
+-        Text(widget.record.displayName,maxLines:1,overflow:TextOverflow.ellipsis,style:const TextStyle(fontWeight:FontWeight.bold,fontSize:19)),
+-        Text(_connected?'在线 · $_route · 手机 $_phoneLabel':'未连接 · 自动重试',style:const TextStyle(fontSize:12,color:Color(0xFFC3D9F4)))
+-      ]),actions:[IconButton(onPressed:()=>_refresh(forceHealth:true),icon:const Icon(Icons.refresh),tooltip:'重新连接'),IconButton(onPressed:_busy?null:()=>_deleteRecords(),icon:const Icon(Icons.delete_sweep_outlined),tooltip:'清空记录')]),
++        Text(_groupId==null?widget.record.displayName:_groupName,maxLines:1,overflow:TextOverflow.ellipsis,style:const TextStyle(fontWeight:FontWeight.bold,fontSize:19)),
++        Text(_groupId!=null?'群聊 · ${widget.record.displayName}':_connected?'在线 · $_route · 手机 $_phoneLabel':'未连接 · 自动重试',style:const TextStyle(fontSize:12,color:Color(0xFFC3D9F4)))
++      ]),actions:[IconButton(onPressed:()=>_refresh(forceHealth:true),icon:const Icon(Icons.refresh),tooltip:'重新连接'),IconButton(onPressed:_busy?null:_chooseConversation,icon:const Icon(Icons.groups_outlined),tooltip:'电脑私聊与群聊'),if(_groupId==null)IconButton(onPressed:_busy?null:()=>_deleteRecords(),icon:const Icon(Icons.delete_sweep_outlined),tooltip:'清空记录')]),
+     body: SafeArea(child:Column(children:[
+       if(!_connected)Container(color:const Color(0xFFFFF4DB),width:double.infinity,padding:const EdgeInsets.all(10),child:Text(_connecting?'正在连接电脑…':_connectionError??'已记住这台电脑，电脑在线后将自动连接。',style:const TextStyle(fontSize:12))),
+       Expanded(child: Container(color: const Color(0xFFECECEC),child:visibleItems.isEmpty
+diff --git a/mobile/lib/services/link_service.dart b/mobile/lib/services/link_service.dart
+index 212711c..2098e17 100644
+--- a/mobile/lib/services/link_service.dart
++++ b/mobile/lib/services/link_service.dart
+@@ -1,3 +1,4 @@
++import 'dart:async';
+ import 'dart:convert';
+ import 'dart:io';
+ import 'dart:typed_data';
+@@ -7,36 +8,69 @@ import 'transfer_item.dart';
+ export 'transfer_item.dart';
+ import 'pairing.dart';
+ import 'relay_tunnel.dart';
++import 'record_events.dart';
++
++class GroupInfo {
++  final String id, name;
++  final int memberCount;
++  GroupInfo.fromJson(Map<String,dynamic> j):id=j["id"] as String,name=j["name"] as String,memberCount=j["memberCount"] as int;
++}
+ 
+ typedef Progress = void Function(int transferred, int total);
+ 
+ class LinkService {
+   static const maxBytes = 512 * 1024 * 1024;
+   final Pairing pairing;
+-  final HttpClient _client = HttpClient(context: SecurityContext(withTrustedRoots: false));
++  late final HttpClient _client;
++  RecordEvents? _events;
++  bool _supportsEvents = false;
++  bool _supportsGroups = false;
++  String? groupId;
++  static String conversationKey(String pin,String? group)=>group==null?pin:sha256.convert(utf8.encode("$pin:$group")).toString();
++  bool _closed = false;
++  DateTime _nextEventAttempt = DateTime.fromMillisecondsSinceEpoch(0);
++  bool get eventsHealthy => _events?.healthy == true;
+   final RelayTunnel? relay;
+   final String? phoneCredential;
+   bool get isRelayed => relay != null;
+   LinkService(this.pairing, {this.relay,this.phoneCredential}) {
+-    _client.findProxy = (_) => 'DIRECT';
+-    _client.connectionTimeout = const Duration(seconds: 8);
+-    _client.idleTimeout = const Duration(seconds: 15);
+-    _client.badCertificateCallback = (cert, host, port) =>
++    _client = _newClient();
++  }
++  HttpClient _newClient() {
++    final client = HttpClient(context: SecurityContext(withTrustedRoots: false));
++    client.findProxy = (_) => 'DIRECT';
++    client.connectionTimeout = const Duration(seconds: 8);
++    client.idleTimeout = const Duration(seconds: 15);
++    client.badCertificateCallback = (cert, host, port) =>
+         host == pairing.uri.host &&
+         port == pairing.uri.port &&
+         sha256.convert(cert.der).toString() == pairing.pin &&
+         DateTime.now().isAfter(cert.startValidity) &&
+         DateTime.now().isBefore(cert.endValidity);
++    return client;
+   }
+-  void close() { _client.close(force: true); relay?.close(); }
++  void startEvents(void Function() invalidate) {
++    if (_closed || !_supportsEvents || phoneCredential == null ||
++      (_events != null && !_events!.finished) || DateTime.now().isBefore(_nextEventAttempt)) return;
++    _nextEventAttempt = DateTime.now().add(const Duration(seconds: 30));
++    final events = RecordEvents(_newClient(), pairing.uri.replace(scheme: 'wss', path: '/api/events'),
++      {'Authorization': 'Bearer ${pairing.key}', 'X-LinkBridge-Phone': phoneCredential!, 'X-LinkBridge-Platform': Platform.operatingSystem}, invalidate);
++    _events = events;
++    unawaited(events.run());
++  }
++  void stopEvents() { _events?.stop(); _events = null; _nextEventAttempt = DateTime.fromMillisecondsSinceEpoch(0); }
++  void close() { _closed = true; stopEvents(); _client.close(force: true); relay?.close(); }
+ 
+   Future<HttpClientRequest> _request(String method, String route,
+       {Map<String, String>? query}) async {
+     final uri = pairing.uri.replace(path: route, queryParameters: query);
+     final request = await _client.openUrl(method, uri).timeout(const Duration(seconds: 12));
+     request.followRedirects = false;
++    // Idle HTTPS keep-alive streams must not consume scarce remote relay slots.
++    if (isRelayed) request.persistentConnection = false;
+     request.headers.set('Authorization', 'Bearer ${pairing.key}');
+     if(phoneCredential!=null){request.headers.set('X-LinkBridge-Phone',phoneCredential!);request.headers.set('X-LinkBridge-Platform',Platform.operatingSystem);}
++    if(groupId!=null && route!="/api/health" && route!="/api/groups")request.headers.set("X-LinkBridge-Group",groupId!);
+     return request;
+   }
+ 
+@@ -52,12 +86,20 @@ class LinkService {
+ 
+   Future<({String device, List<String> addresses})> healthDetails() async {
+     final data = await _json(await _request('GET', '/api/health')) as Map<String, dynamic>;
++    _supportsEvents = data['recordEvents'] == true;
++    _supportsGroups = data['groupChats'] == true;
+     final addresses = data['addresses'];
+     return (device: data['device'] as String, addresses: addresses is List ? addresses.whereType<String>().toList() : <String>[]);
+   }
+ 
+   Future<String> health() async => (await healthDetails()).device;
+ 
++  Future<List<GroupInfo>> groups() async {
++    if(!_supportsGroups || phoneCredential==null)return [];
++    final data=await _json(await _request("GET","/api/groups")) as List;
++    return data.map((x)=>GroupInfo.fromJson(Map<String,dynamic>.from(x as Map))).toList();
++  }
++
+   Future<List<TransferItem>> items() async {
+     final data = await _json(await _request('GET', '/api/items')) as List;
+     return data.map((x) => TransferItem.fromJson(Map<String, dynamic>.from(x as Map))).toList();
+@@ -143,7 +185,7 @@ class LinkService {
+   }
+ 
+   Future<File> receiveFile(TransferItem item, Progress progress, {Directory? baseDirectory}) async {
+-    final store = LocalAttachmentStore(pairing.pin,baseDirectory:baseDirectory);
++    final store = LocalAttachmentStore(conversationKey(pairing.pin,groupId),baseDirectory:baseDirectory);
+     final target = await store.target(item);
+     final cached = await store.findVerified(item);
+     if (cached != null) {
+diff --git a/mobile/lib/services/record_events.dart b/mobile/lib/services/record_events.dart
+new file mode 100644
+index 0000000..d7308cc
+--- /dev/null
++++ b/mobile/lib/services/record_events.dart
+@@ -0,0 +1,54 @@
++import 'dart:async';
++import 'dart:io';
++
++/// Owns one authenticated notification socket. A changed event only requests
++/// an HTTP history refresh; it is deliberately never the data source.
++class RecordEvents {
++  final HttpClient client;
++  final Uri uri;
++  final Map<String, dynamic> headers;
++  final void Function() invalidate;
++  bool healthy = false;
++  bool finished = false;
++  bool _stopped = false;
++  WebSocket? _socket;
++  RecordEvents(this.client, this.uri, this.headers, this.invalidate);
++
++  Future<void> run() async {
++    try {
++      final socket = await WebSocket.connect(uri.toString(), customClient: client,
++        headers: headers, compression: CompressionOptions.compressionOff)
++        .timeout(const Duration(seconds: 12));
++      _socket = socket;
++      if (_stopped) return;
++      socket.pingInterval = const Duration(seconds: 15);
++      await for (final event in socket.timeout(const Duration(seconds: 35))) {
++        if (_stopped) break;
++        if (event == 'ready') {
++          healthy = true;
++          invalidate();
++        } else if (event == 'changed' && healthy) {
++          invalidate();
++        } else if (event != 'heartbeat' || !healthy) {
++          break;
++        }
++      }
++    } catch (_) {
++      // Older servers, quota limits, and network interruption fall back to HTTP.
++    } finally {
++      healthy = false;
++      finished = true;
++      stop();
++    }
++  }
++
++  void stop() {
++    _stopped = true;
++    healthy = false;
++    final socket = _socket;
++    if (socket != null) {
++      unawaited(socket.close().timeout(const Duration(seconds: 2)).then<void>((_) {}, onError: (Object _) {}));
++    }
++    client.close(force: true);
++  }
++}
+diff --git a/mobile/lib/services/transfer_item.dart b/mobile/lib/services/transfer_item.dart
+index 039d4a9..6ddfb39 100644
+--- a/mobile/lib/services/transfer_item.dart
++++ b/mobile/lib/services/transfer_item.dart
+@@ -4,10 +4,11 @@ class TransferItem {
+   final DateTime time;
+   final String? previewSha256;
+   final int? durationSeconds;
++  final String? senderId,senderName;
+   TransferItem.pending(this.id,this.name,this.size)
+       : kind='file',direction='phone',text='',sha256='',time=DateTime.now(),
+-        previewSha256=null,durationSeconds=null;
+-  Map<String,dynamic> toJson()=>{'id':id,'kind':kind,'direction':direction,'text':text,'name':name,'sha256':sha256,'size':size,'time':time.toIso8601String(),'previewSha256':previewSha256,'durationSeconds':durationSeconds};
++        previewSha256=null,durationSeconds=null,senderId=null,senderName=null;
++  Map<String,dynamic> toJson()=>{'id':id,'kind':kind,'direction':direction,'text':text,'name':name,'sha256':sha256,'size':size,'time':time.toIso8601String(),'previewSha256':previewSha256,'durationSeconds':durationSeconds,'senderId':senderId,'senderName':senderName};
+   TransferItem.fromJson(Map<String, dynamic> j)
+       : id = j['id'] as String,
+         kind = j['kind'] as String,
+@@ -18,5 +19,6 @@ class TransferItem {
+         size = j['size'] as int,
+         time = DateTime.parse(j['time'] as String),
+         previewSha256 = j['previewSha256'] as String?,
+-        durationSeconds = j['durationSeconds'] as int?;
++        durationSeconds = j['durationSeconds'] as int?,
++        senderId=j['senderId'] as String?,senderName=j['senderName'] as String?;
+ }
+diff --git a/mobile/lib/services/update_service.dart b/mobile/lib/services/update_service.dart
+index dd59f4c..a1232ac 100644
+--- a/mobile/lib/services/update_service.dart
++++ b/mobile/lib/services/update_service.dart
+@@ -10,7 +10,7 @@ class UpdateInfo {
+ }
+ 
+ class UpdateService {
+-  static const currentVersion = '0.4.0';
++  static const currentVersion = '0.4.1';
+   static const repo = 'https://github.com/zhuhengdainzi/linkbridge-mobile-transfer';
+   static const api = 'https://api.github.com/repos/zhuhengdainzi/linkbridge-mobile-transfer/releases?per_page=20';
+   static const names = [
+diff --git a/mobile/lib/widgets/chat_message.dart b/mobile/lib/widgets/chat_message.dart
+index 42af4a4..7a20d4d 100644
+--- a/mobile/lib/widgets/chat_message.dart
++++ b/mobile/lib/widgets/chat_message.dart
+@@ -72,7 +72,7 @@ class ChatMessage extends StatelessWidget {
+       ]);
+       content=ConstrainedBox(constraints:BoxConstraints(maxWidth:w*.65),child:content);
+     }
+-    final bubble=GestureDetector(onLongPress:onMenu,onTap:text?null:onOpen,child:content);
++    final bubble=GestureDetector(onLongPress:onMenu,onTap:text?null:onOpen,child:item.senderName!=null&&!outgoing?Column(crossAxisAlignment:CrossAxisAlignment.start,mainAxisSize:MainAxisSize.min,children:[Text(item.senderName!,style:const TextStyle(fontSize:11,color:Color(0xFF64748B))),const SizedBox(height:3),content]):content);
+     return Padding(padding:const EdgeInsets.symmetric(vertical:7),child:Row(
+       mainAxisAlignment:outgoing?MainAxisAlignment.end:MainAxisAlignment.start,crossAxisAlignment:CrossAxisAlignment.start,
+       children:outgoing?[if(favorite) const Icon(Icons.star,color:Colors.orange,size:16),Flexible(child:bubble),const SizedBox(width:9),avatar]:
+diff --git a/mobile/pubspec.yaml b/mobile/pubspec.yaml
+index 77ca5e7..cd81fbf 100644
+--- a/mobile/pubspec.yaml
++++ b/mobile/pubspec.yaml
+@@ -1,7 +1,7 @@
+ name: linkbridge
+ description: Secure phone and Windows file transfer.
+ publish_to: none
+-version: 0.4.0+15
++version: 0.4.1+16
+ environment:
+   sdk: '>=3.6.0 <4.0.0'
+ dependencies:
+diff --git a/mobile/test/chat_media_test.dart b/mobile/test/chat_media_test.dart
+index f5d97e1..69d6692 100644
+--- a/mobile/test/chat_media_test.dart
++++ b/mobile/test/chat_media_test.dart
+@@ -36,6 +36,20 @@ void main(){
+     expect(find.byIcon(Icons.play_arrow_rounded),findsOneWidget);expect(find.text('2:06'),findsOneWidget);
+     expect(t.takeException(),isNull);
+   });
++  test('group history and attachment scopes are distinct from private and other groups',(){
++    final pin='a'*64;
++    final a=LinkService.conversationKey(pin,'1'*32),b=LinkService.conversationKey(pin,'2'*32);
++    expect(LinkService.conversationKey(pin,null),pin);
++    expect(a.length,64);expect(a,isNot(b));expect(a,isNot(pin));
++    expect(a,LinkService.conversationKey(pin,'1'*32));
++  });
++  testWidgets('incoming group message displays the original sender',(t)async{
++    final data=item('',kind:'text',text:'共享消息').toJson();
++    data['senderName']='手机甲';data['senderId']='a'*64;
++    await t.pumpWidget(MaterialApp(home:Scaffold(body:ChatMessage(item:TransferItem.fromJson(data),onOpen:(){},onMenu:(){}))));
++    expect(find.text('手机甲'),findsOneWidget);
++    expect(find.text('共享消息'),findsOneWidget);
++  });
+   testWidgets('all attachment panel actions dispatch correct function',(t)async{
+     ChatAction? selected;
+     await t.pumpWidget(MaterialApp(home:Scaffold(body:AttachmentPanel(onAction:(a)=>selected=a))));
+diff --git a/mobile/test/home_test.dart b/mobile/test/home_test.dart
+index d100dc5..eb7b8fb 100644
+--- a/mobile/test/home_test.dart
++++ b/mobile/test/home_test.dart
+@@ -38,7 +38,7 @@ void main() {
+     expect(find.byTooltip('检查更新'),findsOneWidget);
+     await tester.tap(find.byTooltip('关于 LinkBridge'));
+     await tester.pumpAndSettle();
+-    expect(find.text('版本 0.4.0'),findsOneWidget);
++    expect(find.text('版本 0.4.1'),findsOneWidget);
+     expect(find.text('zhuhengdianzi@gmail.com'),findsOneWidget);
+     expect(find.text('主要功能'),findsOneWidget);
+     await tester.tap(find.text('关闭'));await tester.pumpAndSettle();
+diff --git a/mobile/test/relay_live_test.dart b/mobile/test/relay_live_test.dart
+index f7469cb..1e6ca5f 100644
+--- a/mobile/test/relay_live_test.dart
++++ b/mobile/test/relay_live_test.dart
+@@ -49,7 +49,47 @@ void main() {
+       ConnectionRouter.connect(unreachable,relayOrigin:Uri.parse(relay),phoneCredential:List.filled(64,'a').join()),
+       ConnectionRouter.connect(unreachable,relayOrigin:Uri.parse(relay),phoneCredential:List.filled(64,'b').join()),
+     ]);
++    final groupDir=await Directory.systemTemp.createTemp('lb-group-relay');
++    final outsider=await ConnectionRouter.connect(unreachable,relayOrigin:Uri.parse(relay),phoneCredential:List.filled(64,'c').join());
+     try{
++      int eventA=0,eventB=0,eventC=0;
++      phones[0].service.startEvents(()=>eventA++);
++      phones[1].service.startEvents(()=>eventB++);
++      outsider.service.startEvents(()=>eventC++);
++      Future<void> until(bool Function() predicate) async {
++        for(var i=0;i<100&&!predicate();i++)await Future<void>.delayed(const Duration(milliseconds:150));
++        expect(predicate(),isTrue);
++      }
++      await until(()=>eventA>0&&eventB>0&&eventC>0);
++      expect(phones.every((p)=>p.service.eventsHealthy),isTrue);
++      final groups=await phones[0].service.groups();
++      expect(groups.single.name,'测试群');
++      expect((await outsider.service.groups()),isEmpty);
++      final group=groups.single.id;
++      final oldA=eventA,oldB=eventB,oldC=eventC;
++      phones[0].service.groupId=group;
++      phones[1].service.groupId=group;
++      await phones[0].service.sendText('shared group');
++      await until(()=>eventA>oldA&&eventB>oldB);
++      expect(eventC,oldC);
++      final groupItems=await phones[1].service.items();
++      expect(groupItems.single.text,'shared group');
++      expect(groupItems.single.direction,'pc');
++      expect(groupItems.single.senderName,isNotEmpty);
++      outsider.service.groupId=group;
++      await expectLater(outsider.service.items(),throwsA(isA<HttpException>()));
++      outsider.service.groupId=null;
++      final bytes=List<int>.generate(1024*1024,(i)=>i%251);
++      final source=await File('${groupDir.path}/shared.bin').writeAsBytes(bytes);
++      final groupFile=await phones[1].service.sendFile(source,'shared.bin',(_,__){});
++      final fromA=(await phones[0].service.items()).singleWhere((i)=>i.id==groupFile.id);
++      expect(await (await phones[0].service.receiveFile(fromA,(_,__){},baseDirectory:groupDir)).readAsBytes(),bytes);
++      phones[0].service.groupId=null;
++      phones[1].service.groupId=null;
++      expect(await phones[0].service.items(),isEmpty);
++      expect(await phones[1].service.items(),isEmpty);
++      // Once three event channels are open, independent HTTP transfers still
++      // acquire a relay slot and do not deadlock.
+       await Future.wait([phones[0].service.sendText('phone-A-only'),phones[1].service.sendText('phone-B-only')]);
+       final data=await Future.wait(phones.map((p)=>p.service.items()));
+       expect(data[0].map((x)=>x.text),['phone-A-only']);
+@@ -58,11 +98,11 @@ void main() {
+       expect((await phones[0].service.items()).single.text,'phone-A-only');
+       await phones[1].service.clearRecords();
+       expect((await phones[0].service.items()).single.text,'phone-A-only');
+-    }finally{for(final phone in phones){phone.service.close();}}
++    }finally{for(final phone in phones){phone.service.close();} outsider.service.close();await groupDir.delete(recursive:true);}
+     // Same pairing must reconnect after balance/transport interruption.
+     final again = await ConnectionRouter.connect(unreachable, relayOrigin:Uri.parse(relay));
+     try { expect(again.service.isRelayed,isTrue); expect(await again.service.health(),peer.name); }
+     finally { again.service.close(); }
+   }, skip: encoded == null || relay == null ? 'Requires real relay fixture' : false,
+-    timeout: const Timeout(Duration(minutes:2)));
++    timeout: const Timeout(Duration(minutes:3)));
+ }
+diff --git a/tests/run_flutter_relay.py b/tests/run_flutter_relay.py
+index 843cf00..672335d 100644
+--- a/tests/run_flutter_relay.py
++++ b/tests/run_flutter_relay.py
+@@ -10,7 +10,7 @@ with tempfile.TemporaryDirectory() as d:
+     with socket.socket() as s:
+         s.bind(("127.0.0.1",0));port=s.getsockname()[1]
+     source=d/"pc.bin";source.write_bytes(bytes(i%251 for i in range(1024*1024)))
+-    p=subprocess.Popen(["dotnet",str(root/"desktop/LinkBridge.Host/bin/Release/net10.0/LinkBridge.Host.dll"),str(d/"store"),str(port),os.environ["LINKBRIDGE_RELAY_TEST_ORIGIN"]],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,encoding="utf8")
++    p=subprocess.Popen(["dotnet",str(root/"desktop/LinkBridge.Host/bin/Release/net10.0/LinkBridge.Host.dll"),str(d/"store"),str(port),os.environ["LINKBRIDGE_RELAY_TEST_ORIGIN"]],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,encoding="utf8",env=dict(os.environ,LINKBRIDGE_TEST_GROUP_FIXTURE="1"))
+     room=None
+     try:
+         line=p.stdout.readline().strip()
+@@ -22,7 +22,7 @@ with tempfile.TemporaryDirectory() as d:
+             if len(list((d/"store/Transfers").glob("*.json"))) >= 2: break
+             time.sleep(.1)
+         env=dict(os.environ,LINKBRIDGE_RELAY_TEST_PAIRING=line)
+-        subprocess.run(["flutter","test","--no-pub","test/relay_live_test.dart"],cwd=root/"mobile",env=env,check=True,timeout=150)
++        subprocess.run(["flutter","test","--no-pub","test/relay_live_test.dart"],cwd=root/"mobile",env=env,check=True,timeout=200)
+     finally:
+         if p.poll() is None:
+             p.stdin.write("/quit\n");p.stdin.flush()
+diff --git a/tests/windows_chat_ui.py b/tests/windows_chat_ui.py
+index 84f0ecd..6882759 100644
+--- a/tests/windows_chat_ui.py
++++ b/tests/windows_chat_ui.py
+@@ -49,3 +49,7 @@ print('PASS: file context menu opens file location.')
+ assert any(x.get('{http://schemas.microsoft.com/winfx/2006/xaml}Name')=='Phones' for x in tree.findall('.//w:ListBox',ns))
+ assert all(any(b.get('Click')==handler for b in tree.findall('.//w:Button',ns)) for handler in ['RenamePhone','SendGroup'])
+ print('PASS: independent phone selector, nicknames and explicit group send entry.')
++
++assert all(any(b.get('Click')==handler for b in tree.findall('.//w:Button',ns)) for handler in ['CreateGroup','ManageGroup','CategorizePhone'])
++assert tree.findall('.//w:ListBox.GroupStyle',ns)
++print('PASS: grouped avatar contact list and persistent group management controls.')
