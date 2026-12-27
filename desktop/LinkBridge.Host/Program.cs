@@ -1,6 +1,7 @@
 using LinkBridge.Core;
 Console.InputEncoding = System.Text.Encoding.UTF8;
 Console.OutputEncoding = System.Text.Encoding.UTF8;
+if(args is ["--test-multi-phone"]){await MultiPhoneTest.RunAsync();return;}
 if (args.Length == 2 && args[0] == "--test-updates")
 {
     var json = File.ReadAllText(args[1]);

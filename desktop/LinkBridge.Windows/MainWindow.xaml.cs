@@ -17,6 +17,12 @@ public partial class MainWindow : Window
     private readonly CancellationTokenSource stopping = new();
     private bool closed, closing, ready, starting, checkingUpdate;
     private string? pendingUpdate;
+    private string? phoneId;
+    private bool syncingPhones;
+    private string phoneSignature="";
+    private readonly Dictionary<string,string> drafts=new();
+    private TransferStore? CurrentStore=>phoneId is null?null:service?.Phones.Find(phoneId);
+    private TransferStore RequireStore()=>CurrentStore??throw new InvalidOperationException("请先选择一台手机（扫码连接后显示）");
     private string startupError = "";
     private readonly ObservableCollection<Row> rows = new();
     private readonly HashSet<string> favorites = new();
@@ -27,7 +33,7 @@ public partial class MainWindow : Window
         this.launchFiles=launchFiles??[];
         InitializeComponent();
         History.ItemsSource = rows;
-        remoteStatus.Tick += (_,_) => UpdateRemoteHint();
+        remoteStatus.Tick += (_,_) => {UpdateRemoteHint();RefreshPhones();};
         remoteStatus.Start();
     }
     private async void OnLoaded(object sender, RoutedEventArgs args)
@@ -57,7 +63,7 @@ public partial class MainWindow : Window
             {
                 try { if (service.RelayActivated) service.EnableRelay(relayEndpoint); } catch { /* LAN remains available. */ }
             }
-            service.Store.Changed += () => Dispatcher.InvokeAsync(RefreshHistory);
+            service.Phones.Changed += () => Dispatcher.InvokeAsync(()=>{RefreshPhones();RefreshHistory();});
             ready = true;
             RetryButton.Visibility = Visibility.Collapsed;
             StatusText.Text = $"连接服务正常 · HTTPS {service.Port}";
@@ -83,7 +89,7 @@ public partial class MainWindow : Window
         {
             try { RefreshNetwork(); }
             catch (Exception e) { PairingHint.Text = "网络地址刷新失败，请重试"; StatusText.Text = e.GetBaseException().Message; }
-            try { RefreshHistory(); }
+            try { RefreshPhones(); RefreshHistory(); }
             catch (Exception e) { StatusText.Text = "历史加载失败：" + e.GetBaseException().Message; }
         }
     }
@@ -173,15 +179,45 @@ public partial class MainWindow : Window
         buttons.Children.Add(copy); buttons.Children.Add(browser); buttons.Children.Add(close);
         panel.Children.Add(buttons); dialog.Content = panel; dialog.ShowDialog();
     }
+    private void RefreshPhones()
+    {
+        if(service is null||closing)return;
+        var devices=service.Phones.List();
+        var signature=string.Join("|",devices.Select(p=>$"{p.Id}:{p.Online}:{p.Name}"));
+        if(signature==phoneSignature)return;
+        phoneSignature=signature;
+        syncingPhones=true;
+        try{
+            Phones.ItemsSource=devices;
+            Phones.SelectedItem=devices.FirstOrDefault(p=>p.Id==phoneId);
+        }finally{syncingPhones=false;}
+        if(phoneId is not null&&!devices.Any(p=>p.Id==phoneId)){
+            drafts[phoneId]=MessageInput.Text;phoneId=null;MessageInput.Clear();rows.Clear();
+        }
+        if(phoneId is null && devices.Length==1 && devices[0].Id!=PhoneDirectory.LegacyId)Phones.SelectedIndex=0;
+        ChatTitle.Text=devices.FirstOrDefault(p=>p.Id==phoneId)?.Display??"请选择手机会话";
+    }
+    private void PhoneChanged(object sender,SelectionChangedEventArgs e)
+    {
+        if(syncingPhones||Phones.SelectedItem is not PhoneDirectory.Phone phone)return;
+        if(phoneId==phone.Id)return;
+        if(phoneId is not null)drafts[phoneId]=MessageInput.Text;
+        phoneId=phone.Id;
+        MessageInput.Text=drafts.GetValueOrDefault(phone.Id,"");
+        ChatTitle.Text=phone.Display;
+        rows.Clear();
+        RefreshHistory();
+    }
     private void RefreshHistory()
     {
-        if (service is null) return;
+        var store=CurrentStore;
+        if (store is null) { rows.Clear(); return; }
         // Preserve existing row controls so newly arriving messages do not
         // destroy text selection/focus. Display chronologically like a chat.
         var scroll = FindDescendant<ScrollViewer>(History);
         bool follow = rows.Count == 0 || scroll is null ||
             scroll.VerticalOffset >= scroll.ScrollableHeight - 1;
-        var latest = service.Store.DisplayList().OrderBy(x => x.Item.Time)
+        var latest = store.DisplayList().OrderBy(x => x.Item.Time)
             .ThenBy(x => x.Item.Id).ToArray();
         var ids = latest.Select(x => x.Item.Id).ToHashSet();
         for (int i = rows.Count - 1; i >= 0; i--)
@@ -190,12 +226,12 @@ public partial class MainWindow : Window
         for (int i = 0; i < latest.Length; i++)
         {
             var next=latest[i];
-            if (known.Add(next.Item.Id)) rows.Insert(i, MakeRow(next.Item,next.Progress,next.Pending));
+            if (known.Add(next.Item.Id)) rows.Insert(i, MakeRow(store,next.Item,next.Progress,next.Pending));
             else if (i < rows.Count && rows[i].Item.Id == next.Item.Id)
             {
                 var old=rows[i];
                 if(old.Item.PreviewSha256!=next.Item.PreviewSha256 || old.IsPending!=next.Pending || old.Item!=next.Item)
-                    rows[i]=MakeRow(next.Item,next.Progress,next.Pending);
+                    rows[i]=MakeRow(store,next.Item,next.Progress,next.Pending);
                 else old.UpdateProgress(next.Progress);
             }
         }
@@ -288,26 +324,74 @@ public partial class MainWindow : Window
     }
     private void SendText(object sender, RoutedEventArgs args)
     {
-        try { if (service is null) return; service.Store.AddText(MessageInput.Text, "pc"); MessageInput.Clear(); }
+        try { if (service is null) return; RequireStore().AddText(MessageInput.Text, "pc"); MessageInput.Clear(); }
         catch (Exception e) { MessageBox.Show(e.Message); }
     }
-    private Row MakeRow(TransferItem item, TransferProgress? progress=null, bool pending=false)
+    private Row MakeRow(TransferStore store,TransferItem item, TransferProgress? progress=null, bool pending=false)
     {
         BitmapSource? image = null;
-        if (!pending && service is not null && item.Kind=="file") {
-            if (item.PreviewSha256 is not null) image=MediaPreviewService.ReadImage(service.Store.PreviewPath(item));
-            else if (TransferStore.MediaKind(item.Name)=="image") image=MediaPreviewService.ReadImage(service.Store.FilePath(item));
+        if (!pending && item.Kind=="file") {
+            if (item.PreviewSha256 is not null) image=MediaPreviewService.ReadImage(store.PreviewPath(item));
+            else if (TransferStore.MediaKind(item.Name)=="image") image=MediaPreviewService.ReadImage(store.FilePath(item));
         }
-        return new Row(item,image,progress,pending);
+        return new Row(store,item,image,progress,pending);
     }
-    private async Task AddFile(string sourcePath,string name)
+    private async Task AddFile(string sourcePath,string name,TransferStore target)
     {
-        if (service is null) return;
         await using var source=File.OpenRead(sourcePath);StatusText.Text="正在准备文件…";
-        var item=await service.Store.AddFileAsync(name,source,"pc",source.Length,null,stopping.Token);
+        var item=await target.AddFileAsync(name,source,"pc",source.Length,null,stopping.Token);
         StatusText.Text="文件已准备";
-        try {var preview=await MediaPreviewService.CreateAsync(sourcePath,name);if(preview.HasValue)service.Store.SetPreview(item.Id,preview.Value.Bytes,preview.Value.Duration);}
+        try {var preview=await MediaPreviewService.CreateAsync(sourcePath,name);if(preview.HasValue)target.SetPreview(item.Id,preview.Value.Bytes,preview.Value.Duration);}
         catch { /* Original data remains available. */ }
+    }
+    private void RenamePhone(object sender,RoutedEventArgs args)
+    {
+        if(service is null||Phones.SelectedItem is not PhoneDirectory.Phone phone||phone.Id==PhoneDirectory.LegacyId)return;
+        var dialog=new Window{Title="手机备注",Owner=this,Width=380,SizeToContent=SizeToContent.Height,WindowStartupLocation=WindowStartupLocation.CenterOwner};
+        var panel=new StackPanel{Margin=new Thickness(16)};
+        var input=new TextBox{Text=phone.Name,MaxLength=60,Padding=new Thickness(8)};
+        var save=new Button{Content="保存备注",IsDefault=true,Margin=new Thickness(0,10,0,0)};
+        save.Click+=(_,_)=>dialog.DialogResult=true;panel.Children.Add(input);panel.Children.Add(save);dialog.Content=panel;
+        if(dialog.ShowDialog()!=true)return;
+        try{service.Phones.Rename(phone.Id,input.Text);RefreshPhones();}catch(Exception e){StatusText.Text=e.Message;}
+    }
+    private async void SendGroup(object sender,RoutedEventArgs args)
+    {
+        if(service is null)return;
+        var phones=service.Phones.List().Where(p=>p.Id!=PhoneDirectory.LegacyId).ToArray();
+        if(phones.Length==0){MessageBox.Show(this,"请先用新版手机客户端扫码连接。");return;}
+        var dialog=new Window{Title="选择群发手机",Owner=this,Width=430,Height=490,WindowStartupLocation=WindowStartupLocation.CenterOwner,Background=Brushes.White};
+        var panel=new DockPanel{Margin=new Thickness(16)};
+        var footer=new StackPanel();
+        DockPanel.SetDock(footer,Dock.Bottom);panel.Children.Add(footer);
+        var text=new TextBox{AcceptsReturn=true,TextWrapping=TextWrapping.Wrap,Height=75,Margin=new Thickness(0,8,0,8)};
+        footer.Children.Add(new TextBlock{Text="群发文字（可留空，选择文件）"});footer.Children.Add(text);
+        string[] paths=[];
+        var pick=new Button{Content="选择文件",Padding=new Thickness(8),Margin=new Thickness(0,0,0,8)};
+        pick.Click+=(_,_)=>{var d=new OpenFileDialog{Multiselect=true,Filter="所有文件|*.*"};if(d.ShowDialog(dialog)==true){paths=d.FileNames;pick.Content=$"已选 {paths.Length} 个文件";}};
+        footer.Children.Add(pick);
+        var send=new Button{Content="发送给选中手机",Padding=new Thickness(10),IsDefault=true};footer.Children.Add(send);
+        var list=new ListBox{ItemsSource=phones,SelectionMode=SelectionMode.Multiple,DisplayMemberPath="Display"};panel.Children.Add(list);
+        send.Click+=(_,_)=>{if(list.SelectedItems.Count==0||(string.IsNullOrWhiteSpace(text.Text)&&paths.Length==0)){MessageBox.Show(dialog,"请选择接收手机，并输入文字或选择文件。");return;}dialog.DialogResult=true;};
+        dialog.Content=panel;
+        if(dialog.ShowDialog()!=true)return;
+        var targets=list.SelectedItems.Cast<PhoneDirectory.Phone>().ToArray();
+        var message=text.Text;
+        try{
+            if(message.Length>65536)throw new ArgumentException("文字不能超过 65536 字符");
+            var targetIds=targets.Select(t=>t.Id).ToArray();
+            var directory=service.Phones;
+            if(!string.IsNullOrWhiteSpace(message))directory.SendText(targetIds,message);
+            int sent=0,failed=0;
+            foreach(var path in paths){
+                var result=await directory.SendFilesAsync(targetIds,path,Path.GetFileName(path),stopping.Token,async (store,item)=>{
+                    try{var preview=await MediaPreviewService.CreateAsync(path,item.Name);if(preview.HasValue)store.SetPreview(item.Id,preview.Value.Bytes,preview.Value.Duration);}
+                    catch{/* Original verified file remains available. */}
+                });
+                sent+=result.Sent;failed+=result.Failed;
+            }
+            StatusText.Text=$"已为 {targets.Length} 台手机准备发送"+(paths.Length>0?$" · 文件 {sent} 份成功，{failed} 份失败":"");
+        }catch(Exception e){StatusText.Text="群发失败："+e.GetBaseException().Message;}
     }
     private void EnableExplorerShare(object sender,RoutedEventArgs args)
     {
@@ -320,51 +404,51 @@ public partial class MainWindow : Window
         if(WindowState==WindowState.Minimized)WindowState=WindowState.Normal;
         Activate();
         if(!ready){MessageBox.Show(this,"连接服务尚未启动，请先重试服务。");return;}
-        if(sendingDroppedFiles){MessageBox.Show(this,"正在准备其他文件，请稍后再试。");return;}
-        if(MessageBox.Show(this,$"将这 {files.Length} 个文件发送给当前已配对手机？","来自 Windows 文件分享",MessageBoxButton.YesNo,MessageBoxImage.Question)!=MessageBoxResult.Yes)return;
+        if(CurrentStore is null){MessageBox.Show(this,"请选择接收文件的手机后再分享。");return;}
+        if(MessageBox.Show(this,$"将这 {files.Length} 个文件发送给 {ChatTitle.Text}？","来自 Windows 文件分享",MessageBoxButton.YesNo,MessageBoxImage.Question)!=MessageBoxResult.Yes)return;
         await SendDroppedFiles(files);
     }
-    private bool sendingDroppedFiles;
     private void OnFileDragOver(object sender, DragEventArgs args)
     {
         if (!args.Data.GetDataPresent(DataFormats.FileDrop)) return;
-        args.Effects = ready && !sendingDroppedFiles ? DragDropEffects.Copy : DragDropEffects.None;
+        args.Effects = ready && CurrentStore is not null ? DragDropEffects.Copy : DragDropEffects.None;
         args.Handled = true;
     }
     private async void OnFileDrop(object sender, DragEventArgs args)
     {
         if (!args.Data.GetDataPresent(DataFormats.FileDrop)) return;
         args.Handled = true;
-        if (!ready || sendingDroppedFiles || args.Data.GetData(DataFormats.FileDrop) is not string[] paths) return;
+        if (!ready || CurrentStore is null || args.Data.GetData(DataFormats.FileDrop) is not string[] paths) return;
         await SendDroppedFiles(paths);
     }
     private async Task SendDroppedFiles(string[] paths)
     {
-        sendingDroppedFiles = true;
+        var target=RequireStore();
         try {
             var files = paths.Where(File.Exists).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
             if (files.Length == 0) { StatusText.Text = "请拖入文件（不支持文件夹）"; return; }
             int done=0, failed=0;
             foreach (var path in files)
             {
-                try { await AddFile(path, Path.GetFileName(path)); done++; }
+                try { await AddFile(path, Path.GetFileName(path),target); done++; }
                 catch (Exception) { failed++; }
             }
             StatusText.Text = $"拖拽发送：{done} 个文件已准备，{failed} 个失败";
-        } finally { sendingDroppedFiles = false; }
+        } catch(Exception e){StatusText.Text=e.GetBaseException().Message;}
     }
     private void DeleteRecord(object sender, RoutedEventArgs args)
     {
         if (service is null || sender is not FrameworkElement { DataContext: Row row } || row.IsPending) return;
         if (MessageBox.Show(this,"手机和当前电脑的这条聊天记录将同步删除，原文件和另存文件保留。","删除记录",MessageBoxButton.YesNo,MessageBoxImage.Question)!=MessageBoxResult.Yes) return;
-        try { service.Store.DeleteRecord(row.Item.Id); favorites.Remove(row.Item.Id); PersistFavorites(); RefreshHistory(); }
+        try { row.Store.DeleteRecord(row.Item.Id); favorites.Remove(row.Item.Id); PersistFavorites(); RefreshHistory(); }
         catch(Exception e) { StatusText.Text=e.GetBaseException().Message; }
     }
     private void ClearRecords(object sender, RoutedEventArgs args)
     {
-        if (service is null) return;
+        if (service is null||CurrentStore is null) return;
+        var store=RequireStore();
         if (MessageBox.Show(this,"确定清空当前会话的全部记录？手机同步更新，原文件和另存文件保留。","清空记录",MessageBoxButton.YesNo,MessageBoxImage.Warning)!=MessageBoxResult.Yes) return;
-        try { var count=service.Store.ClearRecords();favorites.Clear();PersistFavorites();RefreshHistory();StatusText.Text=$"已清空 {count} 条记录"; }
+        try { var ids=store.List().Select(x=>x.Id).ToArray();var count=store.ClearRecords();foreach(var id in ids)favorites.Remove(id);PersistFavorites();RefreshHistory();StatusText.Text=$"已清空 {count} 条记录"; }
         catch(Exception e) { StatusText.Text=e.GetBaseException().Message; }
     }
     private void PersistFavorites()
@@ -374,10 +458,11 @@ public partial class MainWindow : Window
     private async Task PickFiles(string filter, bool camera=false)
     {
         if(service is null)return;
+        var target=RequireStore();
         var dialog=new OpenFileDialog{Filter=filter,Multiselect=true};
         if(camera){var path=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyPictures),"Camera Roll");if(Directory.Exists(path))dialog.InitialDirectory=path;}
         if(dialog.ShowDialog()!=true)return;
-        try{foreach(var path in dialog.FileNames)await AddFile(path,Path.GetFileName(path));}
+        try{foreach(var path in dialog.FileNames)await AddFile(path,Path.GetFileName(path),target);}
         catch(Exception e){StatusText.Text="发送失败："+e.Message;}
     }
     private async void SendFile(object sender,RoutedEventArgs args)=>await PickFiles("所有文件|*.*");
@@ -397,12 +482,13 @@ public partial class MainWindow : Window
     {
         if(service is null)return;
         byte[] bytes=Encoding.UTF8.GetBytes(content);
-        await using var input=new MemoryStream(bytes);await service.Store.AddFileAsync(name,input,"pc",bytes.Length,null,stopping.Token);
+        await using var input=new MemoryStream(bytes);await RequireStore().AddFileAsync(name,input,"pc",bytes.Length,null,stopping.Token);
     }
     private async void AttachmentAction(object sender,RoutedEventArgs args)
     {
         AttachmentPanel.Visibility=Visibility.Collapsed;
         if(service is null||sender is not FrameworkElement{Tag:string kind})return;
+        if(CurrentStore is null){StatusText.Text="请先选择手机";return;}
         try{
             switch(kind)
             {
@@ -429,7 +515,7 @@ public partial class MainWindow : Window
                     DockPanel.SetDock(button,Dock.Bottom);stack.Children.Add(button);
                     var box=new ListBox{ItemsSource=list,DisplayMemberPath="Content"};stack.Children.Add(box);
                     button.Click+=(_,_)=>{if(box.SelectedItem is Row)dlg.DialogResult=true;};
-                    dlg.Content=stack;if(dlg.ShowDialog()==true&&box.SelectedItem is Row row){if(row.IsFile)await AddFile(service.Store.FilePath(row.Item),row.Item.Name);else service.Store.AddText(row.Item.Text,"pc");}break;
+                    dlg.Content=stack;if(dlg.ShowDialog()==true&&box.SelectedItem is Row row){if(row.IsFile)await AddFile(row.Store.FilePath(row.Item),row.Item.Name,RequireStore());else RequireStore().AddText(row.Item.Text,"pc");}break;
             }
         }catch(Exception e){StatusText.Text=e.GetBaseException().Message;}
     }
@@ -443,7 +529,7 @@ public partial class MainWindow : Window
     {
         if(service is null||sender is not FrameworkElement{DataContext:Row row}||!row.IsFile||row.IsPending)return;
         try{
-            var item=row.Item;var path=service.Store.FilePath(item);var kind=TransferStore.MediaKind(item.Name);
+            var item=row.Item;var path=row.Store.FilePath(item);var kind=TransferStore.MediaKind(item.Name);
             if(kind is "image" or "video" or "audio"){await MediaPreviewService.ShowAsync(this,path,item);return;}
             if(kind=="location"&&item.Size<=4096){
                 using var doc=JsonDocument.Parse(File.ReadAllText(path));
@@ -463,7 +549,7 @@ public partial class MainWindow : Window
     {
         if(service is null || sender is not FrameworkElement { DataContext: Row row } || !row.IsFile || row.IsPending)return;
         try{
-            var path=await service.Store.RevealNamedFileAsync(row.Item.Id,stopping.Token);
+            var path=await row.Store.RevealNamedFileAsync(row.Item.Id,stopping.Token);
             var explorer=new System.Diagnostics.ProcessStartInfo("explorer.exe"){UseShellExecute=true};
             explorer.Arguments="/select,\""+path+"\"";
             System.Diagnostics.Process.Start(explorer);
@@ -473,7 +559,7 @@ public partial class MainWindow : Window
     {
         if (service is null || sender is not FrameworkElement { DataContext: Row row } || !row.IsFile || row.IsPending) return;
         var dialog = new SaveFileDialog { FileName = row.Item.Name }; if (dialog.ShowDialog() != true) return;
-        try { File.Copy(service.Store.FilePath(row.Item), dialog.FileName, true); StatusText.Text="已保存文件"; } catch(Exception e) { MessageBox.Show(e.Message); }
+        try { File.Copy(row.Store.FilePath(row.Item), dialog.FileName, true); StatusText.Text="已保存文件"; } catch(Exception e) { MessageBox.Show(e.Message); }
     }
     private async void OnClosing(object? sender, CancelEventArgs args)
     {
@@ -495,8 +581,9 @@ public partial class MainWindow : Window
     }
     public sealed class Row : INotifyPropertyChanged
     {
-        public Row(TransferItem item, BitmapSource? preview=null, TransferProgress? progress=null, bool pending=false)
-        {Item=item;Preview=preview;State=progress;IsPending=pending;}
+        public Row(TransferStore store,TransferItem item, BitmapSource? preview=null, TransferProgress? progress=null, bool pending=false)
+        {Store=store;Item=item;Preview=preview;State=progress;IsPending=pending;}
+        public TransferStore Store {get;}
         public TransferItem Item {get;}
         public BitmapSource? Preview {get;}
         public bool IsPending {get;}

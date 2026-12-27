@@ -28,8 +28,8 @@ class ConnectionRouter {
   }
 
   static Future<ConnectedPeer> _probe(Pairing pairing, Pairing endpoint, Duration timeout,
-      {RelayTunnel? relay}) async {
-    final service = LinkService(endpoint, relay: relay);
+      {RelayTunnel? relay,String? phoneCredential}) async {
+    final service = LinkService(endpoint, relay: relay,phoneCredential:phoneCredential);
     try {
       final info = await service.healthDetails().timeout(timeout);
       return ConnectedPeer(service, info.device, pairing.withAddresses(info.addresses));
@@ -39,7 +39,7 @@ class ConnectionRouter {
     }
   }
 
-  static Future<ConnectedPeer> connect(Pairing pairing, {Uri? relayOrigin, bool allowRelay = true}) async {
+  static Future<ConnectedPeer> connect(Pairing pairing, {Uri? relayOrigin, bool allowRelay = true,String? phoneCredential}) async {
     final candidates = pairing.candidates;
     // Give the remembered LAN a head start. Race remaining authenticated routes
     // together so an unreachable virtual adapter cannot delay remote use.
@@ -47,11 +47,11 @@ class ConnectionRouter {
     if (candidates.isNotEmpty) {
       try {
         return await _probe(pairing, pairing.withHost(candidates.first),
-          const Duration(seconds: 2));
+          const Duration(seconds: 2),phoneCredential:phoneCredential);
       } catch (e) { last = e; }
     }
     final rest = candidates.skip(1).map((host) =>
-      () => _probe(pairing, pairing.withHost(host), const Duration(seconds: 3)));
+      () => _probe(pairing, pairing.withHost(host), const Duration(seconds: 3),phoneCredential:phoneCredential));
     final jobs = rest.toList();
     if (jobs.isNotEmpty) {
       final answer = Completer<ConnectedPeer?>();
@@ -74,7 +74,7 @@ class ConnectionRouter {
     final tunnel = await RelayTunnel.start(origin, pairing);
     try {
       return await _probe(pairing, pairing.withLocalRelay(tunnel.port),
-        const Duration(seconds: 18), relay: tunnel);
+        const Duration(seconds: 18), relay: tunnel,phoneCredential:phoneCredential);
     } catch (_) {
       tunnel.close();
       throw TimeoutException('远程连接失败，请确认电脑仍在线');

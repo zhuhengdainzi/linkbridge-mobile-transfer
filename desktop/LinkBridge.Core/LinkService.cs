@@ -30,6 +30,8 @@ public sealed class LinkService : IAsyncDisposable
     public int Port { get; }
     public string Fingerprint => Convert.ToHexString(SHA256.HashData(certificate.RawData)).ToLowerInvariant();
     public TransferStore Store { get; }
+    public PhoneDirectory Phones { get; }
+    private static TransferStore PeerStore(HttpContext ctx) => (TransferStore)ctx.Items["phone-store"]!;
     public LinkService(string directory, int port = 17443)
     {
         Port = port; Directory.CreateDirectory(directory);
@@ -56,6 +58,7 @@ public sealed class LinkService : IAsyncDisposable
             : X509KeyStorageFlags.EphemeralKeySet;
         certificate = X509CertificateLoader.LoadPkcs12FromFile(certPath, token, flags);
         Store = new TransferStore(Path.Combine(directory, "Transfers"));
+        Phones = new PhoneDirectory(Path.Combine(directory,"Phones"), Store);
     }
     public string Pairing(string host)
     {
@@ -95,19 +98,26 @@ public sealed class LinkService : IAsyncDisposable
             var actual = context.Request.Headers.Authorization.ToString();
             byte[] a = Encoding.UTF8.GetBytes(actual), b = Encoding.UTF8.GetBytes("Bearer " + token);
             if (!CryptographicOperations.FixedTimeEquals(a, b)) { context.Response.StatusCode = 401; return; }
-            await next();
+            IDisposable lease;
+            try {
+                var credential = context.Request.Headers.ContainsKey("X-LinkBridge-Phone") ? context.Request.Headers["X-LinkBridge-Phone"].ToString() : null;
+                lease=Phones.Begin(credential,context.Request.Headers["X-LinkBridge-Platform"].ToString(),context.Request.Path=="/api/health",out var store);
+                context.Items["phone-store"]=store;
+            } catch(ArgumentException){context.Response.StatusCode=400;return;}
+              catch(InvalidOperationException){context.Response.StatusCode=429;return;}
+            using(lease) await next();
         });
-        server.MapGet("/api/health", () => Results.Ok(new { version = 3, mediaPreviews = true, recordDeletion = true, device = Environment.MachineName, addresses = LocalAddresses().Where(IsPrivateOrMesh).OrderByDescending(IsMesh).Take(8).ToArray() }));
-        server.MapGet("/api/items", () => Results.Ok(Store.List()));
-        server.MapDelete("/api/items/{id}", IResult (string id) =>
+        server.MapGet("/api/health", () => Results.Ok(new { version = 3, mediaPreviews = true, recordDeletion = true, multiPhone = true, device = Environment.MachineName, addresses = LocalAddresses().Where(IsPrivateOrMesh).OrderByDescending(IsMesh).Take(8).ToArray() }));
+        server.MapGet("/api/items", (HttpContext ctx) => Results.Ok(PeerStore(ctx).List()));
+        server.MapDelete("/api/items/{id}", IResult (string id, HttpContext ctx) =>
         {
-            try { return Results.Ok(new { deleted = Store.DeleteRecord(id) }); }
+            try { return Results.Ok(new { deleted = PeerStore(ctx).DeleteRecord(id) }); }
             catch (ArgumentException e) { return Results.BadRequest(e.Message); }
             catch (InvalidOperationException e) { return Results.Conflict(e.Message); }
         });
-        server.MapDelete("/api/items", IResult () =>
+        server.MapDelete("/api/items", IResult (HttpContext ctx) =>
         {
-            try { return Results.Ok(new { deleted = Store.ClearRecords() }); }
+            try { return Results.Ok(new { deleted = PeerStore(ctx).ClearRecords() }); }
             catch (InvalidOperationException e) { return Results.Conflict(e.Message); }
         });
         server.MapPost("/api/text", async (HttpContext context) =>
@@ -116,7 +126,7 @@ public sealed class LinkService : IAsyncDisposable
             {
                 if (context.Request.ContentLength is null or > 262144) return Results.BadRequest("Invalid text body size");
                 using var reader = new StreamReader(context.Request.Body, Encoding.UTF8);
-                return Results.Ok(Store.AddText(await reader.ReadToEndAsync(context.RequestAborted), "phone"));
+                return Results.Ok(PeerStore(context).AddText(await reader.ReadToEndAsync(context.RequestAborted), "phone"));
             } catch (ArgumentException e) { return Results.BadRequest(e.Message); }
         });
         server.MapPost("/api/files", async (HttpContext context) =>
@@ -127,7 +137,7 @@ public sealed class LinkService : IAsyncDisposable
                 var hash = context.Request.Headers["X-File-Sha256"].ToString();
                 if (!size.HasValue || size.Value > TransferStore.MaxFileBytes || hash.Length != 64 || !hash.All(Uri.IsHexDigit))
                     return Results.BadRequest("Missing or invalid length/hash");
-                var item = await Store.AddFileAsync(context.Request.Query["name"].ToString(), context.Request.Body,
+                var item = await PeerStore(context).AddFileAsync(context.Request.Query["name"].ToString(), context.Request.Body,
                     "phone", size, hash, context.RequestAborted);
                 return Results.Ok(item);
             } catch (ArgumentException e) { return Results.BadRequest(e.Message); }
@@ -143,41 +153,44 @@ public sealed class LinkService : IAsyncDisposable
                 using var data = new MemoryStream();
                 await ctx.Request.Body.CopyToAsync(data, ctx.RequestAborted);
                 if (data.Length != length) return Results.BadRequest("Incomplete thumbnail");
-                return Results.Ok(Store.SetPreview(id, data.ToArray(), duration));
+                return Results.Ok(PeerStore(ctx).SetPreview(id, data.ToArray(), duration));
             }
             catch (ArgumentException e) { return Results.BadRequest(e.Message); }
         });
-        server.MapGet("/api/items/{id}/preview", (string id) =>
+        server.MapGet("/api/items/{id}/preview", (string id, HttpContext ctx) =>
         {
-            var item = Store.Find(id);
-            if (item is null || item.PreviewSha256 is null || !File.Exists(Store.PreviewPath(item)))
+            var store=PeerStore(ctx);
+            var item = store.Find(id);
+            if (item is null || item.PreviewSha256 is null || !File.Exists(store.PreviewPath(item)))
                 return Results.NotFound();
-            return Results.File(Store.PreviewPath(item), "application/octet-stream", enableRangeProcessing: false);
+            return Results.File(store.PreviewPath(item), "application/octet-stream", enableRangeProcessing: false);
         });
         server.MapPost("/api/items/{id}/received", (string id, HttpContext ctx) =>
         {
-            var item = Store.Find(id);
+            var store=PeerStore(ctx);
+            var item = store.Find(id);
             if(item is null || item.Kind != "file" || item.Direction != "pc" ||
                !string.Equals(item.Sha256,ctx.Request.Headers["X-File-Sha256"].ToString(),StringComparison.OrdinalIgnoreCase))
                 return Results.BadRequest("Invalid receipt");
-            Store.Report(id,"手机已接收",item.Size,item.Size,false);
+            store.Report(id,"手机已接收",item.Size,item.Size,false);
             return Results.Ok(new { received = true });
         });
         server.MapGet("/api/files/{id}", async (string id, HttpContext ctx) =>
         {
-            var item = Store.Find(id);
-            if (item is null || item.Kind != "file" || !File.Exists(Store.FilePath(item))) {ctx.Response.StatusCode=404;return;}
+            var store=PeerStore(ctx);
+            var item = store.Find(id);
+            if (item is null || item.Kind != "file" || !File.Exists(store.FilePath(item))) {ctx.Response.StatusCode=404;return;}
             var track = item.Direction=="pc" && !ctx.Request.Headers.ContainsKey("Range");
             if (!track)
             {
-                await Results.File(Store.FilePath(item), "application/octet-stream", item.Name, enableRangeProcessing: true).ExecuteAsync(ctx);
+                await Results.File(store.FilePath(item), "application/octet-stream", item.Name, enableRangeProcessing: true).ExecuteAsync(ctx);
                 return;
             }
-            Store.Report(id,"发送中",0,item.Size,true);
-            await using var file = new FileStream(Store.FilePath(item),FileMode.Open,FileAccess.Read,FileShare.Read,65536,true);
+            store.Report(id,"发送中",0,item.Size,true);
+            await using var file = new FileStream(store.FilePath(item),FileMode.Open,FileAccess.Read,FileShare.Read,65536,true);
             await using var stream = new ProgressReadStream(file,
-                count => Store.Report(id,"发送中",count,item.Size,true),
-                ok => Store.Report(id,ok ? "已传出 · 等待校验确认" : "连接中断 · 等待重试",ok ? item.Size : 0,item.Size,false,!ok));
+                count => store.Report(id,"发送中",count,item.Size,true),
+                ok => store.Report(id,ok ? "已传出 · 等待校验确认" : "连接中断 · 等待重试",ok ? item.Size : 0,item.Size,false,!ok));
             try
             {
                 await Results.File(stream,"application/octet-stream",item.Name,enableRangeProcessing:true).ExecuteAsync(ctx);

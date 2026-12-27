@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 import 'services/chat_extras.dart';
 import 'services/device_directory.dart';
+import 'services/phone_identity.dart';
 import 'services/session_history.dart';
 import 'services/local_attachment_store.dart';
 import 'services/share_inbox.dart';
@@ -381,6 +382,7 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
   bool _connecting=false,_busy=false,_refreshing=false,_foreground=true;
   DateTime _lastHealth=DateTime.fromMillisecondsSinceEpoch(0),_lastRefresh=DateTime.fromMillisecondsSinceEpoch(0);
   late String _deviceName;
+  String _phoneLabel='';
   Timer? _timer;
   String _status='已配对 · 正在连接';
   String? _connectionError;
@@ -442,7 +444,9 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
     if (_connecting) return;
     _connecting = true;
     try {
-      final peer = await ConnectionRouter.connect(pairing);
+      final credential=await PhoneIdentity.credential(pairing.pin);
+      final peer = await ConnectionRouter.connect(pairing,phoneCredential:credential);
+      _phoneLabel=PhoneIdentity.shortId(credential);
       if (!mounted) { peer.service.close(); return; }
       _service?.close();
       _service = peer.service;
@@ -506,7 +510,7 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
         // Keep the working relay until another authenticated route succeeds.
         if (service.isRelayed && mounted && identical(service, _service)) {
           try {
-            final direct = await ConnectionRouter.connect(_remembered, allowRelay:false);
+            final direct = await ConnectionRouter.connect(_remembered, allowRelay:false,phoneCredential:await PhoneIdentity.credential(_remembered.pin));
             if (mounted && !_busy && identical(service, _service)) {
               _service = direct.service; _deviceName = direct.name; service.close();
               service = direct.service;
@@ -803,7 +807,7 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
       leading:IconButton(onPressed:widget.onBack,icon:const Icon(Icons.arrow_back),tooltip:'返回电脑列表'),
       title:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[
         Text(widget.record.displayName,maxLines:1,overflow:TextOverflow.ellipsis,style:const TextStyle(fontWeight:FontWeight.bold,fontSize:19)),
-        Text(_connected?'在线 · $_route':'未连接 · 自动重试',style:const TextStyle(fontSize:12,color:Color(0xFFC3D9F4)))
+        Text(_connected?'在线 · $_route · 手机 $_phoneLabel':'未连接 · 自动重试',style:const TextStyle(fontSize:12,color:Color(0xFFC3D9F4)))
       ]),actions:[IconButton(onPressed:()=>_refresh(forceHealth:true),icon:const Icon(Icons.refresh),tooltip:'重新连接'),IconButton(onPressed:_busy?null:()=>_deleteRecords(),icon:const Icon(Icons.delete_sweep_outlined),tooltip:'清空记录')]),
     body: SafeArea(child:Column(children:[
       if(!_connected)Container(color:const Color(0xFFFFF4DB),width:double.infinity,padding:const EdgeInsets.all(10),child:Text(_connecting?'正在连接电脑…':_connectionError??'已记住这台电脑，电脑在线后将自动连接。',style:const TextStyle(fontSize:12))),

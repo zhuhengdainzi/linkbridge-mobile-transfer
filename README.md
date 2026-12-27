@@ -86,3 +86,9 @@ Windows 传输记录改为微信式聊天气泡，电脑发出消息右侧浅绿
 - 三端统一图标与关于页面。安装包使用版本化文件名，暂保留旧版更新器所需的无版本兼容别名；两种名称必须拥有相同 SHA-256 和字节数。
 
 - Windows 文件卡片右键“打开文件所在位置”，资源管理器选中经过校验的原名副本；已有被编辑的副本不覆盖。
+
+## 0.4.0
+- Each upgraded phone has an independently derived credential per paired PC; the PC keeps separate conversations and transfer stores. A request never names another phone's store. Phone IDs are random and not hardware identifiers.
+- Windows lists remembered phones with heartbeat-based online state, independent chats, per-phone remarks/drafts, and explicit multi-select group text/file sending. A 45-second timeout marks inactive phones offline. Large active requests remain online. Offline messages remain queued locally until the phone reconnects.
+- Both ends must be upgraded for separate phone conversations. Old shared histories remain on Windows under the explicitly labelled legacy conversation, not silently copied to new phones. Original payloads are preserved. Old PCs ignore the new header; upgrade Windows first. Old clients access only the separate legacy store.
+- Pinned TLS and existing encrypted relay remain unchanged. No new Cloudflare service or activation.

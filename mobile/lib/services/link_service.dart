@@ -15,8 +15,9 @@ class LinkService {
   final Pairing pairing;
   final HttpClient _client = HttpClient(context: SecurityContext(withTrustedRoots: false));
   final RelayTunnel? relay;
+  final String? phoneCredential;
   bool get isRelayed => relay != null;
-  LinkService(this.pairing, {this.relay}) {
+  LinkService(this.pairing, {this.relay,this.phoneCredential}) {
     _client.findProxy = (_) => 'DIRECT';
     _client.connectionTimeout = const Duration(seconds: 8);
     _client.idleTimeout = const Duration(seconds: 15);
@@ -35,6 +36,7 @@ class LinkService {
     final request = await _client.openUrl(method, uri).timeout(const Duration(seconds: 12));
     request.followRedirects = false;
     request.headers.set('Authorization', 'Bearer ${pairing.key}');
+    if(phoneCredential!=null){request.headers.set('X-LinkBridge-Phone',phoneCredential!);request.headers.set('X-LinkBridge-Platform',Platform.operatingSystem);}
     return request;
   }
 

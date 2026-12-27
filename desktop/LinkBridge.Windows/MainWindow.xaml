@@ -10,7 +10,7 @@
   <Grid Margin="24">
     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
     <Border Padding="20,16" Background="#173B68" CornerRadius="15" Margin="0,0,0,18">
-      <DockPanel LastChildFill="True"><Button DockPanel.Dock="Right" Content="关于" Click="ShowAbout" Margin="10,0,0,0" VerticalAlignment="Center"/><Button x:Name="UpdateButton" DockPanel.Dock="Right" Content="检查更新" Click="CheckUpdate" Margin="10,0,0,0" VerticalAlignment="Center"/><Border DockPanel.Dock="Right" CornerRadius="12" Background="#305B8A" Padding="14,8" VerticalAlignment="Center"><TextBlock Text="HTTPS 加密 · v0.3.9" Foreground="#E5F3FF" FontWeight="SemiBold"/></Border>
+      <DockPanel LastChildFill="True"><Button DockPanel.Dock="Right" Content="关于" Click="ShowAbout" Margin="10,0,0,0" VerticalAlignment="Center"/><Button x:Name="UpdateButton" DockPanel.Dock="Right" Content="检查更新" Click="CheckUpdate" Margin="10,0,0,0" VerticalAlignment="Center"/><Border DockPanel.Dock="Right" CornerRadius="12" Background="#305B8A" Padding="14,8" VerticalAlignment="Center"><TextBlock Text="HTTPS 加密 · v0.4.0" Foreground="#E5F3FF" FontWeight="SemiBold"/></Border>
         <StackPanel Orientation="Horizontal"><Image Source="Assets/LinkBridge.png" Width="52" Height="52" Margin="0,0,14,0"/><StackPanel><TextBlock Text="LinkBridge" FontSize="29" FontWeight="Bold" Foreground="White"/><TextBlock Text="手机 ↔ 电脑  ·  跨设备互传" Foreground="#C3D9F4" FontSize="13" Margin="0,4,0,0"/></StackPanel></StackPanel>
       </DockPanel>
     </Border>
@@ -18,7 +18,12 @@
       <Grid.ColumnDefinitions><ColumnDefinition Width="310"/><ColumnDefinition Width="18"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
       <Border Background="White" CornerRadius="15" Padding="20">
         <ScrollViewer VerticalScrollBarVisibility="Auto"><StackPanel>
-          <TextBlock Text="连接设备" FontSize="20" FontWeight="Bold"/>
+          <TextBlock Text="手机会话" FontSize="20" FontWeight="Bold"/>
+          <TextBlock Text="点击手机切换独立聊天；旧版会话不隔离，请更新手机端" Foreground="#64748B" FontSize="12" Margin="0,4,0,8"/>
+          <ListBox x:Name="Phones" SelectionChanged="PhoneChanged" DisplayMemberPath="Display" MinHeight="68" MaxHeight="180" BorderBrush="#CBD8E8" Padding="4"/>
+          <Button Click="RenamePhone" Content="修改手机备注" Margin="0,6,0,0"/>
+          <Button Click="SendGroup" Content="多选手机 · 群发" Margin="0,8,0,14" Style="{StaticResource Primary}"/>
+          <TextBlock Text="扫码添加手机" FontSize="16" FontWeight="Bold"/>
           <TextBlock Text="打开手机客户端，扫一扫即可配对" Foreground="#64748B" Margin="0,6,0,12"/>
           <Border Background="#F5F8FC" CornerRadius="12" Padding="12"><Image x:Name="PairingQr" Height="206" Width="206" Stretch="Uniform" RenderOptions.BitmapScalingMode="NearestNeighbor"/></Border>
           <TextBlock x:Name="PairingHint" Text="正在准备二维码…" FontSize="12" Foreground="#64748B" HorizontalAlignment="Center" Margin="0,8,0,16"/>
@@ -34,7 +39,7 @@
       <Border Grid.Column="2" Background="White" CornerRadius="15" Padding="20">
         <Grid>
           <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-          <DockPanel Margin="0,0,0,12"><Button DockPanel.Dock="Right" Content="右键分享" Click="EnableExplorerShare" ToolTip="启用资源管理器发送到 LinkBridge" Padding="12,7" Margin="6,0" VerticalAlignment="Center"/><Button DockPanel.Dock="Right" Content="清空记录" Click="ClearRecords" Padding="12,7" VerticalAlignment="Center"/><StackPanel><TextBlock Text="传输工作台" FontSize="20" FontWeight="Bold"/><TextBlock Text="把文件拖入窗口即可发送 · 鼠标选中文字后 Ctrl+C" Foreground="#64748B" Margin="0,5,0,0"/></StackPanel></DockPanel>
+          <DockPanel Margin="0,0,0,12"><Button DockPanel.Dock="Right" Content="右键分享" Click="EnableExplorerShare" ToolTip="启用资源管理器发送到 LinkBridge" Padding="12,7" Margin="6,0" VerticalAlignment="Center"/><Button DockPanel.Dock="Right" Content="清空记录" Click="ClearRecords" Padding="12,7" VerticalAlignment="Center"/><StackPanel><TextBlock x:Name="ChatTitle" Text="请选择手机会话" FontSize="20" FontWeight="Bold"/><TextBlock Text="把文件拖入窗口即可发送 · 鼠标选中文字后 Ctrl+C" Foreground="#64748B" Margin="0,5,0,0"/></StackPanel></DockPanel>
           <ListView x:Name="History" Grid.Row="1" Background="#ECECEC" BorderThickness="0"
                     ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                     ScrollViewer.VerticalScrollBarVisibility="Auto"

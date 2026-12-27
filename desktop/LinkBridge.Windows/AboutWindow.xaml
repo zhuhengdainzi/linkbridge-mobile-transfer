@@ -15,7 +15,7 @@
       <TextBox Text="zhuhengdianzi@gmail.com" IsReadOnly="True" Background="Transparent" BorderThickness="0" Padding="0,5,0,0"/>
       <Separator Margin="0,14,0,14"/>
       <TextBlock Text="主要功能" FontWeight="Bold" FontSize="16" Margin="0,0,0,8"/>
-      <TextBlock Text="• 扫码配对与多电脑独立聊天" Margin="0,4"/>
+      <TextBlock Text="• 扫码配对，多手机及多电脑独立聊天、群发" Margin="0,4"/>
       <TextBlock Text="• 局域网直连与异地加密中转" Margin="0,4"/>
       <TextBlock Text="• 文字、文件、照片、视频、语音互传" Margin="0,4"/>
       <TextBlock Text="• 每个文件显示传输进度并校验完整性" Margin="0,4"/>

@@ -45,3 +45,7 @@ print("Window drag/drop, chat deletion and branded About controls verified.")
 
 assert any(m.get('Click')=='OpenFileLocation' and m.get('Header')=='打开文件所在位置' for m in tree.findall('.//w:MenuItem',ns))
 print('PASS: file context menu opens file location.')
+
+assert any(x.get('{http://schemas.microsoft.com/winfx/2006/xaml}Name')=='Phones' for x in tree.findall('.//w:ListBox',ns))
+assert all(any(b.get('Click')==handler for b in tree.findall('.//w:Button',ns)) for handler in ['RenamePhone','SendGroup'])
+print('PASS: independent phone selector, nicknames and explicit group send entry.')
