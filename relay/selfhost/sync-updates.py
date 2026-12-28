@@ -18,14 +18,14 @@ import urllib.parse
 import urllib.request
 
 REPO = 'https://github.com/zhuhengdainzi/linkbridge-mobile-transfer'
-FEED = 'https://raw.githubusercontent.com/zhuhengdainzi/linkbridge-mobile-transfer/main/update.json'
+FEED = 'https://api.github.com/repos/zhuhengdainzi/linkbridge-mobile-transfer/contents/update.json?ref=main'
 MIRROR = 'https://hengnuoan.cn/linkbridge/updates'
 TAG_RE = re.compile(r'v([0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5})-preview\Z')
 DIGEST_RE = re.compile(r'sha256:[0-9a-fA-F]{64}\Z')
 MAX_MANIFEST = 128 * 1024
 MAX_ASSET = 512 * 1024**2
 MAX_TOTAL = 3 * MAX_ASSET
-REDIRECT_HOSTS = {'github.com','raw.githubusercontent.com','release-assets.githubusercontent.com',
+REDIRECT_HOSTS = {'api.github.com','github.com','raw.githubusercontent.com','release-assets.githubusercontent.com',
                   'objects.githubusercontent.com','github-releases.githubusercontent.com',
                   'objects-origin.githubusercontent.com'}
 CHUNK = 256 * 1024
@@ -122,7 +122,7 @@ class SafeRedirect(urllib.request.HTTPRedirectHandler):
 def remote_open(url):
     safe_remote(url)
     opener=urllib.request.build_opener(SafeRedirect())
-    req=urllib.request.Request(url,headers={'User-Agent':'LinkBridge-public-update-mirror','Accept':'*/*','Accept-Encoding':'identity'})
+    req=urllib.request.Request(url,headers={'User-Agent':'LinkBridge-public-update-mirror','Accept':'application/vnd.github.raw+json' if url==FEED else '*/*','Accept-Encoding':'identity'})
     response=opener.open(req,timeout=45)
     try:
         safe_remote(response.geturl())
