@@ -26,21 +26,21 @@ jobs:
       - uses: actions/checkout@v6
         with:
           ref: main
-      - name: Import verified 0.4.5 Unicode desktop shortcut once
+      - name: Import verified 0.5.0 offline mailbox and UI changes once
         id: source
         run: |
-          if grep -q "^version: 0.4.4+19$" mobile/pubspec.yaml; then
-            echo "5ac904c3ec6f1d17d10bac582b8a6b97dad8c38d52b8df4d2b73524fb2f5edec  .github/workflows/linkbridge-v045-shortcut-fix.patch" | sha256sum -c -
-            git apply --check .github/workflows/linkbridge-v045-shortcut-fix.patch
-            git apply .github/workflows/linkbridge-v045-shortcut-fix.patch
+          if grep -q "^version: 0.4.5+20$" mobile/pubspec.yaml; then
+            echo "7177c24e4e3937d36ba56dde939d5e243744a87a1f02f2f2eb6791ac9616d901  .github/workflows/linkbridge-v050-offline-and-mirror.patch" | sha256sum -c -
+            git apply --check .github/workflows/linkbridge-v050-offline-and-mirror.patch
+            git apply .github/workflows/linkbridge-v050-offline-and-mirror.patch
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git add desktop mobile relay tests README.md
-            git commit -m "Fix Unicode shortcut paths with native Windows Shell Link"
+            git commit -m "Add private offline mailboxes, chat UX and domestic update mirror"
             git push origin HEAD:main
           fi
           version=$(sed -nE 's/^version: ([0-9]+\.[0-9]+\.[0-9]+)\+[0-9]+$/\1/p' mobile/pubspec.yaml)
-          test "$version" = "0.4.5"
+          test "$version" = "0.5.0"
           grep -q "CurrentVersion = \"$version\"" desktop/LinkBridge.Core/UpdateService.cs
           grep -q "currentVersion = '$version'" mobile/lib/services/update_service.dart
           grep -q "<Version>$version</Version>" desktop/LinkBridge.Windows/LinkBridge.Windows.csproj
@@ -53,8 +53,11 @@ jobs:
           VERSION: ${{ steps.source.outputs.version }}
           TAG: ${{ steps.source.outputs.tag }}
         run: |
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --target "${{ steps.source.outputs.sha }}" --prerelease --title "LinkBridge $VERSION Preview" --notes 'Windows uses the native Unicode Windows Shell Link interface to create or update the same current-user LinkBridge desktop shortcut after successful startup and verified in-app downloads. Failed downloads preserve the previous shortcut; launching an older copy cannot downgrade a newer shortcut. Real Windows Shell shortcut and published EXE startup tests gate the release. No data migration or mobile protocol change. iOS IPA unsigned, Android debug-signed, Windows portable EXE unsigned. Physical device testing remains required.'
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            test "$(gh release view "$TAG" --json isDraft --jq '.isDraft')" = true || { echo 'Version already published; bump version before distributing changed bytes.'; exit 1; }
+            gh release edit "$TAG" --target "${{ steps.source.outputs.sha }}"
+          else
+            gh release create "$TAG" --target "${{ steps.source.outputs.sha }}" --draft --prerelease --title "LinkBridge $VERSION Preview" --notes 'Private encrypted offline mailbox with the self-hosted relay only; peer enrollment requires reactivation and an initial connection on upgraded devices. Group chats retain PC-online delivery. Mobile condensed progress and location cards; Windows clipboard file confirmation and enhanced image viewer. Verified domestic HTTPS update mirror with GitHub fallback. Real Windows EXE and Android/iOS build/tests gate the release. iOS IPA unsigned; physical device testing remains required.'
           fi
   prepare-ios-deps:
     needs: prepare-release
@@ -110,6 +113,7 @@ jobs:
         run: |
           dotnet build desktop/LinkBridge.Host -c Release
           python tests/smoke.py
+          dotnet run --project desktop/LinkBridge.Host -c Release --no-build -- --test-offline-crypto
           dotnet run --project desktop/LinkBridge.Host -c Release --no-build -- --test-multi-phone
           dotnet run --project desktop/LinkBridge.Host -c Release --no-build -- --test-group-events
           dotnet run --project desktop/LinkBridge.Host -c Release --no-build -- --test-transfer-progress
@@ -278,6 +282,11 @@ jobs:
           curl -fsS --noproxy '*' http://127.0.0.1:17781/healthz
           cd ../..
           python tests/run_flutter_relay.py
+          export LINKBRIDGE_OFFLINE_TEST_ORIGIN=ws://127.0.0.1:17781
+          export LINKBRIDGE_OFFLINE_TEST_ENROLLMENT="$LINKBRIDGE_ENROLLMENT"
+          dotnet run --project desktop/LinkBridge.Host -c Release --no-build -- --test-offline-mailbox
+          cd mobile
+          flutter test test/offline_mailbox_test.dart
       - name: Compile and verify Android APK
         run: |
           cd mobile
@@ -358,7 +367,7 @@ jobs:
         run: gh release upload "$TAG" "LinkBridge-iOS-v$VERSION-unsigned.ipa" LinkBridge-iOS-unsigned.ipa --clobber
   publish-update-manifest:
     needs: [prepare-release, windows, android, ios]
-    if: ${{ always() && needs.prepare-release.result == 'success' && (needs.windows.result == 'success' || needs.windows.result == 'skipped') && (needs.android.result == 'success' || needs.android.result == 'skipped') && (needs.ios.result == 'success' || needs.ios.result == 'skipped') }}
+    if: ${{ always() && needs.prepare-release.result == 'success' && needs.windows.result == 'success' && needs.android.result == 'success' && needs.ios.result == 'success' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -371,13 +380,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare-release.outputs.tag }}
         run: |
-          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" > "$RUNNER_TEMP/release.json"
+          release_id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[] | select(.tag_name==\"$TAG\") | .id")
+          test -n "$release_id"
+          gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" > "$RUNNER_TEMP/release.json"
           python3 - <<'PY'
           import json, os, re
           from pathlib import Path
           tag = os.environ['TAG']
           data = json.loads((Path(os.environ['RUNNER_TEMP']) / 'release.json').read_text())
-          assert data['tag_name'] == tag and not data['draft']
+          assert data['tag_name'] == tag and data['draft']
           v = tag.removeprefix('v').removesuffix('-preview')
           pairs = {'LinkBridge-Windows-x64.exe':f'LinkBridge-Windows-x64-v{v}.exe','LinkBridge-Android-arm64.apk':f'LinkBridge-Android-arm64-v{v}.apk','LinkBridge-iOS-unsigned.ipa':f'LinkBridge-iOS-v{v}-unsigned.ipa'}
           names = set(pairs) | set(pairs.values())
@@ -387,8 +398,7 @@ jobs:
               if asset['name'] in names and asset['state'] == 'uploaded' and asset['size'] > 0 and asset['browser_download_url'] == prefix + asset['name'] and re.fullmatch(r'sha256:[0-9a-fA-F]{64}', asset.get('digest') or ''):
                   selected.append({k:asset[k] for k in ('name','browser_download_url','digest','size')})
           if {x['name'] for x in selected} != names:
-              print('Release incomplete: do not change update manifest.')
-              raise SystemExit(0)
+              raise SystemExit('Release incomplete: do not publish draft or change update manifest.')
           byname = {x['name']: x for x in selected}
           for legacy,new in pairs.items():
               assert (byname[legacy]['size'],byname[legacy]['digest']) == (byname[new]['size'],byname[new]['digest']), 'Legacy alias does not match versioned bytes'
@@ -399,6 +409,7 @@ jobs:
           p.write_text(json.dumps([{'tag_name':tag,'draft':False,'assets':sorted(selected,key=lambda x:x['name'])}], indent=2) + '\n')
           print('Validated complete public update manifest.')
           PY
+          gh release edit "$TAG" --draft=false
           if [ -f update.json ]; then
             git add update.json
             if ! git diff --cached --quiet; then
