@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { timingSafeEqual } from 'node:crypto';
 import { WebSocket, WebSocketServer } from 'ws';
+import { OfflineMailbox } from './offline-mailbox.mjs';
+import { createUpdateMirror } from './update-mirror.mjs';
 
 const code=process.env.LINKBRIDGE_ENROLLMENT;
 if(!code||code.length<32||code.length>128)throw Error('Set a private LINKBRIDGE_ENROLLMENT (32-128 characters)');
@@ -26,6 +28,8 @@ function authorized(req){
  return a.length===b.length&&timingSafeEqual(a,b);
 }
 function respond(res,status,body){res.writeHead(status,{'Content-Type':'text/plain','Cache-Control':'no-store'});res.end(body);}
+const mailbox=new OfflineMailbox(process.env.LINKBRIDGE_OFFLINE_STATE||state+'.offline', {isEnrolled:room=>rooms.has(room),authorizeEnrollment:authorized});
+const updateMirror=createUpdateMirror(process.env.LINKBRIDGE_UPDATE_MIRROR);
 const wss=new WebSocketServer({noServer:true,maxPayload:maxFrame,perMessageDeflate:false});
 const live=new Map();
 function disconnect(ws){
@@ -40,6 +44,8 @@ function disconnect(ws){
 function closeRoom(room){for(const [ws,v] of live)if(v.room===room)disconnect(ws);}
 const server=http.createServer((req,res)=>{
  const route=req.url;
+ if(route?.startsWith('/v2/offline/')){void mailbox.handle(req,res);return;}
+ if(route?.startsWith('/updates/')){void updateMirror(req,res);return;}
  if(req.method==='GET'&&route==='/healthz'){respond(res,200,'LinkBridge relay v1');return;}
  if(req.method==='GET'&&route==='/v1/activated'){
   if(!authorized(req)){respond(res,401,'Unauthorized');return;}
@@ -57,7 +63,7 @@ const server=http.createServer((req,res)=>{
    next.add(room);
   }else{next.delete(room);}
   persist(next);
-  if(operation==='revoke')closeRoom(room);
+  if(operation==='revoke'){closeRoom(room);mailbox.revoke(room);}
   respond(res,200,'OK');
  }catch{respond(res,500,'Registry unavailable');}
 });
@@ -104,5 +110,5 @@ const heartbeat=setInterval(()=>{
 },30000);
 heartbeat.unref();
 server.listen(port,'127.0.0.1',()=>console.log('LinkBridge relay health endpoint ready on loopback'));
-function stop(){clearInterval(heartbeat);for(const [ws] of live){disconnect(ws);ws.terminate();}server.close(()=>process.exit(0));setTimeout(()=>process.exit(0),2000).unref();}
+function stop(){clearInterval(heartbeat);for(const [ws] of live){disconnect(ws);ws.terminate();}server.close(()=>{mailbox.close();process.exit(0);});setTimeout(()=>process.exit(0),2000).unref();}
 process.on('SIGTERM',stop);process.on('SIGINT',stop);

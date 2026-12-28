@@ -1,6 +1,8 @@
 using LinkBridge.Core;
 Console.InputEncoding = System.Text.Encoding.UTF8;
 Console.OutputEncoding = System.Text.Encoding.UTF8;
+if(args is ["--test-offline-mailbox"]){await OfflineMailboxTest.RunAsync();return;}
+if(args is ["--test-offline-crypto"]){OfflineMailboxTest.Vector();return;}
 if(args is ["--test-group-events"]){await GroupEventTest.RunAsync();return;}
 if(args is ["--test-multi-phone"]){await MultiPhoneTest.RunAsync();return;}
 if (args.Length == 2 && args[0] == "--test-updates")
@@ -62,6 +64,7 @@ if (args.Length == 1 && args[0] == "--test-addresses")
 }
 if (args.Length == 1 && args[0] == "--test-update-download")
 {
+    await MirrorUpdateTest.RunAsync();
     var temp = Path.Combine(Path.GetTempPath(), "linkbridge-test-" + Guid.NewGuid().ToString("N"));
     var bytes = System.Text.Encoding.UTF8.GetBytes("fake package test");
     var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes));

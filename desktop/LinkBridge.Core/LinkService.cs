@@ -18,6 +18,11 @@ public sealed class LinkService : IAsyncDisposable
     private readonly string token;
     private RelayHostService? relay, customRelay;
     private readonly string customRelayMarker;
+    private readonly string offlineRoot;
+    private OfflineMailboxService? offlineMailbox;
+    public bool OfflineEnabled=>offlineMailbox is not null;
+    public string OfflineStatus=>offlineMailbox is null?"离线暂存未启用（升级后需重新激活自建服务器）":
+        offlineMailbox.HasServerContact?"云端离线暂存已启用":"云端离线暂存已启用 · 等待服务器或手机首次连接";
     public Uri? CustomRelayEndpoint { get; private set; }
     public bool CustomRelayOnline => customRelay?.Online == true;
     public bool FreeRelayOnline => relay?.Online == true;
@@ -46,6 +51,7 @@ public sealed class LinkService : IAsyncDisposable
         Port = port; Directory.CreateDirectory(directory);
         relayMarker = Path.Combine(directory, "relay-activated-v1");
         customRelayMarker=Path.Combine(directory,"custom-relay-v1.json");
+        offlineRoot=Path.Combine(directory,"OfflineMailbox");
         string tokenFile = Path.Combine(directory, "pairing.key");
         if (!File.Exists(tokenFile)) File.WriteAllText(tokenFile, Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant());
         token = File.ReadAllText(tokenFile).Trim();
@@ -68,7 +74,7 @@ public sealed class LinkService : IAsyncDisposable
             : X509KeyStorageFlags.EphemeralKeySet;
         certificate = X509CertificateLoader.LoadPkcs12FromFile(certPath, token, flags);
         Store = new TransferStore(Path.Combine(directory, "Transfers"));
-        Phones = new PhoneDirectory(Path.Combine(directory,"Phones"), Store);
+        Phones = new PhoneDirectory(Path.Combine(directory,"Phones"), Store,pairingSecret:token);
         Groups = new GroupDirectory(Path.Combine(directory,"Groups"), Phones);
     }
     public string Pairing(string host)
@@ -127,7 +133,7 @@ public sealed class LinkService : IAsyncDisposable
               catch(InvalidOperationException){context.Response.StatusCode=429;return;}
             using(lease) await next();
         });
-        server.MapGet("/api/health", () => Results.Ok(new { version = 3, mediaPreviews = true, recordDeletion = true, multiPhone = true, recordEvents = true, groupChats = true, device = Environment.MachineName, addresses = LocalAddresses().Where(IsPrivateOrMesh).OrderByDescending(IsMesh).Take(8).ToArray() }));
+        server.MapGet("/api/health", () => Results.Ok(new { version = 3, mediaPreviews = true, recordDeletion = true, multiPhone = true, recordEvents = true, groupChats = true, clientItemId=true, offlineMailbox=OfflineEnabled, device = Environment.MachineName, addresses = LocalAddresses().Where(IsPrivateOrMesh).OrderByDescending(IsMesh).Take(8).ToArray() }));
         server.MapGet("/api/events", async (HttpContext ctx) =>
         {
             if (!ctx.Request.Headers.ContainsKey("X-LinkBridge-Phone")) { ctx.Response.StatusCode = 400; return; }
@@ -155,8 +161,14 @@ public sealed class LinkService : IAsyncDisposable
                 if (context.Request.ContentLength is null or > 262144) return Results.BadRequest("Invalid text body size");
                 using var reader = new StreamReader(context.Request.Body, Encoding.UTF8);
                 var sender=GroupSender(context);
-                return Results.Ok(ForPhone(PeerStore(context).AddText(await reader.ReadToEndAsync(context.RequestAborted), "phone",sender,sender==null?null:Phones.Name(sender)),context));
+                var text=await reader.ReadToEndAsync(context.RequestAborted);
+                if(!IsGroup(context)&&context.Request.Headers.TryGetValue("X-LinkBridge-ItemId",out var directId)){
+                    var item=new TransferItem(directId.ToString(),"text","phone",text,"",0,"",DateTimeOffset.UtcNow);
+                    return Results.Ok(await PeerStore(context).ImportIncomingAsync(item,null,context.RequestAborted));
+                }
+                return Results.Ok(ForPhone(PeerStore(context).AddText(text, "phone",sender,sender==null?null:Phones.Name(sender)),context));
             } catch (ArgumentException e) { return Results.BadRequest(e.Message); }
+              catch (InvalidDataException e) { return Results.Conflict(e.Message); }
         });
         server.MapPost("/api/files", async (HttpContext context) =>
         {
@@ -166,10 +178,15 @@ public sealed class LinkService : IAsyncDisposable
                 var hash = context.Request.Headers["X-File-Sha256"].ToString();
                 if (!size.HasValue || size.Value > TransferStore.MaxFileBytes || hash.Length != 64 || !hash.All(Uri.IsHexDigit))
                     return Results.BadRequest("Missing or invalid length/hash");
+                if(!IsGroup(context)&&context.Request.Headers.TryGetValue("X-LinkBridge-ItemId",out var directId)){
+                    var stable=new TransferItem(directId.ToString(),"file","phone","",context.Request.Query["name"].ToString(),size.Value,hash.ToLowerInvariant(),DateTimeOffset.UtcNow);
+                    return Results.Ok(await PeerStore(context).ImportIncomingAsync(stable,context.Request.Body,context.RequestAborted));
+                }
                 var item = await PeerStore(context).AddFileAsync(context.Request.Query["name"].ToString(), context.Request.Body,
                     "phone", size, hash, context.RequestAborted,GroupSender(context),GroupSender(context) is { } sender?Phones.Name(sender):null);
                 return Results.Ok(ForPhone(item,context));
             } catch (ArgumentException e) { return Results.BadRequest(e.Message); }
+              catch (InvalidDataException e) { return Results.Conflict(e.Message); }
         });
         server.MapPost("/api/items/{id}/preview", async (string id, HttpContext ctx) =>
         {
@@ -199,11 +216,16 @@ public sealed class LinkService : IAsyncDisposable
         {
             var store=PeerStore(ctx);
             var item = store.Find(id);
-            if(item is null || item.Kind != "file" || (!IsGroup(ctx)&&item.Direction != "pc") ||
-               !string.Equals(item.Sha256,ctx.Request.Headers["X-File-Sha256"].ToString(),StringComparison.OrdinalIgnoreCase))
+            if(item is null||(!IsGroup(ctx)&&item.Direction!="pc")||item.Kind is not ("file" or "text")||
+                (item.Kind=="file"&&!string.Equals(item.Sha256,ctx.Request.Headers["X-File-Sha256"].ToString(),StringComparison.OrdinalIgnoreCase))||
+                (item.Kind=="text"&&IsGroup(ctx)))
                 return Results.BadRequest("Invalid receipt");
             if(ctx.Items["group"] is GroupDirectory.Group group)Groups.ReportDownload(group.Id,item,(string)ctx.Items["phone-id"]!,item.Size,false,true);
-            else store.Report(id,"手机已接收",item.Size,item.Size,false);
+            else {
+                store.RecordDirectReceipt(id);
+                var total=item.Kind=="text"?1:item.Size;
+                store.Report(id,"对方已接收",total,total,false);
+            }
             return Results.Ok(new { received = true });
         });
         server.MapGet("/api/files/{id}", async (string id, HttpContext ctx) =>
@@ -271,7 +293,27 @@ public sealed class LinkService : IAsyncDisposable
             throw new ArgumentException("请输入 wss://服务器域名 或 wss://服务器域名:端口");
         return endpoint;
     }
-    private sealed record CustomRelayConfig(string Endpoint,string Room);
+    private sealed record CustomRelayConfig(string Endpoint,string Room,DateTimeOffset? OfflineSince=null);
+    private string OfflineGeneration(Uri endpoint)
+    {
+        string normalized=endpoint.GetLeftPart(UriPartial.Authority)+endpoint.AbsolutePath.TrimEnd('/');
+        return Path.Combine(offlineRoot,Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(normalized))).ToLowerInvariant());
+    }
+    private string HostAuthorization(Uri endpoint,bool create)
+    {
+        string path=Path.Combine(OfflineGeneration(endpoint),"host.key");
+        if(create&&!File.Exists(path)){
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            using var file=new FileStream(path,FileMode.CreateNew,FileAccess.Write,FileShare.None);
+            file.Write(Encoding.ASCII.GetBytes(Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant()));
+            file.Flush(true);
+        }
+        var key=File.ReadAllText(path).Trim();
+        if(!OfflineMailboxClient.IsHex(key,64))throw new InvalidDataException("Invalid saved offline host key");
+        return key;
+    }
+    private OfflineMailboxService StartOffline(Uri endpoint,string room,DateTimeOffset enabledSince)=>
+        new(Phones,new OfflineMailboxClient(endpoint,room,HostAuthorization(endpoint,false)),enabledSince,Path.Combine(OfflineGeneration(endpoint),"receipts"));
     public void RestoreCustomRelay()
     {
         if(app is null||customRelay is not null||!File.Exists(customRelayMarker))return;
@@ -280,6 +322,9 @@ public sealed class LinkService : IAsyncDisposable
         var endpoint=ParseCustomRelay(config.Endpoint);
         customRelay=new RelayHostService(endpoint,config.Room,Port);
         CustomRelayEndpoint=endpoint;
+        if(config.OfflineSince is DateTimeOffset since){
+            try{offlineMailbox=StartOffline(endpoint,config.Room,since);}catch(IOException){}catch(InvalidDataException){}
+        }
     }
     public async Task ActivateCustomRelayAsync(Uri endpoint,string code,CancellationToken ct)
     {
@@ -287,11 +332,26 @@ public sealed class LinkService : IAsyncDisposable
         endpoint=ParseCustomRelay(endpoint.AbsoluteUri);
         var room=RelayHostService.Room(token,Fingerprint);
         await RelayHostService.ActivateAsync(endpoint,room,code,ct);
-        var config=System.Text.Json.JsonSerializer.Serialize(new CustomRelayConfig(endpoint.AbsoluteUri,room));
+        DateTimeOffset? offlineSince=null;
+        try{
+            using var mailbox=new OfflineMailboxClient(endpoint,room,HostAuthorization(endpoint,true));
+            await mailbox.RegisterHostAsync(code,ct);
+            // Same generation reactivation preserves durable outbox; new endpoint
+            // starts now, never silently uploading old histories.
+            if(File.Exists(customRelayMarker)){
+                var old=System.Text.Json.JsonSerializer.Deserialize<CustomRelayConfig>(File.ReadAllText(customRelayMarker));
+                if(old is not null&&old.Room==room&&OfflineGeneration(ParseCustomRelay(old.Endpoint))==OfflineGeneration(endpoint))
+                    offlineSince=old.OfflineSince;
+            }
+            offlineSince??=DateTimeOffset.UtcNow;
+        }catch(HttpRequestException e) when(e.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.MethodNotAllowed){/* Old custom relay remains usable without mailbox. */}
+        var config=System.Text.Json.JsonSerializer.Serialize(new CustomRelayConfig(endpoint.AbsoluteUri,room,offlineSince));
         var temp=customRelayMarker+".tmp";
         try{await File.WriteAllTextAsync(temp,config,ct);File.Move(temp,customRelayMarker,true);}
         finally{if(File.Exists(temp))File.Delete(temp);}
         var previous=customRelay;
+        if(offlineMailbox is not null){await offlineMailbox.DisposeAsync();offlineMailbox=null;}
+        if(offlineSince is DateTimeOffset since)offlineMailbox=StartOffline(endpoint,room,since);
         customRelay=new RelayHostService(endpoint,room,Port);
         CustomRelayEndpoint=endpoint;
         if(previous is not null)await previous.DisposeAsync();
@@ -299,11 +359,13 @@ public sealed class LinkService : IAsyncDisposable
     public async Task DisableCustomRelayAsync()
     {
         if(File.Exists(customRelayMarker))File.Delete(customRelayMarker);
+        if(offlineMailbox is not null){await offlineMailbox.DisposeAsync();offlineMailbox=null;}
         var previous=customRelay;customRelay=null;CustomRelayEndpoint=null;
         if(previous is not null)await previous.DisposeAsync();
     }
     public async ValueTask DisposeAsync()
     {
+        if(offlineMailbox is not null){await offlineMailbox.DisposeAsync();offlineMailbox=null;}
         if(customRelay is not null){await customRelay.DisposeAsync();customRelay=null;}
         if (relay is not null) { await relay.DisposeAsync(); relay = null; }
         if (app is not null) { await app.StopAsync(); await app.DisposeAsync(); app = null; }

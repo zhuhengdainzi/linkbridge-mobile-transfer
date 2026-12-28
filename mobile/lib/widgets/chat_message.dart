@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../services/link_service.dart';
 import '../services/media_preview.dart';
 import '../services/transfer_progress.dart';
+import 'transfer_status.dart';
 
 class ChatMessage extends StatelessWidget {
   const ChatMessage({super.key,required this.item,required this.onOpen,required this.onMenu,
@@ -19,6 +20,8 @@ class ChatMessage extends StatelessWidget {
     final text=item.kind!='file';
     final kind=text?ChatMediaKind.file:MediaPreview.kind(item.name);
     final media=kind==ChatMediaKind.image||kind==ChatMediaKind.video;
+    final state=progress;
+    final overlay=state!=null&&!state.complete;
     final w=MediaQuery.sizeOf(context).width;
     final icon=kind==ChatMediaKind.location?Icons.location_on_outlined:kind==ChatMediaKind.contact?Icons.contact_page_outlined:
       kind==ChatMediaKind.audio?Icons.audiotrack:Icons.insert_drive_file;
@@ -40,37 +43,50 @@ class ChatMessage extends StatelessWidget {
           return Stack(alignment:Alignment.center,children:[
             if(data!=null) Image.memory(data,fit:BoxFit.contain,errorBuilder:(_,error,stack)=>_placeholder(kind))
             else _placeholder(kind),
-            if(kind==ChatMediaKind.video) ...[
+            if(kind==ChatMediaKind.video&&!overlay) ...[
               Container(width:44,height:44,decoration:BoxDecoration(color:Colors.black45,shape:BoxShape.circle,border:Border.all(color:Colors.white)),
                 child:const Icon(Icons.play_arrow_rounded,color:Colors.white,size:28)),
               if(item.durationSeconds!=null) Positioned(bottom:6,right:8,child:Text(MediaPreview.durationLabel(item.durationSeconds!),
                 style:const TextStyle(color:Colors.white,fontSize:12,shadows:[Shadow(color:Colors.black,blurRadius:4)]))),
-            ]
+            ],
+            if(state!=null&&!state.complete)MediaTransferOverlay(progress:state),
           ]);
         })));
     } else {
+      final location=kind==ChatMediaKind.location;
       content=Container(width:w*.65,padding:const EdgeInsets.all(12),decoration:BoxDecoration(color:Colors.white,borderRadius:BorderRadius.circular(7)),
-        child:Row(children:[
-          Expanded(child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[
-            Text(item.name,maxLines:2,overflow:TextOverflow.ellipsis,style:const TextStyle(fontSize:16,color:Color(0xFF252525))),
-            const SizedBox(height:5),Text(MediaPreview.sizeLabel(item.size),style:const TextStyle(color:Color(0xFF888888),fontSize:13)),
-          ])),const SizedBox(width:10),
-          Container(width:48,height:57,decoration:BoxDecoration(color:const Color(0xFFE7ECF4),borderRadius:BorderRadius.circular(6)),
-            child:Icon(icon,color:const Color(0xFF59718C),size:31))
+        child:Column(crossAxisAlignment:CrossAxisAlignment.stretch,mainAxisSize:MainAxisSize.min,children:[
+          Row(children:[
+            Expanded(child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[
+              Text(location?'分享的位置':item.name,maxLines:2,overflow:TextOverflow.ellipsis,style:const TextStyle(fontSize:16,color:Color(0xFF252525))),
+              const SizedBox(height:5),Text(location?'点击查看坐标与导航':MediaPreview.sizeLabel(item.size),style:const TextStyle(color:Color(0xFF888888),fontSize:13)),
+            ])),const SizedBox(width:10),
+            Container(width:48,height:57,decoration:BoxDecoration(color:location?const Color(0xFFE2F3E5):const Color(0xFFE7ECF4),borderRadius:BorderRadius.circular(6)),
+              child:Icon(icon,color:location?const Color(0xFF159B57):const Color(0xFF59718C),size:31)),
+          ]),
+          if(state!=null)...[
+            const SizedBox(height:8),
+            TransferStatus(progress:state),
+          ],
         ]));
     }
-    if(!text&&progress!=null) {
-      final state=progress!;
-      content=Column(crossAxisAlignment:CrossAxisAlignment.stretch,mainAxisSize:MainAxisSize.min,children:[
-        content,
-        Container(color:Colors.white,padding:const EdgeInsets.fromLTRB(12,5,12,9),child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[
-          if(!state.failed) LinearProgressIndicator(value:state.fraction,backgroundColor:const Color(0xFFE4E7EB),color:const Color(0xFF159B57)),
-          const SizedBox(height:4),
-          Text(state.label+state.percent,style:TextStyle(fontSize:11,color:state.failed?Colors.red.shade700:const Color(0xFF64748B))),
-          if(state.total>0&&!state.failed&&!state.complete) Text('${MediaPreview.sizeLabel(state.transferred)} / ${MediaPreview.sizeLabel(state.total)}',style:const TextStyle(fontSize:10,color:Color(0xFF888888))),
+    if(text&&state!=null){
+      content=Column(crossAxisAlignment:outgoing?CrossAxisAlignment.end:CrossAxisAlignment.start, mainAxisSize:MainAxisSize.min,children:[content,Padding(padding:const EdgeInsets.only(top:4),child:Text(state.displayLabel,style:TextStyle(fontSize:11,color:state.failed?Colors.red.shade700:const Color(0xFF707780))))]);
+    }
+    if(media&&state!=null){
+      // A media thumbnail keeps its natural dimensions even while transferring.
+      // The status/ retry hint is a single compact line under the preview.
+      content=Column(crossAxisAlignment:outgoing?CrossAxisAlignment.end:CrossAxisAlignment.start,
+        mainAxisSize:MainAxisSize.min,children:[content,
+        Padding(padding:const EdgeInsets.only(top:4),child:Row(mainAxisSize:MainAxisSize.min,children:[
+          if(state.failed||state.complete)...[
+            Icon(state.failed?Icons.error_outline:Icons.check_circle_outline,
+              size:13,color:state.failed?Colors.red.shade700:const Color(0xFF159B57)),
+            const SizedBox(width:4),
+          ],
+          Flexible(child:Text(state.displayLabel,style:TextStyle(fontSize:11,color:state.failed?Colors.red.shade700:const Color(0xFF707780)),maxLines:2)),
         ])),
       ]);
-      content=ConstrainedBox(constraints:BoxConstraints(maxWidth:w*.65),child:content);
     }
     final bubble=GestureDetector(onLongPress:onMenu,onTap:text?null:onOpen,child:item.senderName!=null&&!outgoing?Column(crossAxisAlignment:CrossAxisAlignment.start,mainAxisSize:MainAxisSize.min,children:[Text(item.senderName!,style:const TextStyle(fontSize:11,color:Color(0xFF64748B))),const SizedBox(height:3),content]):content);
     return Padding(padding:const EdgeInsets.symmetric(vertical:7),child:Row(

@@ -3,9 +3,13 @@ import 'dart:io';
 import 'dart:convert';
 import 'dart:typed_data';
 import 'services/chat_extras.dart';
+import 'services/location_card.dart';
+import 'widgets/location_viewer.dart';
 import 'services/device_directory.dart';
 import 'services/phone_identity.dart';
 import 'services/session_history.dart';
+import 'services/offline_mailbox.dart';
+import 'package:crypto/crypto.dart';
 import 'services/local_attachment_store.dart';
 import 'services/share_inbox.dart';
 import 'services/transfer_progress.dart';
@@ -385,6 +389,10 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
     } catch (e) {
       if (!mounted) return;
       setState(() => _updateProgress = null);
+      if(e is FormatException){
+        await showDialog<void>(context:context,builder:(dialog)=>AlertDialog(title:const Text('更新校验失败'),content:Text('安装包未通过安全校验，已停止更新并保留原版本。请稍后重新检查更新。\n$e'),actions:[TextButton(onPressed:()=>Navigator.pop(dialog),child:const Text('关闭'))]));
+        return;
+      }
       final action = await showDialog<String>(
         context: context,
         builder: (dialog) => AlertDialog(
@@ -457,6 +465,12 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
   final _storage=const FlutterSecureStorage();
   late SessionHistory _history;
   late LocalAttachmentStore _attachmentsOnDisk;
+  late final MailboxJournal _mailboxJournal;
+  final Map<String,MailboxJournalEntry> _mailboxEntries={};
+  final Set<String> _textReceipts={};
+  bool _cloudReady=false,_cloudSyncing=false;
+  DateTime _nextCloudSync=DateTime.fromMillisecondsSinceEpoch(0),_nextDirectAttempt=DateTime.fromMillisecondsSinceEpoch(0);
+  Uri? get _cloudOrigin=>_groupId==null?OfflineMailbox.customOrigin(widget.relaySettings):null;
   String? _groupId;
   List<GroupInfo> _groups=[];
   final Map<String,String> _drafts={};
@@ -475,7 +489,7 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
   String _status='已配对 · 正在连接';
   String? _connectionError;
   bool get _connected=>_service!=null&&!_status.startsWith('连接中断');
-  String get _route=>_service==null?'':_service!.isRelayed?(_service!.relay!.isFree?'免费中转':'自建中转'):Pairing.isOverlay(_service!.pairing.uri.host)?'外网组网':'局域网直连';
+  String get _route=>_service==null?(_cloudReady&&_groupId==null?'云端离线信箱':''):_service!.isRelayed?(_service!.relay!.isFree?'免费中转':'自建中转'):Pairing.isOverlay(_service!.pairing.uri.host)?'外网组网':'局域网直连';
   List<TransferItem> _items=[];
   bool _panelOpen=false,_emojiOpen=false;
   final Set<String> _favorites={};
@@ -491,7 +505,7 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
   static const _hiddenInterval=Duration(seconds:15);
 
   @override void initState(){
-    super.initState();_remembered=widget.record.pairing;_deviceName=widget.record.name;_history=SessionHistory(widget.record.id);_attachmentsOnDisk=LocalAttachmentStore(widget.record.id);
+    super.initState();_remembered=widget.record.pairing;_deviceName=widget.record.name;_history=SessionHistory(widget.record.id);_attachmentsOnDisk=LocalAttachmentStore(widget.record.id);_mailboxJournal=MailboxJournal(widget.record.id);
     WidgetsBinding.instance.addObserver(this);
     _inputFocus.addListener((){if(_inputFocus.hasFocus&&mounted&&(_panelOpen||_emojiOpen))setState((){_panelOpen=false;_emojiOpen=false;});});
     _restoreFavorites();
@@ -500,12 +514,13 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
       if(!widget.autoConnect||!_foreground)return;
       _ensureEvents();
       final interval=_service?.eventsHealthy==true?const Duration(seconds:60):(widget.active?const Duration(seconds:3):_hiddenInterval);
-      if(_appliedRelay!=widget.relaySettings||_eventDirty||DateTime.now().difference(_lastRefresh)>=interval)unawaited(_refresh());
+      if(_appliedRelay!=widget.relaySettings||_eventDirty||DateTime.now().difference(_lastRefresh)>=interval||(_cloudOrigin!=null&&DateTime.now().isAfter(_nextCloudSync)))unawaited(_refresh());
     });
     WidgetsBinding.instance.addPostFrameCallback((_) {if(mounted){_notify();if(widget.autoConnect)unawaited(_refresh());}});
   }
   @override void didUpdateWidget(covariant _DeviceChatPage oldWidget){
     super.didUpdateWidget(oldWidget);
+    if(oldWidget.relaySettings!=widget.relaySettings){_cloudReady=false;_nextCloudSync=DateTime.fromMillisecondsSinceEpoch(0);_nextDirectAttempt=DateTime.fromMillisecondsSinceEpoch(0);}
     if(!oldWidget.active&&widget.active&&widget.autoConnect)WidgetsBinding.instance.addPostFrameCallback((_) {if(mounted)unawaited(_refresh());});
   }
   @override void didChangeAppLifecycleState(AppLifecycleState state){
@@ -525,13 +540,14 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
   Future<void> _loadHistory() async {
     final history=_history;
     final cached=await history.load();
-    if(mounted&&identical(history,_history)&&!_hasSynced&&cached.isNotEmpty){setState(()=>_items=cached);_seenFiles.addAll(cached.where((x)=>x.kind=='file').map((x)=>x.id));_historySignature=_signature(cached);_hasSynced=true;_notify();}
+    if(_groupId==null&&mounted&&identical(history,_history))await _loadMailboxJournal();
+    if(mounted&&identical(history,_history)&&!_hasSynced&&(cached.isNotEmpty||_mailboxEntries.isNotEmpty)){setState(()=>_items=_mergeMailbox([...cached,..._items]));_seenFiles.addAll(cached.where((x)=>x.kind=='file').map((x)=>x.id));_historySignature=_signature(cached);_hasSynced=true;_notify();}
   }
   String _signature(List<TransferItem> records)=>records.take(100).map((x)=>"${x.id}:${x.previewSha256??''}").join("|");
   void _notify(){
     if(!mounted)return;
     final recent=_items.isEmpty?null:_items.first;
-    widget.onSummary(widget.record.id,_PeerSummary(_connected?(_route+' · 在线'):(_connecting?'正在连接':'未连接 · 自动重试'),
+    widget.onSummary(widget.record.id,_PeerSummary(_connected?(_route+' · 在线'):(_cloudReady&&_groupId==null?'电脑离线 · 云端可用':_connecting?'正在连接':'未连接 · 自动重试'),
       _busy?'正在传输':recent==null?'':recent.kind=='file'?'[文件] ${recent.name}':recent.text,_connected,_busy,recent?.time,List<GroupInfo>.of(_groups)));
   }
   Future<void> _persist(Pairing pairing) async {
@@ -540,7 +556,7 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
   }
   void _usePairing(Pairing pairing){
     if(_busy||_connecting||_refreshing||pairing.pin!=widget.record.id)return;
-    _remembered=pairing;_service?.close();_service=null;
+    _remembered=pairing;_service?.close();_service=null;_cloudReady=false;_nextDirectAttempt=DateTime.fromMillisecondsSinceEpoch(0);
     if(widget.autoConnect)unawaited(_refresh());
   }
 
@@ -607,7 +623,157 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
     _inputFocus.unfocus();
     await _refresh();
   }
+  List<TransferItem> _mergeMailbox(List<TransferItem> direct){
+    if(_groupId!=null)return direct;
+    final records=<String,TransferItem>{for(final e in _mailboxEntries.values)e.item.id:e.item};
+    for(final item in direct){records[item.id]=item;}
+    return records.values.toList()..sort((a,b)=>b.time.compareTo(a.time));
+  }
+  Future<void> _loadMailboxJournal() async{
+    if(_groupId!=null)return;
+    List<MailboxJournalEntry> entries;
+    try{entries=await _mailboxJournal.load();}catch(_){return;}
+    if(!mounted||_groupId!=null)return;
+    _mailboxEntries.clear();
+    for(final e in entries){_mailboxEntries[e.item.id]=e;}
+    setState(()=>_items=_mergeMailbox(_items));
+    for(final e in entries){_setMailboxProgress(e);}
+  }
+  void _setMailboxProgress(MailboxJournalEntry e){
+    final item=e.item;
+    switch(e.state){
+      case 'queued':_fileProgress(item.id,'待发送 · 将自动重试',0,item.size,failed:true);break;
+      case 'uploaded':_fileProgress(item.id,'云端待接收',item.size,item.size,waiting:true);break;
+      case 'delivered':_fileProgress(item.id,'对方已接收',item.size,item.size,complete:true);break;
+      case 'receiving':_fileProgress(item.id,'等待接收 · 点击重试',0,item.size,failed:true);break;
+      case 'received':_fileProgress(item.id,'已接收',item.size,item.size,complete:true);break;
+      case 'expired':_fileProgress(item.id,'云端暂存已过期 · 点击重试',0,item.size,failed:true);break;
+    }
+  }
+  Future<void> _saveMailboxEntry(MailboxJournalEntry e)async{
+    await _mailboxJournal.save(e);
+    _mailboxEntries[e.item.id]=e;
+    if(e.state=='received'||e.state=='delivered')_previewCache.removeWhere((k,_)=>k.startsWith('${e.item.id}:'));
+    if(mounted&&_groupId==null){setState(()=>_items=_mergeMailbox([e.item,..._items.where((x)=>x.id!=e.item.id)]));_setMailboxProgress(e);}
+  }
+  Future<OfflineMailbox> _newMailbox(Uri origin) async=>OfflineMailbox(origin,_remembered,await PhoneIdentity.credential(_remembered.pin));
+  Future<void> _deliverMailbox(MailboxJournalEntry entry,{OfflineMailbox? cloud,bool tryDirect=true}) async{
+    final item=entry.item;
+    if(entry.state=='delivered'||entry.state=='received'||entry.state=='receiving')return;
+    final origin=_cloudOrigin;
+    if(origin==null||origin.toString()!=entry.origin)throw const FormatException('待发送记录属于原自建服务器，请恢复原服务器设置');
+    File? file;
+    if(item.kind=='file'){
+      file=await _attachmentsOnDisk.findVerified(item);
+      if(file==null)throw const FormatException('本地待发送文件已丢失或损坏');
+    }
+    final direct=_service;
+    if(tryDirect&&entry.state=='queued'&&direct!=null&&direct.supportsClientItemId&&direct.groupId==null){
+      try{
+        if(item.kind=='text'){await direct.sendText(item.text,itemId:item.id);}
+        else{
+          final sent=await direct.sendFile(file!,item.name,(n,t)=>_fileProgress(item.id,'发送中',n,t),itemId:item.id);
+          if(sent.id!=item.id)throw const FormatException('电脑端未保留记录 ID');
+          final thumb=await MediaPreview.generate(file,item.name);
+          if(thumb!=null){try{await direct.sendPreview(sent,thumb.bytes,thumb.duration);}catch(_){}}
+        }
+        await _saveMailboxEntry(MailboxJournalEntry(item,'delivered',entry.origin));
+        return;
+      }catch(_){/* Stable ID allows safe cloud fallback and later PC deduplication. */}
+    }
+    final own=cloud==null;
+    final mailbox=cloud??await _newMailbox(origin);
+    try{
+      if(entry.state=='uploaded'){
+        final status=await mailbox.status(item.id);
+        if(status?.acked==true)await _saveMailboxEntry(MailboxJournalEntry(item,'delivered',entry.origin));
+        else if(status==null)await _saveMailboxEntry(MailboxJournalEntry(item,'expired',entry.origin));
+        return;
+      }
+      if(entry.state=='expired')return;
+      _fileProgress(item.id,'上传云端',0,item.size);
+      await mailbox.upload(item,file,(n,t)=>_fileProgress(item.id,'上传云端',n,t,waiting:n==t));
+      await _saveMailboxEntry(MailboxJournalEntry(item,'uploaded',entry.origin,committedAt:DateTime.now().toUtc()));
+      _cloudReady=true;
+    }catch(_){if(mounted)_setMailboxProgress(entry);rethrow;}
+    finally{if(own)mailbox.close();}
+  }
+  Future<void> _refreshMailbox()async{
+    final origin=_cloudOrigin;
+    if(origin==null||_cloudSyncing||!mounted||_busy||DateTime.now().isBefore(_nextCloudSync))return;
+    _cloudSyncing=true;
+    _nextCloudSync=DateTime.now().add(const Duration(seconds:12));
+    OfflineMailbox? cloud;
+    try{
+      await _loadMailboxJournal();
+      cloud=await _newMailbox(origin);
+      final list=await cloud.list();
+      if(!mounted||_cloudOrigin!=origin)return;
+      _cloudReady=true;
+      // Receive complete authenticated payloads. Acknowledgement is strictly
+      // after the verified local file and durable journal metadata exist.
+      for(final manifest in list){
+        if(!mounted||_cloudOrigin!=origin||!_foreground)break;
+        try{
+          final item=await cloud.metadata(manifest);
+          final entry=MailboxJournalEntry(item,'receiving',origin.toString());
+          await _saveMailboxEntry(entry);
+          if(item.kind=='file'){
+            _fileProgress(item.id,'云端接收中',0,item.size);
+            await cloud.receive(manifest,item,_attachmentsOnDisk,(n,t)=>_fileProgress(item.id,'云端接收中',n,t,waiting:n==t));
+          }
+          await _saveMailboxEntry(MailboxJournalEntry(item,'received',entry.origin));
+          await cloud.ack(item.id);
+        }catch(_){final e=_mailboxEntries[manifest.id];if(e!=null)_setMailboxProgress(e);}
+      }
+      for(final entry in _mailboxEntries.values.toList()){
+        if(!mounted||_cloudOrigin!=origin||!_foreground)break;
+        if(entry.item.direction=='phone'&&entry.origin==origin.toString()&&
+          (entry.state=='queued'||entry.state=='uploaded')){
+          try{await _deliverMailbox(entry,cloud:cloud);}catch(_){}
+        }
+      }
+    }catch(e){
+      _cloudReady=false;
+      if(mounted&&!_connected)setState(()=>_connectionError=e is MailboxException?e.toString():'电脑离线，离线信箱暂不可用。待发送记录保留在手机中。');
+      _nextCloudSync=DateTime.now().add(const Duration(seconds:30));
+    }finally{cloud?.close();_cloudSyncing=false;if(mounted){setState((){});_notify();}}
+  }
+  Future<void> _cloudText(String text)async{
+    if(text.trim().isEmpty||text.length>65536)throw const FormatException('文字不能为空或超过 65536 字符');
+    final item=TransferItem.fromJson({'id':OfflineMailbox.freshId(),'kind':'text','direction':'phone','text':text,'name':'','size':0,'sha256':'','time':DateTime.now().toUtc().toIso8601String()});
+    final entry=MailboxJournalEntry(item,'queued',_cloudOrigin!.toString());
+    await _saveMailboxEntry(entry);
+    if(_message.text==text)_message.clear();
+    try{await _deliverMailbox(entry);}catch(e){if(mounted&&widget.active)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(e is MailboxException?e.toString():'消息已保存在手机待发送队列，稍后重试。')));}
+  }
+  bool get _useCloudSend=>_cloudOrigin!=null&&(_service==null||_service!.supportsClientItemId);
+  Future<void> _cloudFile(OutgoingAttachment a)async{
+    final size=await a.file.length();
+    if(size>LocalAttachmentStore.maxBytes)throw const FormatException('文件上限 512 MB');
+    final digest=(await sha256.bind(a.file.openRead()).first).toString();
+    final item=TransferItem.fromJson({'id':OfflineMailbox.freshId(),'kind':'file','direction':'phone','text':'','name':a.name,'size':size,'sha256':digest,'time':DateTime.now().toUtc().toIso8601String()});
+    await _attachmentsOnDisk.rememberSent(item,a.file);
+    final entry=MailboxJournalEntry(item,'queued',_cloudOrigin!.toString());
+    await _saveMailboxEntry(entry);
+    try{await _deliverMailbox(entry);}catch(e){if(mounted&&widget.active)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(e is MailboxException?e.toString():'文件已保存在手机待发送队列，稍后重试。')));}
+  }
+  Future<void> _retryMailbox(MailboxJournalEntry entry)=>_task(()async{
+    if(entry.state=='receiving'){
+      _nextCloudSync=DateTime.fromMillisecondsSinceEpoch(0);
+      return;
+    }
+    if(entry.state=='expired'){
+      // A new transmission after expiry is explicit. Keep the old ID to
+      // prevent duplicate delivery if the PC still holds its original copy.
+      entry=MailboxJournalEntry(entry.item,'queued',entry.origin);
+      await _saveMailboxEntry(entry);
+    }
+    await _deliverMailbox(entry);
+  },requireConnection:false);
+
   String _friendlyError(Object e) {
+    if (e is MailboxException) return e.toString();
     if (e is RelayConnectionException) return e.failure.message;
     if (e is HandshakeException) return '加密连接失败。请确认两端版本和电脑身份，必要时重新扫码。';
     if (e is SocketException || e is TimeoutException) return _networkHelp;
@@ -621,12 +787,14 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
     _lastRefresh=DateTime.now();
     _refreshing = true;
     _eventDirty = false;
+    if(forceHealth)_nextDirectAttempt=DateTime.fromMillisecondsSinceEpoch(0);
     LinkService? service = _service;
     if(service?.isRelayed==true&&_appliedRelay!=widget.relaySettings){
       service!.close();_service=null;service=null;
     }else if(service!=null){_appliedRelay=widget.relaySettings;}
     try {
       if (service == null) {
+        if(_cloudOrigin!=null&&DateTime.now().isBefore(_nextDirectAttempt)){await _refreshMailbox();return;}
         setState(() => _status = '已配对 · 正在自动连接');
         await _connectPeer(_remembered);
         service = _service;
@@ -642,22 +810,45 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
       }
       _groups=available;
       final revision = _historyRevision;
+      if(_groupId==null&&!_busy)await _loadMailboxJournal();
       final data = await service.items().timeout(const Duration(seconds: 6));
       if (mounted && identical(service, _service) && revision==_historyRevision) {
         final watermark=_items.isEmpty?null:_items.first.time;
         setState(() {
           for(final item in data.where((x)=>x.kind=='file')){
-            if(_hasSynced&&item.direction=='pc'&&!_seenFiles.contains(item.id)&&(watermark==null||!item.time.isBefore(watermark)))_autoReceiveQueue.add(item.id);
+            if(_hasSynced&&item.direction=='pc'&&!_seenFiles.contains(item.id)&&(watermark==null||!item.time.isBefore(watermark))){
+              _autoReceiveQueue.add(item.id);
+              _progressById[item.id]=FileTransferProgress('等待接收',0,item.size,waiting:true);
+            }
             _seenFiles.add(item.id);
           }
           _hasSynced=true;
-          _items = data;
-          final present={...data.map((x)=>x.id),..._pending.keys};
+          _items = _mergeMailbox(data);
+          final present={..._items.map((x)=>x.id),..._pending.keys};
           _progressById.removeWhere((id,_)=>!present.contains(id));
           _status = '已连接 · $_deviceName';
           _connectionError = null;
         });
-        final signature=_signature(data);if(signature!=_historySignature){_historySignature=signature;await _history.save(data);}_notify();
+        final signature=_signature(_items);
+        if(signature!=_historySignature){
+          await _history.saveVerified(_items);_historySignature=signature;
+        }
+        if(_groupId==null&&!_busy){
+          // Direct records have reached the authoritative PC. Reconcile only
+          // those exact IDs; don't discard cloud-only messages after refresh.
+          for(final item in data){
+            final entry=_mailboxEntries[item.id];
+            if(entry!=null&&entry.state!='receiving'&&_items.take(100).any((x)=>x.id==item.id)){
+              await _mailboxJournal.remove(item.id);_mailboxEntries.remove(item.id);
+            }
+          }
+          if(service.supportsClientItemId){
+            for(final item in _items.take(100).where((x)=>x.kind=='text'&&x.direction=='pc'&&!_textReceipts.contains(x.id)).take(10)){
+              if(data.any((d)=>d.id==item.id)&&await service.confirmReceived(item))_textReceipts.add(item.id);
+            }
+          }
+        }
+        _notify();
       }
       if (mounted && identical(service, _service) &&
           (forceHealth || DateTime.now().difference(_lastHealth) > const Duration(seconds: 15))) {
@@ -687,20 +878,23 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
       if (mounted && !_busy && identical(service, _service)) {
         _service?.close();
         _service = null;
+        if(_cloudOrigin!=null)_nextDirectAttempt=DateTime.now().add(const Duration(seconds:60));
         setState(() {
           _status = '连接中断，正在自动重连…';
           _connectionError = service?.relay?.lastFailure?.message ?? _friendlyError(e);
         });
       }
     } finally {
+      if(mounted&&_groupId==null)await _refreshMailbox();
       _refreshing = false;
       if(mounted){_ensureEvents();_notify();if(_foreground&&_connected&&_autoReceiveQueue.isNotEmpty)unawaited(_receiveQueued());else if(_foreground&&_eventDirty&&!_busy)unawaited(_refresh());}
     }
   }
 
-  Future<void> _task(Future<void> Function() action, {bool requireConnection = true}) async {
-    if (_busy || (_connecting && requireConnection) || !mounted) return;
-    if (requireConnection && _service == null) {
+  Future<void> _task(Future<void> Function() action, {bool requireConnection = true,bool allowMailbox=false}) async {
+    if(!mounted||_busy)return;
+    if(_cloudSyncing||(_refreshing&&_service!=null&&allowMailbox)||(_connecting&&requireConnection&&!(allowMailbox&&_useCloudSend))){if(widget.active)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('正在同步，请稍后重试。')));return;}
+    if (requireConnection && _service == null && !(allowMailbox&&_useCloudSend)) {
       await _refresh();
       if (!mounted)return;
       if (_service == null) {if(mounted&&widget.active)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(_networkHelp)));return;}
@@ -721,17 +915,17 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
     }
   }
 
-  void _fileProgress(String id,String label,int sent,int total,{bool complete=false,bool failed=false}){
+  void _fileProgress(String id,String label,int sent,int total,{bool complete=false,bool failed=false,bool waiting=false}){
     if(!mounted)return;
     final previous=_progressById[id];
-    if(previous!=null&&!complete&&!failed&&previous.label==label&&total>0&&((sent-previous.transferred).abs()/total)<0.005&&sent!=total)return;
-    setState(()=>_progressById[id]=FileTransferProgress(label,sent,total,complete:complete,failed:failed));
+    if(previous!=null&&!complete&&!failed&&previous.waiting==waiting&&!previous.complete&&!previous.failed&&previous.label==label&&total>0&&((sent-previous.transferred).abs()/total)<0.005&&sent!=total)return;
+    setState(()=>_progressById[id]=FileTransferProgress(label,sent,total,complete:complete,failed:failed,waiting:waiting));
   }
   Future<File> _receive(TransferItem item) async {
     final service=_service!;
     _fileProgress(item.id,'接收中',0,item.size);
     try{
-      final file=await service.receiveFile(item,(sent,total)=>_fileProgress(item.id,sent==total?'正在校验':'接收中',sent,total));
+      final file=await service.receiveFile(item,(sent,total)=>_fileProgress(item.id,sent==total?'正在校验':'接收中',sent,total,waiting:sent==total));
       _fileProgress(item.id,'已接收',item.size,item.size,complete:true);return file;
     }catch(_){_fileProgress(item.id,'接收失败 · 点击重试',0,item.size,failed:true);rethrow;}
   }
@@ -746,14 +940,15 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
     await _task(() async{await _receive(found.first);});
   }
   Future<void> _sendOne(OutgoingAttachment a,{PendingFile? retry}) async {
+    if(_useCloudSend&&retry==null){await _cloudFile(a);return;}
     final service=_service!;
     final pending=retry??PendingFile(TransferItem.pending('local-${DateTime.now().microsecondsSinceEpoch}-${_pendingCounter++}',a.name,await a.file.length()),a.file.path);
     if(!mounted)return;
     setState(()=>_pending[pending.item.id]=pending);
-    _fileProgress(pending.item.id,'准备文件',0,pending.item.size);
+    _fileProgress(pending.item.id,'准备文件',0,pending.item.size,waiting:true);
     try{
-      final sent=await service.sendFile(a.file,a.name,(count,total)=>_fileProgress(pending.item.id,count==total?'等待校验':'发送中',count,total));
-      if(mounted)setState((){_pending.remove(pending.item.id);_progressById.remove(pending.item.id);_items=[sent,..._items.where((x)=>x.id!=sent.id)];});
+      final sent=await service.sendFile(a.file,a.name,(count,total)=>_fileProgress(pending.item.id,count==total?'等待校验':'发送中',count,total,waiting:count==total));
+      if(mounted)setState((){_pending.remove(pending.item.id);_progressById.remove(pending.item.id);_previewCache.remove('${pending.item.id}:local');_items=[sent,..._items.where((x)=>x.id!=sent.id)];});
       _fileProgress(sent.id,'已发送',sent.size,sent.size,complete:true);
       try { await _attachmentsOnDisk.rememberSent(sent,a.file); }
       catch (_) {
@@ -769,9 +964,10 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
   Future<void> _sendText() async {
     _inputFocus.unfocus();
     await _task(() async {
+      if(_useCloudSend){await _cloudText(_message.text);return;}
       await _service!.sendText(_message.text);
       _message.clear();
-    });
+    },allowMailbox:true);
   }
 
   Future<void> _restoreFavorites() async {
@@ -793,22 +989,34 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
     try{await _storage.write(key:'favorites-v2-$_conversationKey',value:jsonEncode(_favorites.toList()));}catch(_){}
   }
   Future<Uint8List?>? _preview(TransferItem item) {
+    if(!widget.active)return null;
+    final pending=_pending[item.id];
+    final media=MediaPreview.kind(item.name);
+    if(pending!=null&&(media==ChatMediaKind.image||media==ChatMediaKind.video)){
+      if(_previewCache.length>200)_previewCache.clear();
+      return _previewCache.putIfAbsent('${item.id}:local',()async=>(await MediaPreview.generate(File(pending.path),item.name))?.bytes);
+    }
     final hash=item.previewSha256;
-    if(!widget.active||hash==null||_service==null)return null;
-    final key='${item.id}:$hash';
+    if(!widget.active||item.kind!='file'||!const [ChatMediaKind.image,ChatMediaKind.video].contains(MediaPreview.kind(item.name)))return null;
+    final key='${item.id}:${hash??'local'}';
     if(_previewCache.length>200)_previewCache.clear();
     return _previewCache.putIfAbsent(key,() async {
-      try{return await _service!.receivePreview(item);}catch(_){
+      try{
+        if(hash!=null&&_service!=null){final remote=await _service!.receivePreview(item);if(remote!=null)return remote;}
+        final file=await _attachmentsOnDisk.findVerified(item);
+        if(file!=null)return (await MediaPreview.generate(file,item.name))?.bytes;
+        return null;
+      }catch(_){
         _previewCache.remove(key);return null;
       }
     });
   }
   Future<void> _sendImported(List<OutgoingAttachment> items,void Function(OutgoingAttachment) done)=>_task(()async{
     for(final item in items){await _sendOne(item);done(item);}
-  });
+  },allowMailbox:true);
   Future<void> _sendAttachments(List<OutgoingAttachment> picked) async {
     if(picked.isEmpty)return;
-    await _task(() async {for(final a in picked){await _sendOne(a);}});
+    await _task(() async {for(final a in picked){await _sendOne(a);}},allowMailbox:true);
   }
   Future<void> _pickAttachments(AttachmentSource source) async {
     try { final items=await _attachments.pick(source); if(mounted)await _sendAttachments(items); }
@@ -866,14 +1074,15 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
             Expanded(child:favorites.isEmpty?const Center(child:Text('长按消息可收藏')):ListView.builder(itemCount:favorites.length,itemBuilder:(_,i)=>ListTile(title:Text(favorites[i].kind=='file'?favorites[i].name:favorites[i].text,maxLines:2,overflow:TextOverflow.ellipsis),onTap:()=>Navigator.pop(ctx,favorites[i]))))
           ]))));
           if(chosen!=null&&mounted) {
-            if(chosen.kind!='file'){await _task(()=>_service!.sendText(chosen.text));}
-            else {await _task(() async{final f=await _resolveAttachment(chosen);await _sendOne(OutgoingAttachment(f,chosen.name));});}
+            if(chosen.kind!='file'){await _task(()=>_useCloudSend?_cloudText(chosen.text):_service!.sendText(chosen.text),allowMailbox:true);}
+            else {await _task(() async{final f=await _resolveAttachment(chosen);await _sendOne(OutgoingAttachment(f,chosen.name));},allowMailbox:true);}
           }break;
       }
     }catch(e){if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(_friendlyError(e))));}
   }
   Future<void> _messageMenu(TransferItem item) async {
     final action=await showModalBottomSheet<String>(context:context,builder:(ctx)=>SafeArea(child:Column(mainAxisSize:MainAxisSize.min,children:[
+      if(_groupId==null&&const ['queued','expired'].contains(_mailboxEntries[item.id]?.state))ListTile(leading:const Icon(Icons.refresh),title:const Text('重试发送'),onTap:()=>Navigator.pop(ctx,'retry-cloud')),
       ListTile(leading:Icon(_favorites.contains(item.id)?Icons.star:Icons.star_border),title:Text(_favorites.contains(item.id)?'取消收藏':'收藏'),onTap:()=>Navigator.pop(ctx,'favorite')),
       if(item.kind=='file')ListTile(leading:const Icon(Icons.download),title:const Text('保存原文件'),onTap:()=>Navigator.pop(ctx,'save'))
       else ListTile(leading:const Icon(Icons.copy),title:const Text('复制文字'),onTap:()=>Navigator.pop(ctx,'copy')),
@@ -881,6 +1090,7 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
       if(_groupId==null||item.direction=='phone')ListTile(leading:const Icon(Icons.delete_outline,color:Colors.red),title:const Text('删除记录',style:TextStyle(color:Colors.red)),onTap:()=>Navigator.pop(ctx,'delete')),
     ])));
     if(!mounted||action==null)return;
+    if(action=='retry-cloud'){final entry=_mailboxEntries[item.id];if(entry!=null)await _retryMailbox(entry);return;}
     if(action=='favorite')await _toggleFavorite(item);
     if(action=='copy')await TransferActions.copyText(item.text);
     if(action=='save')await _openFile(item,saveOnly:true);
@@ -898,6 +1108,7 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
         FilledButton(onPressed:()=>Navigator.pop(ctx,true),child:Text(all?'清空记录':'删除'))]));
     if(confirmed!=true||!mounted)return;
     await _task(() async {
+      if(_groupId==null&&(all?_mailboxEntries.isNotEmpty:_mailboxEntries.containsKey(item.id)))throw const FormatException('请先等待云端记录同步到电脑，再删除或清空。');
       if(all){await _service!.clearRecords();}else{await _service!.deleteRecord(item.id);}
       _historyRevision++;
       if(!mounted)return;
@@ -911,6 +1122,17 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
   }
 
   Future<File> _resolveAttachment(TransferItem item) => _attachmentsOnDisk.resolve(item,() async {
+    if(_groupId==null&&_cloudOrigin!=null&&_mailboxEntries[item.id]?.state=='receiving'){
+      final cloud=await _newMailbox(_cloudOrigin!);
+      try{
+        final list=await cloud.list();final matches=list.where((x)=>x.id==item.id);final manifest=matches.isEmpty?null:matches.first;
+        if(manifest==null)throw const FormatException('云端暂存已失效');
+        final validated=await cloud.metadata(manifest);
+        final file=await cloud.receive(manifest,validated,_attachmentsOnDisk,(n,t)=>_fileProgress(item.id,'云端接收中',n,t,waiting:n==t));
+        await _saveMailboxEntry(MailboxJournalEntry(validated,'received',_cloudOrigin!.toString()));
+        await cloud.ack(item.id);return file;
+      }finally{cloud.close();}
+    }
     if (_service == null) {
       if (_connecting) throw const SocketException('正在连接电脑，请稍后重试');
       await _connectPeer(_remembered);
@@ -936,16 +1158,11 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
       await Navigator.of(context).push(MaterialPageRoute(builder:(_)=>MediaViewer(file:file,name:item.name,kind:kind)));
       return;
     }
-    if(!saveOnly&&kind==ChatMediaKind.location&&item.size<=4096){
-      final data=jsonDecode(await file.readAsString()) as Map;
-      final coordinates=(data['geometry'] as Map)['coordinates'] as List;
-      final lon=(coordinates[0] as num).toDouble();final lat=(coordinates[1] as num).toDouble();
-      if(!lat.isFinite||!lon.isFinite||lat.abs()>90||lon.abs()>180)throw const FormatException('无效的位置文件');
-      if(!mounted)return;
-      final open=await showDialog<bool>(context:context,builder:(ctx)=>AlertDialog(title:const Text('分享的位置'),content:Text('$lat, $lon'),
-        actions:[TextButton(onPressed:()=>Navigator.pop(ctx,false),child:const Text('保存文件')),FilledButton(onPressed:()=>Navigator.pop(ctx,true),child:const Text('在地图中打开'))]));
-      if(open==true){await launchUrl(Uri.https('maps.google.com','/maps',{'q':'$lat,$lon'}),mode:LaunchMode.externalApplication);return;}
-      if(open==null)return;
+    if(!saveOnly&&kind==ChatMediaKind.location&&item.size<=SharedLocation.maxBytes){
+      final location=await SharedLocation.read(file);
+      if(!mounted||!widget.active)return;
+      await Navigator.of(context).push(MaterialPageRoute(builder:(_)=>LocationViewer(location:location,file:file)));
+      return;
     }
     if(!saveOnly&&kind==ChatMediaKind.contact&&item.size<=8192){
       final card=await file.readAsString();if(!mounted)return;
@@ -977,14 +1194,14 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
       leading:IconButton(onPressed:widget.onBack,icon:const Icon(Icons.arrow_back),tooltip:'返回电脑列表'),
       title:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[
         Text(_groupId==null?widget.record.displayName:_groupName,maxLines:1,overflow:TextOverflow.ellipsis,style:const TextStyle(fontWeight:FontWeight.bold,fontSize:19)),
-        Text(_groupId!=null?'群聊 · ${widget.record.displayName}':_connected?'在线 · $_route · 手机 $_phoneLabel':'未连接 · 自动重试',style:const TextStyle(fontSize:12,color:Color(0xFFC3D9F4)))
+        Text(_groupId!=null?'群聊 · ${widget.record.displayName}':_connected?'在线 · $_route · 手机 $_phoneLabel':_cloudReady?'电脑离线 · 云端信箱':'未连接 · 自动重试',style:const TextStyle(fontSize:12,color:Color(0xFFC3D9F4)))
       ]),actions:[IconButton(onPressed:()=>_refresh(forceHealth:true),icon:const Icon(Icons.refresh),tooltip:'重新连接'),IconButton(onPressed:_busy?null:_chooseConversation,icon:const Icon(Icons.groups_outlined),tooltip:'电脑私聊与群聊'),if(_groupId==null)IconButton(onPressed:_busy?null:()=>_deleteRecords(),icon:const Icon(Icons.delete_sweep_outlined),tooltip:'清空记录')]),
     body: SafeArea(child:Column(children:[
-      if(!_connected)Container(color:const Color(0xFFFFF4DB),width:double.infinity,padding:const EdgeInsets.all(10),child:Text(_connecting?'正在连接电脑…':_connectionError??'已记住这台电脑，电脑在线后将自动连接。',style:const TextStyle(fontSize:12))),
+      if(!_connected)Container(color:const Color(0xFFFFF4DB),width:double.infinity,padding:const EdgeInsets.all(10),child:Text(_cloudReady&&_groupId==null?'电脑离线，可加密暂存到自建服务器，接收后确认。':_groupId!=null?'群聊暂不支持云端离线传输。':_connecting?'正在连接电脑…':_connectionError??'已记住这台电脑，电脑在线后将自动连接。',style:const TextStyle(fontSize:12))),
       Expanded(child: Container(color: const Color(0xFFECECEC),child:visibleItems.isEmpty
         ? Center(child:Column(mainAxisSize:MainAxisSize.min,children:[
           Icon(Icons.swap_horiz_rounded,size:42,color:Colors.grey.shade500),const SizedBox(height:12),
-          Text(_connected?'还没有传输记录':'连接后开始互传',style:const TextStyle(color:Color(0xFF777777))),
+          Text(_connected?'还没有传输记录':_cloudReady?'云端信箱可用':'连接后开始互传',style:const TextStyle(color:Color(0xFF777777))),
         ]))
         : ListView.builder(reverse:true,keyboardDismissBehavior:ScrollViewKeyboardDismissBehavior.onDrag,
             padding:const EdgeInsets.fromLTRB(12,8,12,10),itemCount:visibleItems.length,itemBuilder:(context,index){
@@ -993,7 +1210,7 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
               final t=x.time.toLocal();
               return Column(children:[
                 if(stamp)Padding(padding:const EdgeInsets.symmetric(vertical:9),child:Text('${t.month}/${t.day}  ${t.hour.toString().padLeft(2,'0')}:${t.minute.toString().padLeft(2,'0')}',style:const TextStyle(color:Color(0xFF929292),fontSize:11))),
-                ChatMessage(key:ValueKey(x.id),item:x,preview:_preview(x),favorite:_favorites.contains(x.id),progress:_progressById[x.id],onOpen:(){final pending=_pending[x.id];if(pending!=null){if(_progressById[x.id]?.failed==true)unawaited(_retry(pending));}else if(!_busy)unawaited(_openFile(x));},onMenu:(){if(!_pending.containsKey(x.id)&&!_busy)unawaited(_messageMenu(x));})
+                ChatMessage(key:ValueKey(x.id),item:x,preview:_preview(x),favorite:_favorites.contains(x.id),progress:_progressById[x.id],onOpen:(){final queued=_groupId==null?_mailboxEntries[x.id]:null;if(queued!=null&&queued.item.direction=='phone'&&(queued.state=='queued'||queued.state=='expired')){unawaited(_retryMailbox(queued));return;}final pending=_pending[x.id];if(pending!=null){if(_progressById[x.id]?.failed==true)unawaited(_retry(pending));}else if(!_busy)unawaited(_openFile(x));},onMenu:(){if(!_pending.containsKey(x.id)&&!_busy)unawaited(_messageMenu(x));})
               ]);
             }))),
       Container(color:const Color(0xFFF5F5F5),padding:const EdgeInsets.symmetric(horizontal:8,vertical:8),child:Row(crossAxisAlignment:CrossAxisAlignment.end,children:[

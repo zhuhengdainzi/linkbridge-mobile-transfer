@@ -48,10 +48,10 @@
           <TextBlock x:Name="MeshHint" Foreground="#45617E" FontSize="12" Margin="0,8,0,0"/><TextBlock Text="二维码包含配对密钥，请勿截图公开。" Foreground="#64748B" FontSize="11" Margin="0,10,0,0"/>
         </StackPanel></Expander></StackPanel></ScrollViewer></Grid>
       </Border>
-      <Border Grid.Column="2" Background="White" CornerRadius="15" Padding="20">
+      <Border Grid.Column="2" Background="White" CornerRadius="15" Padding="20" PreviewKeyDown="OnChatPreviewKeyDown">
         <Grid>
           <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-          <DockPanel Margin="0,0,0,12"><Button DockPanel.Dock="Right" Content="右键分享" Click="EnableExplorerShare" ToolTip="启用资源管理器发送到 LinkBridge" Padding="12,7" Margin="6,0" VerticalAlignment="Center"/><Button DockPanel.Dock="Right" Content="清空记录" Click="ClearRecords" Padding="12,7" VerticalAlignment="Center"/><StackPanel><TextBlock x:Name="ChatTitle" Text="请选择手机会话" FontSize="20" FontWeight="Bold"/><TextBlock Text="把文件拖入窗口即可发送 · 鼠标选中文字后 Ctrl+C" Foreground="#64748B" Margin="0,5,0,0"/></StackPanel></DockPanel>
+          <DockPanel Margin="0,0,0,12"><Button DockPanel.Dock="Right" Content="右键分享" Click="EnableExplorerShare" ToolTip="启用资源管理器发送到 LinkBridge" Padding="12,7" Margin="6,0" VerticalAlignment="Center"/><Button DockPanel.Dock="Right" Content="清空记录" Click="ClearRecords" Padding="12,7" VerticalAlignment="Center"/><StackPanel><TextBlock x:Name="ChatTitle" Text="请选择手机会话" FontSize="20" FontWeight="Bold"/><TextBlock Text="拖入文件或 Ctrl+V 粘贴文件/图片 · 选中文字 Ctrl+C" Foreground="#64748B" Margin="0,5,0,0"/></StackPanel></DockPanel>
           <ListView x:Name="History" Grid.Row="1" Background="#ECECEC" BorderThickness="0"
                     ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                     ScrollViewer.VerticalScrollBarVisibility="Auto"
@@ -87,6 +87,8 @@
                                Foreground="#152B1C" FontSize="15" MaxHeight="260"
                                VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
                                SelectionBrush="#88BEEB" AutomationProperties.Name="消息文字"/>
+                      <TextBlock x:Name="TextProgressLabel" Text="{Binding ProgressLabel}" Visibility="Collapsed"
+                                 Foreground="#4B5563" FontSize="11" TextWrapping="Wrap" Margin="0,2,0,0"/>
                       <StackPanel x:Name="FileDetails" Visibility="Collapsed" Width="270">
                         <StackPanel.ContextMenu>
                           <ContextMenu DataContext="{Binding PlacementTarget.DataContext, RelativeSource={RelativeSource Self}}">
@@ -138,6 +140,13 @@
                     <Setter TargetName="Bubble" Property="Background" Value="White"/>
                   </DataTrigger>
                   <DataTrigger Binding="{Binding HasProgress}" Value="True"><Setter TargetName="TransferProgressPanel" Property="Visibility" Value="Visible"/></DataTrigger>
+                  <MultiDataTrigger>
+                    <MultiDataTrigger.Conditions>
+                      <Condition Binding="{Binding HasProgress}" Value="True"/>
+                      <Condition Binding="{Binding IsFile}" Value="False"/>
+                    </MultiDataTrigger.Conditions>
+                    <Setter TargetName="TextProgressLabel" Property="Visibility" Value="Visible"/>
+                  </MultiDataTrigger>
                   <DataTrigger Binding="{Binding IsPending}" Value="True"><Setter TargetName="SaveFileButton" Property="IsEnabled" Value="False"/></DataTrigger>
                   <DataTrigger Binding="{Binding IsVisualMedia}" Value="True"><Setter TargetName="MediaCard" Property="Visibility" Value="Visible"/></DataTrigger>
                   <DataTrigger Binding="{Binding IsVideo}" Value="True"><Setter TargetName="VideoBadge" Property="Visibility" Value="Visible"/></DataTrigger>

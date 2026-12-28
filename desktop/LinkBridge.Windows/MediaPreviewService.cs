@@ -13,15 +13,8 @@ public static class MediaPreviewService
     {
         try
         {
-            using var stream = File.OpenRead(path);
-            if (stream.Length > 32 * 1024 * 1024) return null;
-            var image = new BitmapImage();
-            image.BeginInit();
-            image.CacheOption = BitmapCacheOption.OnLoad;
-            image.DecodePixelWidth = width;
-            image.StreamSource = stream;
-            image.EndInit(); image.Freeze();
-            return image;
+            if(new FileInfo(path).Length > 32L * 1024 * 1024) return null;
+            return ImageDecodeService.Read(path, width, (long)width * width).Bitmap;
         }
         catch { return null; }
     }
@@ -78,15 +71,6 @@ public static class MediaPreviewService
     {
         var kind=TransferStore.MediaKind(item.Name);
         var win=new Window{Title=item.Name,Owner=owner,Width=760,Height=560,WindowStartupLocation=WindowStartupLocation.CenterOwner,Background=Brushes.Black};
-        if(kind=="image")
-        {
-            // No app is launched for arbitrary file types. A bounded decoder is used for the image viewer.
-            var img=ReadImage(storedPath,1600);
-            if(img is null){MessageBox.Show(owner,"此图片格式无法预览，请保存原文件。");return;}
-            win.Content=new System.Windows.Controls.ScrollViewer{HorizontalScrollBarVisibility=System.Windows.Controls.ScrollBarVisibility.Auto,VerticalScrollBarVisibility=System.Windows.Controls.ScrollBarVisibility.Auto,
-                Content=new System.Windows.Controls.Image{Source=img,Stretch=Stretch.Uniform}};
-            win.ShowDialog();return;
-        }
         if(kind is not ("video" or "audio"))return;
         string directory=Path.Combine(Path.GetTempPath(),"LinkBridge-Media",Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(directory);

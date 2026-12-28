@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Collections.ObjectModel;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Data;
 using System.Windows.Media;
 using System.IO;
@@ -19,7 +20,7 @@ public partial class MainWindow : Window
     private bool closed, closing, ready, starting, checkingUpdate;
     private string? pendingUpdate;
     private string? phoneId;
-    private bool syncingPhones,hasShownPhone;
+    private bool syncingPhones,hasShownPhone,pastingAttachments;
     private string phoneSignature="";
     private readonly Dictionary<string,string> drafts=new();
     private TransferStore? CurrentStore=>phoneId is null?null:phoneId.StartsWith("group:")?service?.Groups.Find(phoneId[6..])?.Store:service?.Phones.Find(phoneId);
@@ -36,6 +37,7 @@ public partial class MainWindow : Window
         InitializeComponent();
         Phones.ContextMenu=CreateChatMenu();
         History.ItemsSource = rows;
+        DataObject.AddPastingHandler(MessageInput, OnMessagePasting);
         remoteStatus.Tick += (_,_) => {UpdateRemoteHint();RefreshPhones();};
         remoteStatus.Start();
     }
@@ -69,7 +71,9 @@ public partial class MainWindow : Window
             await Dispatcher.InvokeAsync(()=>UpdateLayout(),System.Windows.Threading.DispatcherPriority.ApplicationIdle);
             if(!IsLoaded||!IsVisible||Phones.Items.Count!=3||rows.Count!=1||!ChatTitle.Text.StartsWith("启动测试群")||Phones.ContextMenu?.Items.Count!=3)
                 throw new InvalidOperationException("Main-window/group UI smoke test failed");
-        } finally { service=null;remoteStatus.Stop(); }
+            ready = true;
+            await VerifyAttachmentUiAsync(directory, fixture, group.Store);
+        } finally { ready=false;service=null;remoteStatus.Stop(); }
     }
     private async void OnLoaded(object sender, RoutedEventArgs args)
     {
@@ -197,7 +201,11 @@ public partial class MainWindow : Window
         }
         catch (Exception e)
         {
-            if (!closing) ShowDownloadFallback(update.Download, e.GetBaseException().Message);
+            if (!closing)
+            {
+                if (e is InvalidDataException) MessageBox.Show(this, "安装包未通过安全校验，已停止更新并保留原版本。请稍后重新检查更新。\n"+e.Message,"更新校验失败",MessageBoxButton.OK,MessageBoxImage.Warning);
+                else ShowDownloadFallback(update.Download, e.GetBaseException().Message);
+            }
             return;
         }
         if (closing) return;
@@ -392,7 +400,7 @@ public partial class MainWindow : Window
         MeshHint.Text = service.FreeRelayOnline ? "免费中转 · 异地互传在线"
             : service.RelayConfigured ? "免费中转正在连接或重试；局域网不受影响。" : "免费中转尚未激活。";
         CustomRelayHint.Text=service.CustomRelayEndpoint is null?"自建中转：未配置":
-            $"自建中转：{(service.CustomRelayOnline?"在线":"正在连接或重试")} · {service.CustomRelayEndpoint.Host}";
+            $"自建中转：{(service.CustomRelayOnline?"在线":"正在连接或重试")} · {service.CustomRelayEndpoint.Host} · {service.OfflineStatus}（仅私聊）";
     }
     private async void ConfigureCustomRelay(object sender,RoutedEventArgs args)
     {
@@ -400,7 +408,7 @@ public partial class MainWindow : Window
         var dialog=new Window{Title="我的中转服务器",Owner=this,Width=460,SizeToContent=SizeToContent.Height,
             WindowStartupLocation=WindowStartupLocation.CenterOwner,ResizeMode=ResizeMode.NoResize,Background=Brushes.White};
         var panel=new StackPanel{Margin=new Thickness(18)};
-        panel.Children.Add(new TextBlock{Text="配置已部署的自建 LinkBridge 中转服务。免费 Cloudflare 与自建服务器可同时在线，手机可自行切换。",TextWrapping=TextWrapping.Wrap});
+        panel.Children.Add(new TextBlock{Text="配置已部署的自建 LinkBridge 中转服务。免费中转仍可使用；新版自建服务器支持私聊云端离线暂存，需重新激活一次并让手机连接。群聊暂不支持云端暂存。",TextWrapping=TextWrapping.Wrap});
         var endpoint=new TextBox{Text=service.CustomRelayEndpoint?.AbsoluteUri??"",Margin=new Thickness(0,10,0,4),Padding=new Thickness(8)};
         panel.Children.Add(new TextBlock{Text="服务器 WSS 地址（例如 wss://relay.example.com）",Margin=new Thickness(0,8,0,0)});
         panel.Children.Add(endpoint);
@@ -419,7 +427,7 @@ public partial class MainWindow : Window
         if(sender is Button b)b.IsEnabled=false;
         try{
             if(removing){await service.DisableCustomRelayAsync();StatusText.Text="已停用自建中转，免费中转不受影响";}
-            else{await service.ActivateCustomRelayAsync(LinkService.ParseCustomRelay(endpoint.Text),secret,stopping.Token);StatusText.Text="自建服务器激活成功";}
+            else{await service.ActivateCustomRelayAsync(LinkService.ParseCustomRelay(endpoint.Text),secret,stopping.Token);StatusText.Text=service.OfflineEnabled?"自建服务器及云端离线暂存已激活":"自建服务器已激活；该服务器尚不支持云端暂存";}
         }catch(Exception){StatusText.Text="配置自建中转失败，请检查 WSS 地址、证书和激活码。";}
         finally{if(sender is Button button)button.IsEnabled=true;UpdateRemoteHint();}
     }
@@ -562,6 +570,113 @@ public partial class MainWindow : Window
         if(MessageBox.Show(this,$"将这 {files.Length} 个文件发送给 {ChatTitle.Text}？","来自 Windows 文件分享",MessageBoxButton.YesNo,MessageBoxImage.Question)!=MessageBoxResult.Yes)return;
         await SendDroppedFiles(files);
     }
+    private async void OnChatPreviewKeyDown(object sender, KeyEventArgs args)
+    {
+        if(args.Key!=Key.V || Keyboard.Modifiers!=ModifierKeys.Control)return;
+        try
+        {
+            var clipboard=Clipboard.GetDataObject();
+            if(!ClipboardAttachmentService.HasAttachments(clipboard))return; // Leave ordinary text paste untouched.
+            args.Handled=true;
+            await PasteAttachmentsAsync(clipboard!);
+        }
+        catch(Exception error){StatusText.Text="无法粘贴附件："+error.GetBaseException().Message;}
+    }
+    private async void OnMessagePasting(object sender, DataObjectPastingEventArgs args)
+    {
+        if(!ClipboardAttachmentService.HasAttachments(args.SourceDataObject))return;
+        args.CancelCommand();
+        try{await PasteAttachmentsAsync(args.SourceDataObject);}
+        catch(Exception error){StatusText.Text="无法粘贴附件："+error.GetBaseException().Message;}
+    }
+    private async Task PasteAttachmentsAsync(IDataObject clipboard, Func<Window, string, ClipboardAttachmentService, bool>? confirm=null)
+    {
+        if(pastingAttachments||closing)return;
+        var selected=phoneId;
+        var ownerService=service;
+        var target=CurrentStore;
+        var targetName=ChatTitle.Text;
+        if(!ready||ownerService is null||selected is null||target is null){StatusText.Text="请先选择接收附件的手机或群聊";return;}
+        pastingAttachments=true;
+        try
+        {
+            using var batch=ClipboardAttachmentService.Capture(clipboard);
+            if(batch is null)return;
+            if(batch.Entries.Count==0){StatusText.Text="剪贴板中没有可发送的文件（不支持文件夹或超限文件）";return;}
+            bool accepted=confirm?.Invoke(this,targetName,batch)??(new PasteConfirmationWindow(this,targetName,batch).ShowDialog()==true);
+            if(!accepted)return;
+            // Confirmation and sending are both bound to the original recipient.
+            // A nested modal event must not cause a file to be sent to a different chat.
+            var stillExists=selected.StartsWith("group:")?ownerService.Groups.Find(selected[6..])?.Store:ownerService.Phones.Find(selected);
+            if(closing||!ReferenceEquals(service,ownerService)||!ReferenceEquals(stillExists,target))
+            {StatusText.Text="原接收会话已不存在，附件未发送";return;}
+            int done=0,failed=0;
+            foreach(var entry in batch.Entries)
+            {
+                if(stopping.IsCancellationRequested)break;
+                try { await AddFile(entry.Path,entry.Name,target);done++; }
+                catch(Exception) when(!stopping.IsCancellationRequested){failed++;}
+            }
+            if(!closing)StatusText.Text=$"粘贴发送：{done} 个文件已准备，{failed} 个失败";
+        }
+        finally{pastingAttachments=false;}
+    }
+    private async Task VerifyAttachmentUiAsync(string directory, LinkService fixture, TransferStore target)
+    {
+        // Actual WPF entry test uses an isolated IDataObject rather than replacing
+        // the logged-in Windows user's clipboard.
+        var file=Path.Combine(directory,"粘贴测试.txt");
+        File.WriteAllText(file,"clipboard content");
+        var data=new DataObject(DataFormats.FileDrop,new[]{file});
+        var plain=new DataObject(DataFormats.UnicodeText,"普通文本");
+        if(ClipboardAttachmentService.HasAttachments(plain)||ClipboardAttachmentService.Capture(plain) is not null)
+            throw new InvalidOperationException("Normal text paste was captured");
+        var before=target.List().Length;
+        bool ConfirmWithRealDialog(Window owner,string recipient,ClipboardAttachmentService batch,bool send)
+        {
+            if(batch.Entries.Count!=1 || batch.Entries[0].Size!=new FileInfo(file).Length || !recipient.Contains("启动测试群"))
+                throw new InvalidOperationException("Paste confirmation contents incorrect");
+            var dialog=new PasteConfirmationWindow(owner,recipient,batch);
+            dialog.Loaded+=(_,_)=>dialog.Dispatcher.BeginInvoke(new Action(()=>
+                ((Button)dialog.FindName(send?"ConfirmButton":"CancelButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent))));
+            return dialog.ShowDialog()==true;
+        }
+        await PasteAttachmentsAsync(data,(owner,recipient,batch)=>ConfirmWithRealDialog(owner,recipient,batch,false));
+        if(target.List().Length!=before)throw new InvalidOperationException("Cancelled paste sent a file");
+        var other=fixture.Phones.List().First();
+        var otherBefore=other.Store.List().Length;
+        await PasteAttachmentsAsync(data,(owner,recipient,batch)=>{
+            var accepted=ConfirmWithRealDialog(owner,recipient,batch,true);
+            Phones.SelectedItem=Phones.Items.Cast<ChatEntry>().Single(x=>x.Id==other.Id);
+            return accepted;
+        });
+        if(target.List().Length!=before+1 || other.Store.List().Length!=otherBefore ||
+            !target.List().Any(x=>x.Name==Path.GetFileName(file)&&File.ReadAllText(target.FilePath(x))=="clipboard content"))
+            throw new InvalidOperationException("Confirmed paste target or content incorrect");
+
+        var bitmap=BitmapSource.Create(2000,100,96,96,PixelFormats.Bgra32,null,new byte[2000*100*4],2000*4);
+        bitmap.Freeze();
+        var imageData=new DataObject(DataFormats.Bitmap,bitmap);
+        string temp;
+        TransferItem first,second;
+        using(var batch=ClipboardAttachmentService.Capture(imageData)??throw new InvalidOperationException("Bitmap clipboard not captured"))
+        {
+            var entry=batch.Entries.Single();temp=entry.Path;
+            using(var image=File.OpenRead(temp))
+                first=await target.AddFileAsync(entry.Name,image,"pc",image.Length,null,CancellationToken.None);
+            using(var image=File.OpenRead(temp))
+                second=await target.AddFileAsync("第二张.png",image,"pc",image.Length,null,CancellationToken.None);
+        }
+        if(File.Exists(temp))throw new InvalidOperationException("Clipboard temporary image leaked");
+        var viewer=new ImageViewerWindow(this,[new(target,first),new(target,second)],first.Id);
+        viewer.Show();
+        try
+        {
+            await Dispatcher.InvokeAsync(()=>viewer.UpdateLayout(),System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+            await viewer.VerifyViewerAsync();
+        }
+        finally{viewer.Close();}
+    }
     private void OnFileDragOver(object sender, DragEventArgs args)
     {
         if (!args.Data.GetDataPresent(DataFormats.FileDrop)) return;
@@ -593,7 +708,7 @@ public partial class MainWindow : Window
     private void DeleteRecord(object sender, RoutedEventArgs args)
     {
         if (service is null || sender is not FrameworkElement { DataContext: Row row } || row.IsPending) return;
-        if (MessageBox.Show(this,"手机和当前电脑的这条聊天记录将同步删除，原文件和另存文件保留。","删除记录",MessageBoxButton.YesNo,MessageBoxImage.Question)!=MessageBoxResult.Yes) return;
+        if (MessageBox.Show(this,"手机和当前电脑的这条聊天记录将同步删除，原文件和另存文件保留。"+(service.OfflineEnabled?" 已上传云端的待接收记录不能撤回。":""),"删除记录",MessageBoxButton.YesNo,MessageBoxImage.Question)!=MessageBoxResult.Yes) return;
         try { row.Store.DeleteRecord(row.Item.Id); favorites.Remove(row.Item.Id); PersistFavorites(); RefreshHistory(); }
         catch(Exception e) { StatusText.Text=e.GetBaseException().Message; }
     }
@@ -601,7 +716,7 @@ public partial class MainWindow : Window
     {
         if (service is null||CurrentStore is null) return;
         var store=RequireStore();
-        if (MessageBox.Show(this,"确定清空当前会话的全部记录？手机同步更新，原文件和另存文件保留。","清空记录",MessageBoxButton.YesNo,MessageBoxImage.Warning)!=MessageBoxResult.Yes) return;
+        if (MessageBox.Show(this,"确定清空当前会话的全部记录？手机同步更新，原文件和另存文件保留。"+(service.OfflineEnabled?" 已上传云端的待接收记录不能撤回。":""),"清空记录",MessageBoxButton.YesNo,MessageBoxImage.Warning)!=MessageBoxResult.Yes) return;
         try { var ids=store.List().Select(x=>x.Id).ToArray();var count=store.ClearRecords();foreach(var id in ids)favorites.Remove(id);PersistFavorites();RefreshHistory();StatusText.Text=$"已清空 {count} 条记录"; }
         catch(Exception e) { StatusText.Text=e.GetBaseException().Message; }
     }
@@ -684,7 +799,13 @@ public partial class MainWindow : Window
         if(service is null||sender is not FrameworkElement{DataContext:Row row}||!row.IsFile||row.IsPending)return;
         try{
             var item=row.Item;var path=row.Store.FilePath(item);var kind=TransferStore.MediaKind(item.Name);
-            if(kind is "image" or "video" or "audio"){await MediaPreviewService.ShowAsync(this,path,item);return;}
+            if(kind=="image"){
+                var images=row.Store.List().Where(x=>x.Kind=="file"&&TransferStore.MediaKind(x.Name)=="image")
+                    .OrderBy(x=>x.Time).ThenBy(x=>x.Id)
+                    .Select(x=>new ImageViewerWindow.Entry(row.Store,x)).ToArray();
+                new ImageViewerWindow(this,images,item.Id).ShowDialog();return;
+            }
+            if(kind is "video" or "audio"){await MediaPreviewService.ShowAsync(this,path,item);return;}
             if(kind=="location"&&item.Size<=4096){
                 using var doc=JsonDocument.Parse(File.ReadAllText(path));
                 var c=doc.RootElement.GetProperty("geometry").GetProperty("coordinates");

@@ -14,22 +14,25 @@ public sealed class PhoneDirectory
     private readonly string root;
     private readonly Dictionary<string, Entry> entries = new();
     private readonly Func<DateTimeOffset> clock;
+    private readonly string? pairingSecret;
     public event Action? Changed;
+    internal event Action? MailboxReady;
     private sealed class Entry(string id, string name, TransferStore store)
     {
         public string Id = id, Name = name;
         public string Category = "未分组";
         public TransferStore Store = store;
         public DateTimeOffset Seen;
+        public OfflinePeer? Mailbox;
         public int Active;
     }
     public sealed record Phone(string Id, string Name, bool Online, DateTimeOffset LastSeen, TransferStore Store, string Category="未分组")
     {
         public string Display => Name + (Online ? " · 在线" : " · 离线");
     }
-    public PhoneDirectory(string root, TransferStore legacy, Func<DateTimeOffset>? clock = null)
+    public PhoneDirectory(string root, TransferStore legacy, Func<DateTimeOffset>? clock = null, string? pairingSecret = null)
     {
-        this.root = root; this.clock=clock??(()=>DateTimeOffset.UtcNow);
+        this.root = root; this.clock=clock??(()=>DateTimeOffset.UtcNow);this.pairingSecret=pairingSecret;
         Directory.CreateDirectory(root);
         Add(LegacyId,"旧版共用记录",legacy);
         foreach (var dir in Directory.EnumerateDirectories(root).Take(128))
@@ -39,6 +42,13 @@ public sealed class PhoneDirectory
             var name=File.Exists(Path.Combine(dir,"name.txt"))?File.ReadAllText(Path.Combine(dir,"name.txt")):"手机 "+id[..6];
             var entry=Add(id,name,new TransferStore(Path.Combine(dir,"Transfers")));
             if(File.Exists(Path.Combine(dir,"category.txt")))entry.Category=File.ReadAllText(Path.Combine(dir,"category.txt"));
+            try{
+                var keyFile=Path.Combine(dir,"offline-peer.json");
+                if(File.Exists(keyFile)){
+                    var saved=System.Text.Json.JsonSerializer.Deserialize<OfflinePeer>(File.ReadAllText(keyFile),OfflineMailboxClient.Json);
+                    if(saved is {IsValid:true}&&saved.Id==id)entry.Mailbox=saved;
+                }
+            }catch(IOException){}catch(System.Text.Json.JsonException){}
         }
     }
     private Entry Add(string id,string name,TransferStore store)
@@ -54,6 +64,7 @@ public sealed class PhoneDirectory
             .Select(e=>new Phone(e.Id,e.Name,e.Active>0||clock()-e.Seen<=OfflineAfter,e.Seen,e.Store,e.Category))
             .OrderBy(e=>e.Id==LegacyId).ThenBy(e=>e.Name).ThenBy(e=>e.Id).ToArray();
     }
+    public OfflinePeer? Mailbox(string id){lock(gate)return entries.GetValueOrDefault(id)?.Mailbox;}
     public TransferStore? Find(string id){lock(gate)return entries.GetValueOrDefault(id)?.Store;}
     public string Name(string id){lock(gate)return entries.GetValueOrDefault(id)?.Name??"手机";}
     public void Categorize(string id,string category)
@@ -88,6 +99,7 @@ public sealed class PhoneDirectory
     public IDisposable Begin(string? credential,string? platform,bool health,out TransferStore store)
     {
         Entry entry;
+        bool mailboxReady=false;
         bool track=credential is not null || !health;
         lock(gate)
         {
@@ -103,10 +115,22 @@ public sealed class PhoneDirectory
                     File.WriteAllText(Path.Combine(dir,"name.txt"),name);
                     entry=Add(id,name,new TransferStore(Path.Combine(dir,"Transfers")));
                 }
+                if(entry.Mailbox is null && pairingSecret is not null)
+                {
+                    var derived=OfflinePeer.Derive(pairingSecret,credential);
+                    var keyFile=Path.Combine(root,id,"offline-peer.json");
+                    try{
+                        File.WriteAllText(keyFile+".tmp",System.Text.Json.JsonSerializer.Serialize(derived,OfflineMailboxClient.Json));
+                        File.Move(keyFile+".tmp",keyFile,true);
+                        entry.Mailbox=derived;mailboxReady=true;
+                    }catch(IOException){/* Direct transfer remains usable even if cloud config cannot be persisted. */}
+                    catch(UnauthorizedAccessException){}
+                }
             }
             store=entry.Store;
             if(track){entry.Seen=clock();entry.Active++;}
         }
+        if(mailboxReady)MailboxReady?.Invoke();
         return new Lease(()=>{if(track)lock(gate){entry.Active--;entry.Seen=clock();}});
     }
     private sealed class Lease(Action release):IDisposable

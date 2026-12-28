@@ -19,11 +19,12 @@ class SessionHistory {
     }catch(_){return [];}
   }
   Future<void> save(List<TransferItem> items) async {
-    try{
+    try{await saveVerified(items);}catch(_){}
+  }
+  Future<void> saveVerified(List<TransferItem> items) async {
       final file=await _file();await file.parent.create(recursive:true);
       final temp=File('${file.path}.tmp');
       await temp.writeAsString(jsonEncode(items.take(100).map((x)=>x.toJson()).toList()),flush:true);
       await temp.rename(file.path);
-    } catch(_){}
   }
 }

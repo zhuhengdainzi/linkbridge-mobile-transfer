@@ -25,6 +25,8 @@ class LinkService {
   RecordEvents? _events;
   bool _supportsEvents = false;
   bool _supportsGroups = false;
+  bool _supportsClientItemId = false;
+  bool get supportsClientItemId=>_supportsClientItemId;
   String? groupId;
   static String conversationKey(String pin,String? group)=>group==null?pin:sha256.convert(utf8.encode("$pin:$group")).toString();
   bool _closed = false;
@@ -88,6 +90,7 @@ class LinkService {
     final data = await _json(await _request('GET', '/api/health')) as Map<String, dynamic>;
     _supportsEvents = data['recordEvents'] == true;
     _supportsGroups = data['groupChats'] == true;
+    _supportsClientItemId = data['clientItemId'] == true;
     final addresses = data['addresses'];
     return (device: data['device'] as String, addresses: addresses is List ? addresses.whereType<String>().toList() : <String>[]);
   }
@@ -114,25 +117,27 @@ class LinkService {
     await _json(await _request('DELETE','/api/items'));
   }
 
-  Future<void> sendText(String text) async {
+  Future<void> sendText(String text,{String? itemId}) async {
     if (text.trim().isEmpty || text.length > 65536) {
       throw const FormatException('文字不能为空或超过 65536 字符');
     }
     final bytes = utf8.encode(text);
     final request = await _request('POST', '/api/text');
+    if(itemId!=null&&_supportsClientItemId&&groupId==null)request.headers.set('X-LinkBridge-ItemId',itemId);
     request.headers.contentType = ContentType.text;
     request.contentLength = bytes.length;
     request.add(bytes);
     await _json(request);
   }
 
-  Future<TransferItem> sendFile(File file, String name, Progress progress) async {
+  Future<TransferItem> sendFile(File file, String name, Progress progress,{String? itemId}) async {
     final length = await file.length();
     if (length > maxBytes) throw const FormatException('第一版文件上限 512 MB');
     final hash = await sha256.bind(file.openRead()).first;
     final request = await _request('POST', '/api/files', query: {'name': name});
     request.contentLength = length;
     request.headers.set('X-File-Sha256', hash.toString());
+    if(itemId!=null&&_supportsClientItemId&&groupId==null)request.headers.set('X-LinkBridge-ItemId',itemId);
     request.headers.contentType = ContentType.binary;
     int sent = 0;
     try {
@@ -174,14 +179,14 @@ class LinkService {
     return bytes;
   }
 
-  Future<void> _confirmReceived(TransferItem item) async {
-    if(item.direction!='pc')return;
+  Future<bool> confirmReceived(TransferItem item) async {
+    if(item.direction!='pc')return false;
     try {
       final req=await _request('POST','/api/items/${item.id}/received');
-      req.headers.set('X-File-Sha256',item.sha256);
+      if(item.kind=='file')req.headers.set('X-File-Sha256',item.sha256);
       req.contentLength=0;
-      await _json(req);
-    }catch(_){/* Old hosts and interrupted receipts do not invalidate verified files. */}
+      await _json(req);return true;
+    }catch(_){return false;/* Old hosts and interrupted receipts do not invalidate verified files. */}
   }
 
   Future<File> receiveFile(TransferItem item, Progress progress, {Directory? baseDirectory}) async {
@@ -189,7 +194,7 @@ class LinkService {
     final target = await store.target(item);
     final cached = await store.findVerified(item);
     if (cached != null) {
-      progress(item.size, item.size); await _confirmReceived(item); return cached;
+      progress(item.size, item.size); await confirmReceived(item); return cached;
     }
     await target.parent.create(recursive:true);
     final temp = File('${target.path}.part');
@@ -218,7 +223,7 @@ class LinkService {
         throw const FormatException('文件完整性校验失败');
       }
       if (await target.exists()) await target.delete();
-      final result=await temp.rename(target.path); await _confirmReceived(item); return result;
+      final result=await temp.rename(target.path); await confirmReceived(item); return result;
     } finally {
       if (await temp.exists()) await temp.delete();
     }

@@ -53,3 +53,12 @@ print('PASS: independent phone selector, nicknames and explicit group send entry
 assert all(any(b.get('Click')==handler for b in tree.findall('.//w:Button',ns)) for handler in ['CreateGroup','ManageGroup','CategorizePhone'])
 assert tree.findall('.//w:ListBox.GroupStyle',ns)
 print('PASS: grouped avatar contact list and persistent group management controls.')
+
+assert any(b.get("PreviewKeyDown")=="OnChatPreviewKeyDown" for b in tree.findall(".//w:Border",ns))
+paste=ET.parse(root/"desktop/LinkBridge.Windows/PasteConfirmationWindow.xaml")
+assert any(b.get("Click")=="Confirm" for b in paste.findall(".//w:Button",ns))
+assert any(b.get("IsCancel")=="True" for b in paste.findall(".//w:Button",ns))
+viewer=ET.parse(root/"desktop/LinkBridge.Windows/ImageViewerWindow.xaml")
+assert viewer.findall(".//w:ScrollViewer[@PreviewMouseWheel='OnWheel']",ns)
+assert all(any(b.get("Click")==handler for b in viewer.findall(".//w:Button",ns)) for handler in ["PreviousClick","NextClick","FitClick","ActualClick","ZoomIn","ZoomOut","SaveOriginal","OpenOriginal","CloseClick"])
+print("PASS: chat file paste confirmation and dedicated original-image viewer controls.")
