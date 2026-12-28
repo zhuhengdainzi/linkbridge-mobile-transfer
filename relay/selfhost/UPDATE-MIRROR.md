@@ -24,3 +24,91 @@ The existing Nginx route under `/linkbridge/` must continue stripping that prefi
 Only exact matching versioned filenames with a published version-directory marker are available; no symlinks, path traversal, directory listings, internal markers, staging files or unversioned aliases. Assets stream with Content-Length and single byte-range support for resumable downloads. The manifest is not cached; immutable versioned assets receive cache headers. Public links in the mirrored manifest use `https://hengnuoan.cn/linkbridge/updates/<tag>/<name>`. Client-side package SHA-256/size validation remains mandatory. The mirror feed itself is authenticated by normal HTTPS to the user's selected mirror, not by a separate code-signing infrastructure.
 
 Tests: `npm ci && npm test` runs the v1 relay, encrypted offline API and mirror HTTP tests plus fixture-based Python sync tests; no test contacts or changes the production mirror.
+
+## GitHub Actions directly pushes releases (preferred when pull is slow)
+
+The independent workflow **Push verified LinkBridge release to domestic mirror**
+downloads the three already-public versioned assets on the GitHub runner,
+verifies their exact byte lengths and SHA-256, then sends authenticated 4 MiB
+HTTPS chunks to the existing `https://hengnuoan.cn/linkbridge/push/` route.
+No SSH port, additional listening port, reverse-proxy route or unauthenticated public
+upload endpoint is required. Existing Nginx's LinkBridge request-body cap must
+allow a 4 MiB body; the existing scoped 10 MiB cap is sufficient.
+
+The push path is disabled (HTTP 404) unless both existing
+`LINKBRIDGE_UPDATE_MIRROR` and a separate 64-character random lowercase
+hexadecimal `LINKBRIDGE_UPDATE_PUSH_TOKEN` are configured. Authentication uses
+an Authorization Bearer header over standard HTTPS. The enrollment code,
+device pairing credentials and offline mailbox secrets are never used.
+The token is a deployment credential: keep it in a root-readable service
+environment file and the matching GitHub repository Secret named
+`LINKBRIDGE_UPDATE_PUSH_TOKEN`. Do not place it in a workflow input, source
+code, URL, chat, terminal history or logs. Anyone who obtains the secret can
+submit a mirror release, so rotate it promptly if exposed (separate from
+relay enrollment). The server trusts the CI publisher and verifies each
+declared digest; this is not a separately signed release manifest.
+
+Minimal deployment (after authorized change review):
+
+1. Install `update-push.mjs`, `receive-update-push.py` and the updated
+   `server.mjs` alongside the existing `sync-updates.py`. Use the existing
+   unprivileged service account, mirror path and Python 3.8+. Add the secret
+   to the relay service environment and restart only that relay process;
+   confirm the relay health endpoint and private push authentication.
+   Do not stop a presently active pull job just to install these files.
+2. Store the same private value as the GitHub repository Actions Secret above.
+   No GitHub write token or Tencent Cloud API key is required by this workflow.
+3. Use the independent workflow's **Run workflow** button on main. Set
+   `tag=v0.5.0-preview` (or the currently published tag) and
+   `stage_only=true` to verify all three packages in staging without
+   modifying public `update.json`. The workflow reports a nonsecret upload ID.
+4. When the existing pull job finishes (or the operator explicitly chooses to
+   stop it after the verified push stage is available), dispatch the same tag
+   with `stage_only=false`. It resumes from the prepared stage without
+   retransmitting. Existing pull and push share the same `.sync.lock`.
+   Assembly and all three SHA-256 checks happen **before** the push attempts
+   that lock. A busy lock returns an explicit verified/busy response, keeping
+   the stage intact; the workflow retries boundedly for ten minutes, then exits
+   with a clear retryable failure. It never kills the pull job.
+5. Confirm the public update manifest's version and exact expected hashes and
+   sizes; the prior release stays available according to the existing retention
+   rule. Keep pull synchronization as a less-frequent fallback (for example,
+   once daily and outside expected publishing windows) if desired.
+
+For subsequent successful complete release jobs, call this reusable workflow
+after the verified public `update.json` is committed to main:
+
+    push-domestic-mirror:
+      needs: [prepare-release, publish-update-manifest]
+      if: needs.publish-update-manifest.result == 'success'
+      uses: ./.github/workflows/push-update-mirror.yml
+      with:
+        tag: ${{ needs.prepare-release.outputs.tag }}
+        stage_only: false
+      secrets:
+        LINKBRIDGE_UPDATE_PUSH_TOKEN: ${{ secrets.LINKBRIDGE_UPDATE_PUSH_TOKEN }}
+
+The publisher must ensure this job is gated by actual complete successful
+release publication. GitHub-token-created release events alone do not
+reliably trigger a second workflow. This workflow also supports direct manual
+dispatch; it only checks out the trusted repository main branch and the
+optional expected tag must match the currently verified public manifest.
+
+Private staging lives under `<mirror>/.push-staging/<manifest-sha256>/`.
+The room registry, offline mailbox, application website and public installer
+versions are separate. A deterministic release ID permits interrupted transfers
+to resume, with per-chunk checksums and whole-package validation. Corrupt
+chunks are repaired and verified again, not silently accepted. Only two staged
+releases can be reserved and each is capped by the complete release limits.
+Unverified stages expire after one day and verified unpromoted stages after
+seven days, with cleanup on the next staging admission. If a prior process
+is killed forcibly, unknown or unrelated directories are never removed by the
+receiver. Successfully committed staging is removed only after atomic
+publication, and the existing verified-version retention policy applies.
+The public mirror handler does not expose staging, upload secrets or metadata.
+
+`npm test` also runs `push-updates-test.py`, which exercises the actual HTTP
+receiver and sender with a two-chunk fixture, checksum corruption recovery,
+server restart, authenticated/disabled routes, verified staging, lock
+contention, later promotion, and public package SHA-256 checks. It does not
+contact the production server or configure GitHub Secrets.

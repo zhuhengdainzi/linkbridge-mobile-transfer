@@ -5,6 +5,7 @@ import { timingSafeEqual } from 'node:crypto';
 import { WebSocket, WebSocketServer } from 'ws';
 import { OfflineMailbox } from './offline-mailbox.mjs';
 import { createUpdateMirror } from './update-mirror.mjs';
+import { createUpdatePush } from './update-push.mjs';
 
 const code=process.env.LINKBRIDGE_ENROLLMENT;
 if(!code||code.length<32||code.length>128)throw Error('Set a private LINKBRIDGE_ENROLLMENT (32-128 characters)');
@@ -30,6 +31,7 @@ function authorized(req){
 function respond(res,status,body){res.writeHead(status,{'Content-Type':'text/plain','Cache-Control':'no-store'});res.end(body);}
 const mailbox=new OfflineMailbox(process.env.LINKBRIDGE_OFFLINE_STATE||state+'.offline', {isEnrolled:room=>rooms.has(room),authorizeEnrollment:authorized});
 const updateMirror=createUpdateMirror(process.env.LINKBRIDGE_UPDATE_MIRROR);
+const updatePush=createUpdatePush(process.env.LINKBRIDGE_UPDATE_MIRROR,process.env.LINKBRIDGE_UPDATE_PUSH_TOKEN);
 const wss=new WebSocketServer({noServer:true,maxPayload:maxFrame,perMessageDeflate:false});
 const live=new Map();
 function disconnect(ws){
@@ -46,6 +48,7 @@ const server=http.createServer((req,res)=>{
  const route=req.url;
  if(route?.startsWith('/v2/offline/')){void mailbox.handle(req,res);return;}
  if(route?.startsWith('/updates/')){void updateMirror(req,res);return;}
+ if(route?.startsWith('/push/')){void updatePush(req,res);return;}
  if(req.method==='GET'&&route==='/healthz'){respond(res,200,'LinkBridge relay v1');return;}
  if(req.method==='GET'&&route==='/v1/activated'){
   if(!authorized(req)){respond(res,401,'Unauthorized');return;}
