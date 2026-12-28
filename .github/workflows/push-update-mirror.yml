@@ -1,0 +1,54 @@
+name: Push verified LinkBridge release to domestic mirror
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Expected latest verified public tag (blank uses current update.json)
+        type: string
+        required: false
+        default: ''
+      stage_only:
+        description: Verify private staging without changing public update.json
+        type: boolean
+        required: false
+        default: false
+  workflow_call:
+    inputs:
+      tag:
+        description: Expected verified release tag from successful publish job
+        required: true
+        type: string
+      stage_only:
+        type: boolean
+        required: false
+        default: false
+    secrets:
+      LINKBRIDGE_UPDATE_PUSH_TOKEN:
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: linkbridge-domestic-mirror-push
+  cancel-in-progress: false
+jobs:
+  push:
+    if: github.repository == 'zhuhengdainzi/linkbridge-mobile-transfer' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+      - name: Verify and push three public release packages
+        env:
+          LINKBRIDGE_UPDATE_PUSH_TOKEN: ${{ secrets.LINKBRIDGE_UPDATE_PUSH_TOKEN }}
+          EXPECTED_TAG: ${{ inputs.tag }}
+          STAGE_ONLY: ${{ inputs.stage_only }}
+        run: |
+          set -eu
+          args=(--manifest update.json --tag "$EXPECTED_TAG")
+          if [[ "$STAGE_ONLY" == "true" ]]; then
+            args+=(--stage-only)
+          fi
+          python3 relay/selfhost/push-updates.py "${args[@]}"

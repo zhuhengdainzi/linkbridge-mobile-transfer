@@ -20,27 +20,18 @@ jobs:
       source_sha: ${{ steps.source.outputs.sha }}
       version: ${{ steps.source.outputs.version }}
       tag: ${{ steps.source.outputs.tag }}
+      release_id: ${{ steps.release.outputs.release_id }}
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v6
         with:
           ref: main
-      - name: Import verified 0.5.0 offline mailbox and UI changes once
+      - name: Validate source version
         id: source
         run: |
-          if grep -q "^version: 0.4.5+20$" mobile/pubspec.yaml; then
-            echo "7177c24e4e3937d36ba56dde939d5e243744a87a1f02f2f2eb6791ac9616d901  .github/workflows/linkbridge-v050-offline-and-mirror.patch" | sha256sum -c -
-            git apply --check .github/workflows/linkbridge-v050-offline-and-mirror.patch
-            git apply .github/workflows/linkbridge-v050-offline-and-mirror.patch
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add desktop mobile relay tests README.md
-            git commit -m "Add private offline mailboxes, chat UX and domestic update mirror"
-            git push origin HEAD:main
-          fi
           version=$(sed -nE 's/^version: ([0-9]+\.[0-9]+\.[0-9]+)\+[0-9]+$/\1/p' mobile/pubspec.yaml)
-          test "$version" = "0.5.0"
+          test -n "$version"
           grep -q "CurrentVersion = \"$version\"" desktop/LinkBridge.Core/UpdateService.cs
           grep -q "currentVersion = '$version'" mobile/lib/services/update_service.dart
           grep -q "<Version>$version</Version>" desktop/LinkBridge.Windows/LinkBridge.Windows.csproj
@@ -48,6 +39,7 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag=v$version-preview" >> "$GITHUB_OUTPUT"
       - name: Create preview release
+        id: release
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.source.outputs.version }}
@@ -59,6 +51,9 @@ jobs:
           else
             gh release create "$TAG" --target "${{ steps.source.outputs.sha }}" --draft --prerelease --title "LinkBridge $VERSION Preview" --notes 'Private encrypted offline mailbox with the self-hosted relay only; peer enrollment requires reactivation and an initial connection on upgraded devices. Group chats retain PC-online delivery. Mobile condensed progress and location cards; Windows clipboard file confirmation and enhanced image viewer. Verified domestic HTTPS update mirror with GitHub fallback. Real Windows EXE and Android/iOS build/tests gate the release. iOS IPA unsigned; physical device testing remains required.'
           fi
+          release_id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[] | select(.tag_name==\"$TAG\" and .draft) | .id")
+          [[ "$release_id" =~ ^[0-9]+$ ]]
+          echo "release_id=$release_id" >> "$GITHUB_OUTPUT"
   prepare-ios-deps:
     needs: prepare-release
     if: inputs.platform == 'all' || inputs.platform == 'ios' || inputs.platform == 'mobile'
@@ -375,41 +370,86 @@ jobs:
       - uses: actions/checkout@v6
         with:
           ref: main
+      - uses: actions/download-artifact@v6
+        with:
+          name: windows-exe
+          path: verified-builds
+      - uses: actions/download-artifact@v6
+        with:
+          name: android-apk
+          path: verified-builds
+      - uses: actions/download-artifact@v6
+        with:
+          name: ios-ipa
+          path: verified-builds
       - name: Publish only complete verified release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare-release.outputs.tag }}
+          RELEASE_ID: ${{ needs.prepare-release.outputs.release_id }}
         run: |
-          release_id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[] | select(.tag_name==\"$TAG\") | .id")
-          test -n "$release_id"
-          gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" > "$RUNNER_TEMP/release.json"
-          python3 - <<'PY'
-          import json, os, re
+          set -euo pipefail
+          [[ "$RELEASE_ID" =~ ^[0-9]+$ ]]
+          export RELEASE_JSON="$RUNNER_TEMP/release.json"
+          export RELEASE_ASSETS="$RUNNER_TEMP/release-assets.json"
+          cat > "$RUNNER_TEMP/check_release.py" <<'PY'
+          import hashlib, json, os, sys
           from pathlib import Path
           tag = os.environ['TAG']
-          data = json.loads((Path(os.environ['RUNNER_TEMP']) / 'release.json').read_text())
-          assert data['tag_name'] == tag and data['draft']
+          data = json.loads(Path(os.environ['RELEASE_JSON']).read_text())
+          assets = json.loads(Path(os.environ['RELEASE_ASSETS']).read_text())
+          assert data['tag_name'] == tag and str(data['id']) == os.environ['RELEASE_ID']
+          published = sys.argv[1] == 'published'
+          if published:
+              assert data['draft'] is False
           v = tag.removeprefix('v').removesuffix('-preview')
           pairs = {'LinkBridge-Windows-x64.exe':f'LinkBridge-Windows-x64-v{v}.exe','LinkBridge-Android-arm64.apk':f'LinkBridge-Android-arm64-v{v}.apk','LinkBridge-iOS-unsigned.ipa':f'LinkBridge-iOS-v{v}-unsigned.ipa'}
-          names = set(pairs) | set(pairs.values())
+          expected = {}
+          for alias, name in pairs.items():
+              with (Path('verified-builds') / name).open('rb') as f:
+                  digest = 'sha256:' + hashlib.file_digest(f, 'sha256').hexdigest()
+              size = (Path('verified-builds') / name).stat().st_size
+              assert size > 0
+              expected[alias] = expected[name] = (size, digest)
           prefix = 'https://github.com/' + os.environ['GITHUB_REPOSITORY'] + '/releases/download/' + tag + '/'
-          selected = []
-          for asset in data['assets']:
-              if asset['name'] in names and asset['state'] == 'uploaded' and asset['size'] > 0 and asset['browser_download_url'] == prefix + asset['name'] and re.fullmatch(r'sha256:[0-9a-fA-F]{64}', asset.get('digest') or ''):
-                  selected.append({k:asset[k] for k in ('name','browser_download_url','digest','size')})
-          if {x['name'] for x in selected} != names:
-              raise SystemExit('Release incomplete: do not publish draft or change update manifest.')
-          byname = {x['name']: x for x in selected}
-          for legacy,new in pairs.items():
-              assert (byname[legacy]['size'],byname[legacy]['digest']) == (byname[new]['size'],byname[new]['digest']), 'Legacy alias does not match versioned bytes'
-          p = Path('update.json')
-          def version(v): return tuple(map(int, v.removeprefix('v').split('-')[0].split('.')))
-          if p.exists() and version(json.loads(p.read_text())[0]['tag_name']) > version(tag):
-              raise SystemExit(0)
-          p.write_text(json.dumps([{'tag_name':tag,'draft':False,'assets':sorted(selected,key=lambda x:x['name'])}], indent=2) + '\n')
-          print('Validated complete public update manifest.')
+          selected = {}
+          for asset in assets:
+              name = asset['name']
+              if name not in expected:
+                  continue
+              assert name not in selected
+              size, digest = expected[name]
+              assert asset['state'] == 'uploaded' and asset['size'] == size, 'Incomplete or wrong-size release asset'
+              if asset.get('digest') is not None or published:
+                  assert asset.get('digest') == digest, 'Remote digest differs from verified CI artifact'
+              if published:
+                  assert asset['browser_download_url'] == prefix + name
+              selected[name] = {'name':name,'browser_download_url':prefix+name,'digest':digest,'size':size}
+          assert set(selected) == set(expected), 'Missing release assets'
+          if published:
+              p = Path('update.json')
+              def version(v): return tuple(map(int, v.removeprefix('v').split('-')[0].split('.')))
+              if p.exists() and version(json.loads(p.read_text())[0]['tag_name']) > version(tag):
+                  raise SystemExit('Refusing to downgrade update manifest')
+              p.write_text(json.dumps([{'tag_name':tag,'draft':False,'assets':sorted(selected.values(),key=lambda x:x['name'])}], indent=2) + '\n')
+          print('Validated release assets against three successfully built artifacts.')
           PY
-          gh release edit "$TAG" --draft=false
+          fetch_release() {
+            gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" > "$RELEASE_JSON" &&
+            gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?per_page=100" | jq 'add' > "$RELEASE_ASSETS"
+          }
+          retry_check() {
+            for attempt in $(seq 1 12); do
+              if fetch_release && python3 "$RUNNER_TEMP/check_release.py" "$1"; then return 0; fi
+              sleep 10
+            done
+            return 1
+          }
+          retry_check draft
+          if jq -e '.draft == true' "$RELEASE_JSON" >/dev/null; then
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" -F draft=false --silent
+          fi
+          retry_check published
           if [ -f update.json ]; then
             git add update.json
             if ! git diff --cached --quiet; then
@@ -419,3 +459,12 @@ jobs:
               git push origin HEAD:main
             fi
           fi
+  push-domestic-mirror:
+    needs: [prepare-release, publish-update-manifest]
+    if: needs.publish-update-manifest.result == 'success'
+    uses: ./.github/workflows/push-update-mirror.yml
+    with:
+      tag: ${{ needs.prepare-release.outputs.tag }}
+      stage_only: false
+    secrets:
+      LINKBRIDGE_UPDATE_PUSH_TOKEN: ${{ secrets.LINKBRIDGE_UPDATE_PUSH_TOKEN }}
