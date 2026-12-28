@@ -39,7 +39,8 @@ The push path is disabled (HTTP 404) unless both existing
 `LINKBRIDGE_UPDATE_MIRROR` and a separate 64-character random lowercase
 hexadecimal `LINKBRIDGE_UPDATE_PUSH_TOKEN` are configured. Authentication uses
 an Authorization Bearer header over standard HTTPS. The enrollment code,
-device pairing credentials and offline mailbox secrets are never used.
+device pairing credentials and offline mailbox secrets are never used; the
+receiver stays disabled if the push token equals the enrollment code.
 The token is a deployment credential: keep it in a root-readable service
 environment file and the matching GitHub repository Secret named
 `LINKBRIDGE_UPDATE_PUSH_TOKEN`. Do not place it in a workflow input, source

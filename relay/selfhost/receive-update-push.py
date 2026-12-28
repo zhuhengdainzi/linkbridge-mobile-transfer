@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import stat
 import sys
 import tempfile
@@ -141,6 +142,10 @@ def main():
     parser.add_argument('--id',required=True)
     parser.add_argument('--operation',required=True,choices=('inspect','verify','publish'))
     args=parser.parse_args()
+    def interrupt(signum,frame):raise mirror.MirrorError('Receiver interrupted')
+    # Let interrupted assembly remove its temporary directory in finally.
+    signal.signal(signal.SIGTERM,interrupt)
+    signal.signal(signal.SIGHUP,interrupt)
     try:
         root=Path(args.directory).absolute()
         folder,tag,assets=stage(root,args.id)
@@ -169,6 +174,8 @@ def main():
         return 73
     except mirror.MirrorError:
         return 65
+    except FileNotFoundError:
+        return 65 if args.operation=='verify' else 74
     except (OSError,ValueError):
         # Do not expose private paths or the public source's signed CDN URLs.
         return 74

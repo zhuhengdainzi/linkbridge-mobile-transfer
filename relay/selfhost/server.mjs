@@ -31,7 +31,8 @@ function authorized(req){
 function respond(res,status,body){res.writeHead(status,{'Content-Type':'text/plain','Cache-Control':'no-store'});res.end(body);}
 const mailbox=new OfflineMailbox(process.env.LINKBRIDGE_OFFLINE_STATE||state+'.offline', {isEnrolled:room=>rooms.has(room),authorizeEnrollment:authorized});
 const updateMirror=createUpdateMirror(process.env.LINKBRIDGE_UPDATE_MIRROR);
-const updatePush=createUpdatePush(process.env.LINKBRIDGE_UPDATE_MIRROR,process.env.LINKBRIDGE_UPDATE_PUSH_TOKEN);
+const pushToken=process.env.LINKBRIDGE_UPDATE_PUSH_TOKEN;
+const updatePush=createUpdatePush(process.env.LINKBRIDGE_UPDATE_MIRROR,pushToken===code?undefined:pushToken);
 const wss=new WebSocketServer({noServer:true,maxPayload:maxFrame,perMessageDeflate:false});
 const live=new Map();
 function disconnect(ws){
