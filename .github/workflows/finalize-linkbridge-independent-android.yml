@@ -128,7 +128,14 @@ jobs:
               assert len(set(names)) == len(names)
               assert "lib/arm64-v8a/libapp.so" in names
               assert "lib/arm64-v8a/libflutter.so" in names
-              assert all(n.startswith("lib/arm64-v8a/") for n in names if n.startswith("lib/") and n.endswith(".so"))
+              # Flutter AOT and engine are arm64-only. Some third-party plugin
+              # libraries bundle auxiliary ABIs even in the arm64 build.
+              runtime = {n for n in names if n.startswith("lib/") and n.rsplit("/",1)[-1] in {"libapp.so","libflutter.so"}}
+              assert runtime == {"lib/arm64-v8a/libapp.so", "lib/arm64-v8a/libflutter.so"}
+              auxiliary = {n for n in names if n.startswith("lib/") and n.endswith(".so")} - runtime
+              plugin_libs = {"libbarhopper_v3.so", "libdartjni.so", "libimage_processing_util_jni.so", "libsurface_util_jni.so"}
+              expected_aux = {f"lib/{abi}/{lib}" for abi in ("arm64-v8a","armeabi-v7a","x86_64") for lib in plugin_libs}
+              assert auxiliary == expected_aux, "Unexpected auxiliary ABI content"
           provenance = {
               "version": "0.5.1+22",
               "android": {
@@ -141,7 +148,7 @@ jobs:
                   "apk_bytes": 36264772,
                   "cert_sha256": os.environ["LINKBRIDGE_ANDROID_CERT_SHA256"],
                   "package": "com.linkbridge.linkbridge",
-                  "abi": "arm64-v8a", "debuggable": False
+                  "abi": "arm64-v8a", "auxiliary_plugin_abis": ["arm64-v8a", "armeabi-v7a", "x86_64"], "debuggable": False
               },
               "windows_ios_origin": "GitHub Actions successful run 52755191766, attempt 2"
           }
