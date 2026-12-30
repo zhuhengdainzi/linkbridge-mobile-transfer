@@ -30,6 +30,8 @@ jobs:
           python3 -B mobile/test/android_release_signing_test.py
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add desktop mobile tests README.md .github/workflows/build.yml
+          # GITHUB_TOKEN cannot change workflow files. The repository owner uploads reviewed build.yml separately.
+          git restore --source=HEAD --worktree .github/workflows/build.yml
+          git add desktop mobile tests README.md
           git commit -m 'Release LinkBridge 0.5.1: fix connection stability and chat/media UX' -m 'Fix Flutter relay settings controller lifecycle and show connection detection/confirmation. Keep a connection after the first transient failure; disconnect after two consecutive failures, preserve authentication and TLS checks. Add mobile/Windows five-second non-modal connection notices, separate offline mailbox availability from device presence, auto-scroll message lists, mobile video landscape and Windows fullscreen, and safe archival of offline conversations without deleting keys, history or files. Use stable owner Android signing environment and non-debuggable Release APK verification. Add regression tests and bump all client versions coherently.'
           git push origin HEAD:main
