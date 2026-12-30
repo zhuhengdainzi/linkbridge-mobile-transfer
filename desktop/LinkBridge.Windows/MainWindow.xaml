@@ -31,7 +31,7 @@
           </Grid></DataTemplate></ListBox.ItemTemplate>
         </ListBox>
         <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto" MaxHeight="300"><StackPanel>
-          <WrapPanel Margin="0,8,0,6"><Button Click="RenamePhone" Content="备注" Padding="9,5" Margin="2"/><Button Click="CategorizePhone" Content="分组" Padding="9,5" Margin="2"/><Button Click="ManageGroup" Content="群管理" Padding="9,5" Margin="2"/><Button Click="SendGroup" Content="群发" Padding="9,5" Margin="2"/></WrapPanel>
+          <WrapPanel Margin="0,8,0,6"><Button Click="RenamePhone" Content="备注" Padding="9,5" Margin="2"/><Button Click="CategorizePhone" Content="分组" Padding="9,5" Margin="2"/><Button Click="ManageGroup" Content="群管理" Padding="9,5" Margin="2"/><Button Click="SendGroup" Content="群发" Padding="9,5" Margin="2"/><Button x:Name="ArchivedChatButton" Click="RestoreArchivedChats" Content="已归档 (0)" Padding="9,5" Margin="2" ToolTip="恢复移出列表的设备，历史记录仍保留"/></WrapPanel>
           <Expander Header="扫码添加手机 / 网络设置" IsExpanded="True" x:Name="PairingSection" FontWeight="SemiBold"><StackPanel Margin="0,9,0,0">
           <TextBlock Text="扫码添加手机" FontSize="16" FontWeight="Bold"/>
           <TextBlock Text="打开手机客户端，扫一扫即可配对" Foreground="#64748B" Margin="0,6,0,12"/>
@@ -51,7 +51,7 @@
       <Border Grid.Column="2" Background="White" CornerRadius="15" Padding="20" PreviewKeyDown="OnChatPreviewKeyDown">
         <Grid>
           <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-          <DockPanel Margin="0,0,0,12"><Button DockPanel.Dock="Right" Content="右键分享" Click="EnableExplorerShare" ToolTip="启用资源管理器发送到 LinkBridge" Padding="12,7" Margin="6,0" VerticalAlignment="Center"/><Button DockPanel.Dock="Right" Content="清空记录" Click="ClearRecords" Padding="12,7" VerticalAlignment="Center"/><StackPanel><TextBlock x:Name="ChatTitle" Text="请选择手机会话" FontSize="20" FontWeight="Bold"/><TextBlock Text="拖入文件或 Ctrl+V 粘贴文件/图片 · 选中文字 Ctrl+C" Foreground="#64748B" Margin="0,5,0,0"/></StackPanel></DockPanel>
+          <DockPanel Margin="0,0,0,12"><Button DockPanel.Dock="Right" Content="右键分享" Click="EnableExplorerShare" ToolTip="启用资源管理器发送到 LinkBridge" Padding="12,7" Margin="6,0" VerticalAlignment="Center"/><Button DockPanel.Dock="Right" Content="清空记录" Click="ClearRecords" Padding="12,7" VerticalAlignment="Center"/><StackPanel><TextBlock x:Name="ChatTitle" Text="请选择手机会话" FontSize="20" FontWeight="Bold"/><TextBlock x:Name="ChatConnectionStatus" Text="请选择会话查看连接状态" FontSize="13" FontWeight="SemiBold" Foreground="#687B8A" Margin="0,4,0,0"/><TextBlock Text="拖入文件或 Ctrl+V 粘贴文件/图片 · 选中文字 Ctrl+C" Foreground="#64748B" Margin="0,5,0,0"/></StackPanel></DockPanel>
           <ListView x:Name="History" Grid.Row="1" Background="#ECECEC" BorderThickness="0"
                     ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                     ScrollViewer.VerticalScrollBarVisibility="Auto"
@@ -173,5 +173,9 @@
       </Border>
     </Grid>
     <Border Grid.Row="2" Background="#E2ECF7" CornerRadius="10" Padding="12,9" Margin="0,14,0,0"><TextBlock x:Name="StatusText" Text="正在自检安全传输服务…" Foreground="#305478"/></Border>
+    <Border x:Name="ConnectionToast" Grid.RowSpan="3" Panel.ZIndex="100" HorizontalAlignment="Center" VerticalAlignment="Center"
+            Background="#EE253645" CornerRadius="12" Padding="24,15" Visibility="Collapsed" IsHitTestVisible="False" Focusable="False">
+      <TextBlock x:Name="ConnectionToastText" Foreground="White" FontSize="17" FontWeight="SemiBold" MaxWidth="390" TextAlignment="Center"/>
+    </Border>
   </Grid>
 </Window>

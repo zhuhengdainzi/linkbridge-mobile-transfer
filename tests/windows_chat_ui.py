@@ -62,3 +62,22 @@ viewer=ET.parse(root/"desktop/LinkBridge.Windows/ImageViewerWindow.xaml")
 assert viewer.findall(".//w:ScrollViewer[@PreviewMouseWheel='OnWheel']",ns)
 assert all(any(b.get("Click")==handler for b in viewer.findall(".//w:Button",ns)) for handler in ["PreviousClick","NextClick","FitClick","ActualClick","ZoomIn","ZoomOut","SaveOriginal","OpenOriginal","CloseClick"])
 print("PASS: chat file paste confirmation and dedicated original-image viewer controls.")
+
+assert any(b.get("Click")=="RestoreArchivedChats" for b in tree.findall(".//w:Button",ns))
+cs=(root/"desktop/LinkBridge.Windows/MainWindow.xaml.cs").read_text()
+assert 'Add("移出会话列表（归档）",ArchivePhone)' in cs
+assert 'MessageBoxResult.No)!=MessageBoxResult.Yes' in cs and 'service.Phones.Archive(phone.Id)' in cs
+assert 'phones.Where(p=>!p.Archived)' in cs
+assert 'if (known.Add(next.Item.Id)) {rows.Insert(i, MakeRow(store,next.Item,next.Progress,next.Pending));follow=true;}' in cs
+assert 'ReferenceEquals(CurrentStore,store)' in cs and 'ScrollToEnd()' in cs
+media=(root/"desktop/LinkBridge.Windows/MediaPreviewService.cs").read_text()
+assert 'Key.F11' in media and 'Key.Escape' in media and 'ToggleFullscreen' in media
+print("PASS: offline archive and restore controls, new-row-only scroll, fullscreen preview structural checks.")
+
+toast=next(b for b in tree.findall(".//w:Border",ns) if b.get(x+"Name")=="ConnectionToast")
+assert toast.get("HorizontalAlignment")=="Center" and toast.get("VerticalAlignment")=="Center"
+assert toast.get("IsHitTestVisible")=="False" and toast.get("Focusable")=="False" and toast.get("Visibility")=="Collapsed"
+assert any(b.get(x+"Name")=="ChatConnectionStatus" for b in tree.findall(".//w:TextBlock",ns))
+assert "new(){Interval=ConnectionNoticeTracker.DisplayDuration}" in cs and "connectionToastTimer.Tick+=(_,_)=>HideConnectionToast()" in cs
+assert "presenceNotices.Observe" in cs and "OfflineAvailabilityFor(entry.Id)" in cs
+print("PASS: persistent checked connection state and centered, non-interactive five-second notice.")

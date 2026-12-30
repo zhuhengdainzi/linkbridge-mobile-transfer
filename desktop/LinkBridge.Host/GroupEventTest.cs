@@ -72,7 +72,14 @@ internal static class GroupEventTest
                 Check(await Next(ea)=="changed"&&await Next(eb)=="changed","revocation notified");
                 using(var res=await gb.GetAsync("api/files/"+item.Id))Check(res.StatusCode==HttpStatusCode.Forbidden,"revoked member denied");
                 Check((await gb.GetAsync("api/items")).StatusCode==HttpStatusCode.Forbidden,"revoked history denied");
-                ea.Abort();eb.Abort();ec.Abort();
+                Check(host.Phones.List().Single(p=>p.Id==ids[0]).Presence==PhonePresence.Online,"real socket marks phone online");
+                ea.Abort();
+                for(int i=0;i<40&&host.Phones.List().Single(p=>p.Id==ids[0]).Presence!=PhonePresence.Checking;i++)await Task.Delay(100);
+                Check(host.Phones.List().Single(p=>p.Id==ids[0]) is {Presence:PhonePresence.Checking,Online:true},"real closed event channel quickly enters checking");
+                Check(host.Phones.List().Single(p=>p.Id==ids[1]).Presence==PhonePresence.Online,"unrelated live socket unaffected");
+                await a.GetStringAsync("api/health");
+                Check(host.Phones.List().Single(p=>p.Id==ids[0]).Presence==PhonePresence.Online,"real authenticated health request immediately recovers");
+                eb.Abort();ec.Abort();
             }
             await using(var restarted=new LinkService(root,17445)){
                 Check(restarted.Groups.Find(groupId)?.Members.SequenceEqual([ids[0]])==true,"members persist");

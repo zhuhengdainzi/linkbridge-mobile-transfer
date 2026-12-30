@@ -147,6 +147,8 @@ internal static class OfflineMailboxTest
             await UploadFromPhone(phone,codec,peer,mailbox,new TransferItem(stableFile,"file","phone","","stable.bin",payload.Length,digest,DateTimeOffset.UtcNow),payload);
             service=new LinkService(temp,Port());await service.StartAsync(ct.Token);
             store=service.Phones.Find(peer.Id)!;
+            service.Phones.Archive(peer.Id);
+            Check(service.Phones.Archived().Any(p=>p.Id==peer.Id)&&service.Phones.Mailbox(peer.Id)==peer,"Archived peer keys preserved");
             pump=new OfflineMailboxService(service.Phones,Client(origin,room,host),since,Path.Combine(temp,"test-receipts"));
             await WaitFor(async()=> (await Manifest(phone,HttpMethod.Get,mailbox+"/p2h/"+cloudText.Id)).Acked&&
                 (await Manifest(phone,HttpMethod.Get,mailbox+"/p2h/"+cloudFile.Id)).Acked&&
@@ -154,6 +156,10 @@ internal static class OfflineMailboxTest
                 "Reverse import/receipt not completed");
             Check(store.List().Count(x=>x.Id==stableText)==1&&store.List().Count(x=>x.Id==stableFile)==1&&store.Find(cloudText.Id)?.Text==cloudText.Text&&
                 File.ReadAllBytes(store.FilePath(store.Find(cloudFile.Id)!)).SequenceEqual(payload),"Reverse durable import or dedup failed");
+            Check(service.Phones.Visible().Any(p=>p.Id==peer.Id),"Durable incoming mailbox record restores archived peer automatically");
+            Check(service.Phones.List().Single(p=>p.Id==peer.Id).Presence==PhonePresence.Offline,"cloud availability must not imply device online");
+            Check(pump.AvailabilityFor(peer.Id)==CloudMailboxAvailability.Available&&pump.AvailabilityFor(new string('a',64))==CloudMailboxAvailability.Checking,
+                "real successful peer mailbox contact is per-peer, does not imply other peers available");
             await WaitFor(()=>Task.FromResult(store.DisplayList().Count(x=>(x.Item.Id==queued.Id||x.Item.Id==queuedFile.Id)&&x.Progress?.Label=="对方已接收")==2),
                 "PC did not restore cloud delivery receipts");
             Console.WriteLine("PASS: real HTTPS stable IDs; no historical upload; direct ACK honored; real relay PC->phone and phone->PC offline text/file; restart, dedup, durable verified ACK.");

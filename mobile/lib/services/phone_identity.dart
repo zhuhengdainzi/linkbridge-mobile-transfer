@@ -12,7 +12,14 @@ class PhoneIdentity {
   static Future<String> _load() async {
     const storage=FlutterSecureStorage();
     final existing=await storage.read(key:storageKey);
-    if(existing!=null&&RegExp(r'^[0-9a-f]{64}$').hasMatch(existing))return existing;
+    if(existing!=null){
+      // A normal update retains this secret. Do not silently rotate an
+      // existing but invalid identity and create another device on the PC.
+      if(!RegExp(r'^[0-9a-f]{64}$').hasMatch(existing)){
+        throw const FormatException('手机设备身份数据异常，请保留原应用数据，勿卸载重装。');
+      }
+      return existing;
+    }
     final random=Random.secure();
     final secret=List.generate(32,(_)=>random.nextInt(256).toRadixString(16).padLeft(2,'0')).join();
     await storage.write(key:storageKey,value:secret);

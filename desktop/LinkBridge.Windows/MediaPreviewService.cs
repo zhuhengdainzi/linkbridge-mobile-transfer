@@ -72,6 +72,7 @@ public static class MediaPreviewService
         var kind=TransferStore.MediaKind(item.Name);
         var win=new Window{Title=item.Name,Owner=owner,Width=760,Height=560,WindowStartupLocation=WindowStartupLocation.CenterOwner,Background=Brushes.Black};
         if(kind is not ("video" or "audio"))return;
+        win.MinWidth=520;win.MinHeight=260;win.ResizeMode=ResizeMode.CanResize;
         string directory=Path.Combine(Path.GetTempPath(),"LinkBridge-Media",Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(directory);
         string media=Path.Combine(directory,"media"+Path.GetExtension(item.Name));
@@ -87,6 +88,39 @@ public static class MediaPreviewService
             var scrub=new System.Windows.Controls.Slider{Width=230,Minimum=0,Maximum=1,Margin=new Thickness(14,0,8,0)};
             var label=new System.Windows.Controls.TextBlock{Foreground=Brushes.White,VerticalAlignment=VerticalAlignment.Center,Text="0:00",Margin=new Thickness(5)};
             controls.Children.Add(play);controls.Children.Add(pause);controls.Children.Add(scrub);controls.Children.Add(label);
+            if(kind=="video")
+            {
+                var full=new System.Windows.Controls.Button{Content="全屏",ToolTip="F11 或双击视频全屏，Esc 退出",Padding=new Thickness(12,6,12,6),Margin=new Thickness(8,0,0,0)};
+                controls.Children.Add(full);
+                bool fullscreen=false;
+                WindowState previousState=WindowState.Normal;
+                void ToggleFullscreen()
+                {
+                    if(!fullscreen)
+                    {
+                        previousState=win.WindowState;
+                        win.WindowState=WindowState.Normal;
+                        win.WindowStyle=WindowStyle.None;win.ResizeMode=ResizeMode.NoResize;
+                        win.WindowState=WindowState.Maximized;
+                    }
+                    else
+                    {
+                        win.WindowState=WindowState.Normal;
+                        win.WindowStyle=WindowStyle.SingleBorderWindow;win.ResizeMode=ResizeMode.CanResize;
+                        win.WindowState=previousState;
+                    }
+                    fullscreen=!fullscreen;full.Content=fullscreen?"退出全屏":"全屏";
+                }
+                // Reuse the same MediaElement and Source: playback position and
+                // play/pause state continue unchanged when the window is resized.
+                full.Click+=(_,_)=>ToggleFullscreen();
+                element.MouseLeftButtonDown+=(_,e)=>{if(e.ClickCount==2){ToggleFullscreen();e.Handled=true;}};
+                win.PreviewKeyDown+=(_,e)=>{
+                    if(e.Key==System.Windows.Input.Key.F11||(fullscreen&&e.Key==System.Windows.Input.Key.Escape)){
+                        ToggleFullscreen();e.Handled=true;
+                    }
+                };
+            }
             System.Windows.Controls.DockPanel.SetDock(controls,System.Windows.Controls.Dock.Bottom);layout.Children.Add(controls);layout.Children.Add(element);
             win.Content=layout;play.Click+=(_,_)=>element.Play();pause.Click+=(_,_)=>element.Pause();
             element.MediaOpened+=(_,_)=>{if(element.NaturalDuration.HasTimeSpan)scrub.Maximum=Math.Max(1,element.NaturalDuration.TimeSpan.TotalSeconds);};

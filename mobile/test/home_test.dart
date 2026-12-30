@@ -39,7 +39,7 @@ void main() {
     expect(find.byTooltip('检查更新'),findsOneWidget);
     await tester.tap(find.byTooltip('关于 LinkBridge'));
     await tester.pumpAndSettle();
-    expect(find.text('版本 0.5.0'),findsOneWidget);
+    expect(find.text('版本 0.5.1'),findsOneWidget);
     expect(find.text('zhuhengdianzi@gmail.com'),findsOneWidget);
     expect(find.text('主要功能'),findsOneWidget);
     await tester.tap(find.text('关闭'));await tester.pumpAndSettle();
@@ -74,8 +74,10 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('办公室电脑'),findsOneWidget);
     expect(find.text('家里电脑'),findsOneWidget);
+    expect(find.text('未连接'),findsNWidgets(2));
     await tester.tap(find.text('办公室电脑'));await tester.pumpAndSettle();
     expect(find.byTooltip('返回电脑列表'),findsOneWidget);
+    expect(find.text('未连接'),findsOneWidget);
     await tester.tap(find.byTooltip('清空记录'));await tester.pumpAndSettle();
     expect(find.text('清空当前会话记录？'),findsOneWidget);
     await tester.tap(find.text('取消'));await tester.pumpAndSettle();

@@ -10,6 +10,7 @@ public sealed class PhoneDirectory
 {
     public const string LegacyId = "legacy";
     public static readonly TimeSpan OfflineAfter = TimeSpan.FromSeconds(45);
+    public static readonly TimeSpan CheckAfter = TimeSpan.FromSeconds(20);
     private readonly object gate = new();
     private readonly string root;
     private readonly Dictionary<string, Entry> entries = new();
@@ -24,11 +25,13 @@ public sealed class PhoneDirectory
         public TransferStore Store = store;
         public DateTimeOffset Seen;
         public OfflinePeer? Mailbox;
-        public int Active;
+        public int Active, EventChannels;
+        public bool EventChannelInterrupted;
+        public bool Archived;
     }
-    public sealed record Phone(string Id, string Name, bool Online, DateTimeOffset LastSeen, TransferStore Store, string Category="未分组")
+    public sealed record Phone(string Id, string Name, bool Online, DateTimeOffset LastSeen, TransferStore Store, string Category="未分组", bool Archived=false, PhonePresence Presence=PhonePresence.Offline)
     {
-        public string Display => Name + (Online ? " · 在线" : " · 离线");
+        public string Display => Name + (Presence==PhonePresence.Online?" · 在线":Presence==PhonePresence.Checking?" · 连接待确认":" · 离线");
     }
     public PhoneDirectory(string root, TransferStore legacy, Func<DateTimeOffset>? clock = null, string? pairingSecret = null)
     {
@@ -42,6 +45,7 @@ public sealed class PhoneDirectory
             var name=File.Exists(Path.Combine(dir,"name.txt"))?File.ReadAllText(Path.Combine(dir,"name.txt")):"手机 "+id[..6];
             var entry=Add(id,name,new TransferStore(Path.Combine(dir,"Transfers")));
             if(File.Exists(Path.Combine(dir,"category.txt")))entry.Category=File.ReadAllText(Path.Combine(dir,"category.txt"));
+            entry.Archived=File.Exists(Path.Combine(dir,"archived.txt"));
             try{
                 var keyFile=Path.Combine(dir,"offline-peer.json");
                 if(File.Exists(keyFile)){
@@ -56,13 +60,73 @@ public sealed class PhoneDirectory
         var e=new Entry(id,name,store);
         entries.Add(id,e);
         store.Changed+=()=>Changed?.Invoke();
+        store.IncomingAdded+=()=>RestoreOnActivity(e);
         return e;
     }
     public Phone[] List()
     {
         lock(gate) return entries.Values.Where(e=>e.Id!=LegacyId||e.Seen!=default||e.Store.List().Length>0)
-            .Select(e=>new Phone(e.Id,e.Name,e.Active>0||clock()-e.Seen<=OfflineAfter,e.Seen,e.Store,e.Category))
+            .Select(e=>new Phone(e.Id,e.Name,IsOnline(e),e.Seen,e.Store,e.Category,e.Archived,PresenceOf(e)))
             .OrderBy(e=>e.Id==LegacyId).ThenBy(e=>e.Name).ThenBy(e=>e.Id).ToArray();
+    }
+    private bool IsOnline(Entry entry)=>entry.Active>0||clock()-entry.Seen<=OfflineAfter;
+    // Online remains unchanged for transfer routing/leases. Presence is an
+    // additional UI observation: a closed event channel or stale heartbeat is
+    // uncertain, not proof the mobile device is still online or reconnecting.
+    private PhonePresence PresenceOf(Entry entry)
+    {
+        if(entry.Active>0)return PhonePresence.Online;
+        if(entry.Seen==default||clock()-entry.Seen>OfflineAfter)return PhonePresence.Offline;
+        return entry.EventChannelInterrupted||clock()-entry.Seen>CheckAfter?PhonePresence.Checking:PhonePresence.Online;
+    }
+    public Phone[] Visible()=>List().Where(p=>!p.Archived).ToArray();
+    public Phone[] Archived()=>List().Where(p=>p.Archived).ToArray();
+    // Archive is a local presentation preference, not removal from the peer
+    // directory. The original store, keys, receipts and group membership stay in place.
+    public void Archive(string id)
+    {
+        if(id==LegacyId)throw new ArgumentException("旧版共用记录不能归档");
+        lock(gate)
+        {
+            var entry=entries.GetValueOrDefault(id)??throw new ArgumentException("手机不存在");
+            if(IsOnline(entry))throw new InvalidOperationException("手机当前在线，不能移出会话列表");
+            if(entry.Archived)return;
+            var file=Path.Combine(root,entry.Id,"archived.txt");
+            File.WriteAllText(file+".tmp","archived");
+            File.Move(file+".tmp",file,true);
+            entry.Archived=true;
+        }
+        Changed?.Invoke();
+    }
+    public void Restore(string id)
+    {
+        lock(gate)
+        {
+            var entry=entries.GetValueOrDefault(id)??throw new ArgumentException("手机不存在");
+            if(!entry.Archived)return;
+            RestoreLocked(entry);
+        }
+        Changed?.Invoke();
+    }
+    private void RestoreLocked(Entry entry)
+    {
+        File.Delete(Path.Combine(root,entry.Id,"archived.txt"));
+        entry.Archived=false;
+    }
+    private bool TryRestoreLocked(Entry entry)
+    {
+        if(!entry.Archived)return false;
+        // The UI preference must never block a cryptographically authenticated
+        // connection or a durable incoming message/receipt.
+        try{RestoreLocked(entry);return true;}
+        catch(IOException){entry.Archived=false;return true;}
+        catch(UnauthorizedAccessException){entry.Archived=false;return true;}
+    }
+    private void RestoreOnActivity(Entry entry)
+    {
+        bool restored;
+        lock(gate)restored=TryRestoreLocked(entry);
+        if(restored)Changed?.Invoke();
     }
     public OfflinePeer? Mailbox(string id){lock(gate)return entries.GetValueOrDefault(id)?.Mailbox;}
     public TransferStore? Find(string id){lock(gate)return entries.GetValueOrDefault(id)?.Store;}
@@ -96,10 +160,12 @@ public sealed class PhoneDirectory
         return targets.Length;
     }
     public static string DeviceId(string credential)=>Convert.ToHexString(SHA256.HashData(Encoding.ASCII.GetBytes(credential.ToLowerInvariant()))).ToLowerInvariant();
-    public IDisposable Begin(string? credential,string? platform,bool health,out TransferStore store)
+    public IDisposable Begin(string? credential,string? platform,bool health,out TransferStore store,bool eventChannel=false)
     {
         Entry entry;
         bool mailboxReady=false;
+        bool restored=false;
+        bool presenceChanged=false;
         bool track=credential is not null || !health;
         lock(gate)
         {
@@ -115,6 +181,8 @@ public sealed class PhoneDirectory
                     File.WriteAllText(Path.Combine(dir,"name.txt"),name);
                     entry=Add(id,name,new TransferStore(Path.Combine(dir,"Transfers")));
                 }
+                // Called only after pairing-token and credential validation.
+                restored=TryRestoreLocked(entry);
                 if(entry.Mailbox is null && pairingSecret is not null)
                 {
                     var derived=OfflinePeer.Derive(pairingSecret,credential);
@@ -128,10 +196,27 @@ public sealed class PhoneDirectory
                 }
             }
             store=entry.Store;
-            if(track){entry.Seen=clock();entry.Active++;}
+            if(track){
+                var before=PresenceOf(entry);
+                entry.Seen=clock();entry.Active++;entry.EventChannelInterrupted=false;
+                if(eventChannel)entry.EventChannels++;
+                presenceChanged=before!=PresenceOf(entry);
+            }
         }
         if(mailboxReady)MailboxReady?.Invoke();
-        return new Lease(()=>{if(track)lock(gate){entry.Active--;entry.Seen=clock();}});
+        if(restored||presenceChanged)Changed?.Invoke();
+        return new Lease(()=>{
+            if(!track)return;
+            bool changed;
+            lock(gate){
+                var before=PresenceOf(entry);
+                entry.Active--;entry.Seen=clock();
+                if(eventChannel){entry.EventChannels--;if(entry.EventChannels==0)entry.EventChannelInterrupted=true;}
+                else entry.EventChannelInterrupted=false;
+                changed=before!=PresenceOf(entry);
+            }
+            if(changed)Changed?.Invoke();
+        });
     }
     private sealed class Lease(Action release):IDisposable
     {

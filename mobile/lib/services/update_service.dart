@@ -11,7 +11,7 @@ class UpdateInfo {
 }
 
 class UpdateService {
-  static const currentVersion = '0.5.0';
+  static const currentVersion = '0.5.1';
   static const mirrorBase = 'https://hengnuoan.cn/linkbridge/updates';
   static const mirrorFeed = '$mirrorBase/update.json';
   static const repo = 'https://github.com/zhuhengdainzi/linkbridge-mobile-transfer';

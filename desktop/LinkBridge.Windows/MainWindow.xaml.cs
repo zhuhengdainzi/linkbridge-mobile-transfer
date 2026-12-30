@@ -22,6 +22,11 @@ public partial class MainWindow : Window
     private string? phoneId;
     private bool syncingPhones,hasShownPhone,pastingAttachments;
     private string phoneSignature="";
+    private int historyScrollGeneration;
+    private readonly ConnectionNoticeTracker presenceNotices=new();
+    private string? presenceConversation;
+    private readonly System.Windows.Threading.DispatcherTimer connectionToastTimer =
+        new(){Interval=ConnectionNoticeTracker.DisplayDuration};
     private readonly Dictionary<string,string> drafts=new();
     private TransferStore? CurrentStore=>phoneId is null?null:phoneId.StartsWith("group:")?service?.Groups.Find(phoneId[6..])?.Store:service?.Phones.Find(phoneId);
     private TransferStore RequireStore()=>CurrentStore??throw new InvalidOperationException("请先选择一台手机（扫码连接后显示）");
@@ -40,6 +45,7 @@ public partial class MainWindow : Window
         DataObject.AddPastingHandler(MessageInput, OnMessagePasting);
         remoteStatus.Tick += (_,_) => {UpdateRemoteHint();RefreshPhones();};
         remoteStatus.Start();
+        connectionToastTimer.Tick+=(_,_)=>HideConnectionToast();
     }
     private ContextMenu CreateChatMenu()
     {
@@ -47,11 +53,12 @@ public partial class MainWindow : Window
         // compiled BAML may resolve that connection against the wrong type.
         var menu=new ContextMenu();
         void Add(string label,RoutedEventHandler handler){var entry=new MenuItem{Header=label};entry.Click+=handler;menu.Items.Add(entry);}
-        Add("修改备注",RenamePhone);Add("设置联系人分组",CategorizePhone);Add("管理群成员",ManageGroup);
+        Add("修改备注",RenamePhone);Add("设置联系人分组",CategorizePhone);Add("管理群成员",ManageGroup);Add("移出会话列表（归档）",ArchivePhone);
         menu.Opened+=(_,_)=>{var selected=Phones.SelectedItem as ChatEntry;
             ((MenuItem)menu.Items[0]).IsEnabled=selected is {IsGroup:false}&&selected.Id!=PhoneDirectory.LegacyId;
             ((MenuItem)menu.Items[1]).IsEnabled=((MenuItem)menu.Items[0]).IsEnabled;
-            ((MenuItem)menu.Items[2]).IsEnabled=selected is {IsGroup:true};};
+            ((MenuItem)menu.Items[2]).IsEnabled=selected is {IsGroup:true};
+            ((MenuItem)menu.Items[3]).IsEnabled=selected is {IsGroup:false,Online:false}&&selected.Id!=PhoneDirectory.LegacyId;};
         return menu;
     }
     internal async Task VerifyUiAsync(string directory)
@@ -69,11 +76,90 @@ public partial class MainWindow : Window
             RefreshPhones();
             Phones.SelectedItem=Phones.Items.Cast<ChatEntry>().Single(x=>x.Id=="group:"+group.Id);
             await Dispatcher.InvokeAsync(()=>UpdateLayout(),System.Windows.Threading.DispatcherPriority.ApplicationIdle);
-            if(!IsLoaded||!IsVisible||Phones.Items.Count!=3||rows.Count!=1||!ChatTitle.Text.StartsWith("启动测试群")||Phones.ContextMenu?.Items.Count!=3)
+            if(!IsLoaded||!IsVisible||Phones.Items.Count!=3||rows.Count!=1||!ChatTitle.Text.StartsWith("启动测试群")||Phones.ContextMenu?.Items.Count!=4)
                 throw new InvalidOperationException("Main-window/group UI smoke test failed");
             ready = true;
             await VerifyAttachmentUiAsync(directory, fixture, group.Store);
-        } finally { ready=false;service=null;remoteStatus.Stop(); }
+            await VerifyChatArchiveAndScrollAsync(fixture,a,b);
+            await VerifyConnectionToastAsync();
+        } finally { ready=false;service=null;remoteStatus.Stop();HideConnectionToast(); }
+    }
+    // Invoked by the real packaged --smoke-ui path on Windows.
+    private async Task VerifyChatArchiveAndScrollAsync(LinkService fixture,string a,string b)
+    {
+        string aid=PhoneDirectory.DeviceId(a),bid=PhoneDirectory.DeviceId(b);
+        var store=fixture.Phones.Find(aid)!;
+        var other=fixture.Phones.Find(bid)!;
+        // Populate the visible conversation with enough rows to exercise scroll.
+        for(int i=0;i<70;i++)store.AddText("scroll-test "+i,"phone");
+        RefreshPhones();Phones.SelectedItem=Phones.Items.Cast<ChatEntry>().Single(x=>x.Id==aid);
+        RefreshHistory();
+        async Task Layout()=>await Dispatcher.InvokeAsync(()=>UpdateLayout(),System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+        await Layout();
+        var scroll=FindDescendant<ScrollViewer>(History)??throw new InvalidOperationException("History scroll viewer missing");
+        if(scroll.ScrollableHeight<=2||scroll.VerticalOffset<scroll.ScrollableHeight-1)
+            throw new InvalidOperationException("Initial selected conversation did not follow latest");
+        scroll.ScrollToTop();await Layout();
+        var last=store.List().First();
+        store.Report(last.Id,"状态变化",1,2,true);RefreshHistory();await Layout();
+        if(scroll.VerticalOffset>1)throw new InvalidOperationException("Progress unexpectedly moved current conversation");
+        other.AddText("other conversation test","phone");RefreshPhones();RefreshHistory();await Layout();
+        if(phoneId!=aid||scroll.VerticalOffset>1)throw new InvalidOperationException("Another conversation stole the current scroll position");
+        store.AddText("new incoming scroll test","phone");RefreshHistory();await Layout();
+        if(scroll.VerticalOffset<scroll.ScrollableHeight-1)throw new InvalidOperationException("New incoming did not jump to latest");
+        // Start an isolated persisted directory with an archived peer, then
+        // use the actual MainWindow controls to verify filtering and restoration.
+        var syntheticClock=DateTimeOffset.UtcNow;
+        var archiveRoot=Path.Combine(store.DirectoryPath,"archive-ui-fixture");
+        var prep=new PhoneDirectory(Path.Combine(archiveRoot,"Phones"),new TransferStore(Path.Combine(archiveRoot,"Transfers")),()=>syntheticClock);
+        string testCredential=new string('c',64);
+        string testId=PhoneDirectory.DeviceId(testCredential);
+        using(prep.Begin(testCredential,"android",true,out var archiveStore))
+            archiveStore.AddText("preserved archived message","phone");
+        using(prep.Begin(new string('d',64),"ios",true,out _)){}
+        syntheticClock+=PhoneDirectory.OfflineAfter+TimeSpan.FromSeconds(1);
+        prep.Archive(testId);
+        await using var archiveHost=new LinkService(archiveRoot,17450);
+        try
+        {
+            service=archiveHost;phoneId=null;phoneSignature="";rows.Clear();RefreshPhones();await Layout();
+            if(Phones.Items.Count!=1||Phones.Items.Cast<ChatEntry>().Any(x=>x.Id==testId)||!ArchivedChatButton.Content.ToString()!.Contains("(1)"))
+                throw new InvalidOperationException("Offline archive fixture not hidden from actual conversation list");
+            archiveHost.Phones.Restore(testId);
+            RefreshPhones();Phones.SelectedItem=Phones.Items.Cast<ChatEntry>().Single(x=>x.Id==testId);await Layout();
+            if(Phones.Items.Count!=2||!ArchivedChatButton.Content.ToString()!.Contains("(0)")||rows.Single().Content!="preserved archived message")
+                throw new InvalidOperationException("Restored conversation did not show its original history");
+        }
+        finally{service=fixture;phoneId=null;phoneSignature="";rows.Clear();RefreshPhones();}
+    }
+    private async Task VerifyConnectionToastAsync()
+    {
+        // Keep the real timer and overlay; pause only the unrelated status polling
+        // during these synthetic observations in the packaged Windows smoke mode.
+        remoteStatus.Stop();
+        var online=new ChatEntry("synthetic","手机验证","未分组","在线",true,false,PhonePresence.Online);
+        UpdateConversationPresence(null);UpdateConversationPresence(online);
+        if(ConnectionToast.Visibility!=Visibility.Collapsed||ChatConnectionStatus.Text!="手机在线")throw new InvalidOperationException("Opening online chat should be quiet");
+        UpdateConversationPresence(online with{Presence=PhonePresence.Checking});
+        if(!ChatConnectionStatus.Text.Contains("待确认")||ConnectionToast.Visibility!=Visibility.Collapsed)throw new InvalidOperationException("Unconfirmed device status is not honest");
+        var offline=online with{Presence=PhonePresence.Offline,Online=false};
+        UpdateConversationPresence(offline);
+        await Dispatcher.InvokeAsync(()=>UpdateLayout(),System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+        if(ConnectionToast.Visibility!=Visibility.Visible||ConnectionToastText.Text!="手机已离线"||ConnectionToast.IsHitTestVisible||
+            !connectionToastTimer.IsEnabled||connectionToastTimer.Interval!=TimeSpan.FromSeconds(5))
+            throw new InvalidOperationException("Centered five-second offline notice missing");
+        var grid=(FrameworkElement)VisualTreeHelper.GetParent(ConnectionToast);
+        var center=ConnectionToast.TranslatePoint(new Point(ConnectionToast.ActualWidth/2,ConnectionToast.ActualHeight/2),grid);
+        if(Math.Abs(center.X-grid.ActualWidth/2)>1||Math.Abs(center.Y-grid.ActualHeight/2)>1)throw new InvalidOperationException("Connection notice not centered");
+        await Task.Delay(5500);
+        UpdateConversationPresence(offline);
+        if(ConnectionToast.Visibility!=Visibility.Collapsed||connectionToastTimer.IsEnabled||!ChatConnectionStatus.Text.Contains("手机已离线"))
+            throw new InvalidOperationException("Notice did not expire, duplicate restarted timer, or persistent status missing");
+        UpdateConversationPresence(online);
+        if(ConnectionToast.Visibility!=Visibility.Visible||ConnectionToastText.Text!="手机连接已恢复")throw new InvalidOperationException("Recovery notification missing");
+        UpdateConversationPresence(online with{Id="other"});
+        if(ConnectionToast.Visibility!=Visibility.Collapsed||connectionToastTimer.IsEnabled)throw new InvalidOperationException("Switch conversation did not clear notice");
+        UpdateConversationPresence(null);
     }
     private async void OnLoaded(object sender, RoutedEventArgs args)
     {
@@ -249,12 +335,12 @@ public partial class MainWindow : Window
         buttons.Children.Add(copy); buttons.Children.Add(browser); buttons.Children.Add(close);
         panel.Children.Add(buttons); dialog.Content = panel; dialog.ShowDialog();
     }
-    public sealed record ChatEntry(string Id,string Name,string Category,string Detail,bool Online,bool IsGroup)
+    public sealed record ChatEntry(string Id,string Name,string Category,string Detail,bool Online,bool IsGroup,PhonePresence Presence)
     {
         public string Avatar=>IsGroup?"群":Name.Length==0?"手":Name[..1];
         public string AvatarColor=>IsGroup?"#438C74":"#5687B5";
-        public string StatusColor=>Online?"#26AD72":"#9AA3AE";
-        public string Display=>Name+" · "+(IsGroup?Detail.Split(" · ")[0]:Online?"在线":"离线");
+        public string StatusColor=>Presence==PhonePresence.Online?"#26AD72":Presence==PhonePresence.Checking?"#D68A24":"#9AA3AE";
+        public string Display=>Name+" · "+(IsGroup?Detail.Split(" · ")[0]:Presence==PhonePresence.Online?"在线":Presence==PhonePresence.Checking?"连接待确认":"离线");
     }
     private void SelectContextChat(object sender,System.Windows.Input.MouseButtonEventArgs e)
     {
@@ -270,12 +356,22 @@ public partial class MainWindow : Window
             var item=store.List().FirstOrDefault();
             return status+(item==null?"":" · "+(item.Kind=="file"?"[文件] "+item.Name:item.Text.Replace("\r"," ").Replace("\n"," ")));
         }
-        var devices=phones.Select(p=>new ChatEntry(p.Id,p.Name,p.Category,Summary(p.Store,p.Online?"在线":"离线"),p.Online,false))
-          .Concat(service.Groups.List().Select(g=>new ChatEntry("group:"+g.Id,g.Name,"群聊",Summary(g.Store,$"{g.Members.Length+1} 人"),phones.Any(p=>g.Members.Contains(p.Id)&&p.Online),true))).ToArray();
+        ArchivedChatButton.Content=$"已归档 ({phones.Count(p=>p.Archived)})";
+        string PresenceText(PhonePresence p)=>p==PhonePresence.Online?"在线":p==PhonePresence.Checking?"连接待确认":"离线";
+        PhonePresence GroupPresence(string[] members)
+        {
+            var presence=phones.Where(p=>members.Contains(p.Id)).Select(p=>p.Presence).ToArray();
+            return presence.Contains(PhonePresence.Online)?PhonePresence.Online:
+                presence.Contains(PhonePresence.Checking)?PhonePresence.Checking:PhonePresence.Offline;
+        }
+        var devices=phones.Where(p=>!p.Archived).Select(p=>new ChatEntry(p.Id,p.Name,p.Category,Summary(p.Store,PresenceText(p.Presence)),p.Online,false,p.Presence))
+          .Concat(service.Groups.List().Select(g=>new ChatEntry("group:"+g.Id,g.Name,"群聊",Summary(g.Store,$"{g.Members.Length+1} 人"),phones.Any(p=>g.Members.Contains(p.Id)&&p.Online),true,GroupPresence(g.Members)))).ToArray();
         var search=SearchChats.Text.Trim();
         var visible=devices.Where(p=>p.Name.Contains(search,StringComparison.CurrentCultureIgnoreCase)).OrderBy(p=>p.Category).ThenBy(p=>p.Name).ToArray();
-        var signature=search+"|"+string.Join("|",visible.Select(p=>$"{p.Id}:{p.Online}:{p.Name}:{p.Category}:{p.Detail}"));
-        if(signature==phoneSignature)return;
+        var signature=search+"|"+string.Join("|",visible.Select(p=>$"{p.Id}:{p.Online}:{p.Presence}:{p.Name}:{p.Category}:{p.Detail}"));
+        // The current conversation's cloud state can change without a new row or
+        // device presence change. Always update independently of list rebuilding.
+        if(signature==phoneSignature){UpdateConversationPresence(devices.FirstOrDefault(p=>p.Id==phoneId));return;}
         phoneSignature=signature;
         syncingPhones=true;
         try{
@@ -289,7 +385,7 @@ public partial class MainWindow : Window
         }
         if(!hasShownPhone&&phones.Any(p=>p.Id!=PhoneDirectory.LegacyId)){hasShownPhone=true;PairingSection.IsExpanded=false;}
         if(phoneId is null&&visible.Length==1&&visible[0].Id!=PhoneDirectory.LegacyId)Phones.SelectedIndex=0;
-        ChatTitle.Text=devices.FirstOrDefault(p=>p.Id==phoneId)?.Display??"请选择会话";
+        UpdateConversationPresence(devices.FirstOrDefault(p=>p.Id==phoneId));
     }
     private void PhoneChanged(object sender,SelectionChangedEventArgs e)
     {
@@ -298,8 +394,81 @@ public partial class MainWindow : Window
         if(phoneId is not null)drafts[phoneId]=MessageInput.Text;
         phoneId=phone.Id;
         MessageInput.Text=drafts.GetValueOrDefault(phone.Id,"");
-        ChatTitle.Text=phone.Display;
+        UpdateConversationPresence(phone);
         rows.Clear();RefreshHistory();
+    }
+    private void UpdateConversationPresence(ChatEntry? entry)
+    {
+        string? id=entry?.Id;
+        if(id!=presenceConversation){presenceConversation=id;HideConnectionToast();}
+        ChatTitle.Text=entry is null?"请选择会话":entry.IsGroup?entry.Display:entry.Name;
+        var presence=entry?.Presence??PhonePresence.Offline;
+        string text;
+        if(entry is null)text="请选择会话查看连接状态";
+        else if(entry.IsGroup)text=presence==PhonePresence.Online?"有群成员在线 · 群聊不支持云端暂存":
+            presence==PhonePresence.Checking?"群成员连接待确认 · 群聊不支持云端暂存":"群成员均离线 · 群聊不支持云端暂存";
+        else
+        {
+            var device=presence==PhonePresence.Online?"手机在线":
+                presence==PhonePresence.Checking?"手机连接待确认 · 等待响应":"手机已离线";
+            var cloud=service?.OfflineAvailabilityFor(entry.Id)??CloudMailboxAvailability.Disabled;
+            if(presence==PhonePresence.Online)text=device;
+            else text=device+" · "+(cloud switch{
+                CloudMailboxAvailability.Available=>"云端暂存可用",
+                CloudMailboxAvailability.NeedsFirstConnection=>"离线暂存需手机先连接一次",
+                CloudMailboxAvailability.Checking=>"云端暂存状态待确认，消息保留本地",
+                CloudMailboxAvailability.CapacityFull=>"云端容量暂不足，消息保留本地",
+                CloudMailboxAvailability.Unavailable=>"云端暂存暂不可用，消息保留本地",
+                _=>"未启用云端暂存，消息保留本地"
+            });
+        }
+        ChatConnectionStatus.Text=text;
+        ChatConnectionStatus.Foreground=entry is null?Brushes.SlateGray:presence==PhonePresence.Online?
+            Brushes.ForestGreen:presence==PhonePresence.Checking?Brushes.DarkGoldenrod:Brushes.DimGray;
+        // Legacy shared history is not one identifiable device; do not emit a
+        // misleading per-device disconnect notice for it.
+        var notice=presenceNotices.Observe(id,entry?.IsGroup==true||id==PhoneDirectory.LegacyId,presence);
+        if(notice is not null)ShowConnectionToast(notice);
+    }
+    private void ShowConnectionToast(string message)
+    {
+        // Centered, single visual overlay; never a modal popup or focus grab.
+        connectionToastTimer.Stop();ConnectionToastText.Text=message;
+        ConnectionToast.Visibility=Visibility.Visible;connectionToastTimer.Start();
+    }
+    private void HideConnectionToast()
+    {
+        connectionToastTimer.Stop();ConnectionToast.Visibility=Visibility.Collapsed;
+        ConnectionToastText.Text="";
+    }
+    private void ArchivePhone(object sender,RoutedEventArgs args)
+    {
+        if(service is null||Phones.SelectedItem is not ChatEntry {IsGroup:false,Online:false} phone||phone.Id==PhoneDirectory.LegacyId)return;
+        if(MessageBox.Show(this,$"将离线设备「{phone.Name}」移出会话列表？\n聊天记录、文件、配对密钥及群成员关系均会保留。可从「已归档」恢复；设备重新连接或收到新消息时也会自动恢复。","移出会话列表",MessageBoxButton.YesNo,MessageBoxImage.Question,MessageBoxResult.No)!=MessageBoxResult.Yes)return;
+        try{service.Phones.Archive(phone.Id);RefreshPhones();RefreshHistory();}
+        catch(Exception ex){StatusText.Text=ex.Message;}
+    }
+    private void RestoreArchivedChats(object sender,RoutedEventArgs args)
+    {
+        if(service is null)return;
+        var directory=service.Phones;
+        var archived=directory.Archived();
+        if(archived.Length==0){StatusText.Text="没有已归档的会话";return;}
+        var dialog=new Window{Title="已归档的设备会话",Owner=this,Width=430,Height=370,WindowStartupLocation=WindowStartupLocation.CenterOwner};
+        var panel=new DockPanel{Margin=new Thickness(16)};
+        var hint=new TextBlock{Text="聊天记录和文件仍然保留。请选择需要恢复到会话列表的设备。",TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,0,0,12)};
+        DockPanel.SetDock(hint,Dock.Top);panel.Children.Add(hint);
+        var restore=new Button{Content="恢复到会话列表",IsDefault=true,Padding=new Thickness(12,8,12,8),Margin=new Thickness(0,12,0,0)};
+        DockPanel.SetDock(restore,Dock.Bottom);panel.Children.Add(restore);
+        var list=new ListBox{ItemsSource=archived,DisplayMemberPath=nameof(PhoneDirectory.Phone.Display),SelectedIndex=0};
+        panel.Children.Add(list);
+        restore.Click+=(_,_)=>{
+            if(list.SelectedItem is not PhoneDirectory.Phone phone)return;
+            try{directory.Restore(phone.Id);dialog.DialogResult=true;SearchChats.Clear();RefreshPhones();
+                Phones.SelectedItem=Phones.Items.Cast<ChatEntry>().FirstOrDefault(c=>c.Id==phone.Id);}
+            catch(Exception ex){MessageBox.Show(dialog,ex.Message);}
+        };
+        dialog.Content=panel;dialog.ShowDialog();
     }
     private void CategorizePhone(object sender,RoutedEventArgs e)
     {
@@ -317,7 +486,7 @@ public partial class MainWindow : Window
     private void EditGroup(GroupDirectory.Group? group)
     {
         if(service is null)return;
-        var devices=service.Phones.List().Where(p=>p.Id!=PhoneDirectory.LegacyId).ToArray();
+        var devices=service.Phones.List().Where(p=>p.Id!=PhoneDirectory.LegacyId&&(!p.Archived||group?.Members.Contains(p.Id)==true)).ToArray();
         if(devices.Length==0){MessageBox.Show(this,"请先扫码添加手机。");return;}
         var dialog=new Window{Title=group==null?"创建群聊":"管理群聊",Owner=this,Width=400,Height=460,WindowStartupLocation=WindowStartupLocation.CenterOwner};
         var panel=new DockPanel{Margin=new Thickness(15)};
@@ -345,9 +514,10 @@ public partial class MainWindow : Window
         if (store is null) { rows.Clear(); return; }
         // Preserve existing row controls so newly arriving messages do not
         // destroy text selection/focus. Display chronologically like a chat.
-        var scroll = FindDescendant<ScrollViewer>(History);
-        bool follow = rows.Count == 0 || scroll is null ||
-            scroll.VerticalOffset >= scroll.ScrollableHeight - 1;
+        // Follow only real new rows, even if the user is reading older messages.
+        // The transfer store also notifies on progress/receipt/preview updates;
+        // these must never repeatedly jump the scroll position.
+        bool follow = false;
         var latest = store.DisplayList().OrderBy(x => x.Item.Time)
             .ThenBy(x => x.Item.Id).ToArray();
         var ids = latest.Select(x => x.Item.Id).ToHashSet();
@@ -357,7 +527,7 @@ public partial class MainWindow : Window
         for (int i = 0; i < latest.Length; i++)
         {
             var next=latest[i];
-            if (known.Add(next.Item.Id)) rows.Insert(i, MakeRow(store,next.Item,next.Progress,next.Pending));
+            if (known.Add(next.Item.Id)) {rows.Insert(i, MakeRow(store,next.Item,next.Progress,next.Pending));follow=true;}
             else if (i < rows.Count && rows[i].Item.Id == next.Item.Id)
             {
                 var old=rows[i];
@@ -366,7 +536,17 @@ public partial class MainWindow : Window
                 else old.UpdateProgress(next.Progress);
             }
         }
-        if (follow && rows.Count > 0) History.ScrollIntoView(rows[^1]);
+        if (follow && rows.Count > 0) QueueFollowLatest(store);
+    }
+    private void QueueFollowLatest(TransferStore store)
+    {
+        var generation=++historyScrollGeneration;
+        Dispatcher.BeginInvoke(new Action(()=>{
+            // A queued layout pass for another conversation cannot move this one.
+            if(closing||generation!=historyScrollGeneration||!ReferenceEquals(CurrentStore,store)||rows.Count==0)return;
+            History.ScrollIntoView(rows[^1]);History.UpdateLayout();
+            FindDescendant<ScrollViewer>(History)?.ScrollToEnd();
+        }),System.Windows.Threading.DispatcherPriority.Loaded);
     }
     private static T? FindDescendant<T>(DependencyObject parent) where T : DependencyObject
     {
@@ -520,7 +700,7 @@ public partial class MainWindow : Window
     private async void SendGroup(object sender,RoutedEventArgs args)
     {
         if(service is null)return;
-        var phones=service.Phones.List().Where(p=>p.Id!=PhoneDirectory.LegacyId).ToArray();
+        var phones=service.Phones.Visible().Where(p=>p.Id!=PhoneDirectory.LegacyId).ToArray();
         if(phones.Length==0){MessageBox.Show(this,"请先用新版手机客户端扫码连接。");return;}
         var dialog=new Window{Title="选择群发手机",Owner=this,Width=430,Height=490,WindowStartupLocation=WindowStartupLocation.CenterOwner,Background=Brushes.White};
         var panel=new DockPanel{Margin=new Thickness(16)};
@@ -838,13 +1018,13 @@ public partial class MainWindow : Window
     }
     private async void OnClosing(object? sender, CancelEventArgs args)
     {
-        if (uiSmokeMode) { remoteStatus.Stop(); return; }
+        if (uiSmokeMode) { remoteStatus.Stop(); HideConnectionToast(); return; }
         if (closed) return;
         args.Cancel = true;
         if (closing) return;
         closing = true;
         stopping.Cancel();
-        remoteStatus.Stop();
+        remoteStatus.Stop();HideConnectionToast();
         try
         {
             if (service is not null) { await service.DisposeAsync(); service = null; }

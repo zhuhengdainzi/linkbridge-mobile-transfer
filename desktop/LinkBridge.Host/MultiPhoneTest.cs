@@ -61,7 +61,62 @@ internal static class MultiPhoneTest
             Check(!directory.List().Single(x=>x.Id==aid).Online,"heartbeat expiry");
             using(directory.Begin(a,"ios",true,out _)){}
             Check(directory.List().Single(x=>x.Id==aid).Online,"reconnect same identity");
+            Check(directory.List().Count(x=>x.Id==aid)==1,"repeated pairing never duplicates the same credential");
+            try{directory.Archive(aid);throw new Exception("Archive accepted online phone");}catch(InvalidOperationException){}
+            try{directory.Archive(PhoneDirectory.LegacyId);throw new Exception("Archive accepted legacy store");}catch(ArgumentException){}
+            clock+=PhoneDirectory.OfflineAfter+TimeSpan.FromSeconds(1);
+            var originalStore=directory.Find(aid)!;
+            var originalPeer=directory.Mailbox(aid);
+            var originalIds=originalStore.List().Select(x=>x.Id).ToHashSet();
+            directory.Archive(aid);
+            Check(directory.Archived().Single().Id==aid&&!directory.Visible().Any(x=>x.Id==aid),"offline archiving hides only this card");
+            Check(directory.Visible().Any(x=>x.Id==bid)&&directory.List().Any(x=>x.Id==aid),"other device visible; mailbox peer still enumerable");
+            var restarted=new PhoneDirectory(Path.Combine(root,"Phones"),new TransferStore(Path.Combine(root,"Transfers")),()=>clock);
+            Check(restarted.Archived().Single().Id==aid&&restarted.Find(aid)!.List().Select(x=>x.Id).ToHashSet().SetEquals(originalIds),"archive persists and records preserved");
+            Check(originalPeer is not null&&restarted.Mailbox(aid)==originalPeer,"offline peer authentication/encryption material preserved");
+            restarted.Restore(aid);
+            Check(restarted.Visible().Count(x=>x.Id==aid)==1,"explicit restore preserves identity");
+            restarted.Archive(aid);
+            TransferStore restoredStore;
+            using(restarted.Begin(a,"android",true,out restoredStore))
+                Check(restoredStore==restarted.Find(aid)&&restarted.Visible().Count(x=>x.Id==aid)==1,"authenticated reconnect restores same store");
+            clock+=PhoneDirectory.OfflineAfter+TimeSpan.FromSeconds(1);
+            restarted.Archive(aid);
+            var newIncoming=new TransferItem(Guid.NewGuid().ToString("N"),"text","phone","offline incoming","",0,"",DateTimeOffset.UtcNow);
+            await restoredStore.ImportIncomingAsync(newIncoming,null,CancellationToken.None);
+            Check(restarted.Visible().Any(x=>x.Id==aid)&&restoredStore.Find(newIncoming.Id) is not null,"new offline incoming message restores archived chat");
+            restarted.Archive(aid);
+            await restoredStore.ImportIncomingAsync(newIncoming,null,CancellationToken.None);
+            Check(restarted.Archived().Any(x=>x.Id==aid),"duplicate delivery must not restore archived chat");
+            var outbound=restoredStore.AddText("queued (not incoming)","pc");
+            restoredStore.Report(outbound.Id,"queued",0,1,true);
+            Check(restarted.Archived().Any(x=>x.Id==aid),"outgoing or progress-only notification must not restore archived chat");
+            // Synthetic clock validates the UI observation without changing the
+            // original online lease used for transfer routing.
+            var presenceClock=DateTimeOffset.UtcNow;
+            var observed=new PhoneDirectory(Path.Combine(root,"presence"),new TransferStore(Path.Combine(root,"presence-legacy")),()=>presenceClock);
+            int events=0;observed.Changed+=()=>events++;
+            var ws=observed.Begin(a,"android",false,out _,eventChannel:true);
+            Check(observed.List().Single().Presence==PhonePresence.Online&&events==1,"authenticated event channel reports online immediately");
+            presenceClock+=TimeSpan.FromMinutes(2);
+            Check(observed.List().Single().Presence==PhonePresence.Online,"live event lease is not mistaken for stale heartbeat");
+            ws.Dispose();
+            Check(observed.List().Single() is {Presence:PhonePresence.Checking,Online:true}&&events==2,"closed event channel prompts confirmation immediately, original lease unchanged");
+            using(observed.Begin(a,"android",true,out _)){}
+            Check(observed.List().Single().Presence==PhonePresence.Online&&events==3,"authenticated heartbeat recovers immediately");
+            presenceClock+=PhoneDirectory.CheckAfter+TimeSpan.FromSeconds(1);
+            Check(observed.List().Single() is {Presence:PhonePresence.Checking,Online:true},"stale heartbeat marked uncertain, not offline yet");
+            presenceClock+=PhoneDirectory.OfflineAfter;
+            Check(observed.List().Single() is {Presence:PhonePresence.Offline,Online:false},"expired original lease is offline");
+            var notices=new ConnectionNoticeTracker();
+            Check(notices.Observe(aid,false,PhonePresence.Online)==null,"no notification when opening a chat");
+            Check(notices.Observe(aid,false,PhonePresence.Checking)==null&&notices.Observe(aid,false,PhonePresence.Offline)=="手机已离线","one confirmed disconnect notification");
+            Check(notices.Observe(aid,false,PhonePresence.Offline)==null&&notices.Observe(aid,false,PhonePresence.Online)=="手机连接已恢复"&&notices.Observe(aid,false,PhonePresence.Online)==null,"recovery once, duplicate states quiet");
+            Check(notices.Observe(bid,false,PhonePresence.Offline)==null&&notices.Observe("group:1",true,PhonePresence.Online)==null&&notices.Observe("group:1",true,PhonePresence.Offline)==null,"no other-chat/initial/group notification");
+            Check(ConnectionNoticeTracker.DisplayDuration==TimeSpan.FromSeconds(5),"five-second exact notice duration");
+            Console.WriteLine("PASS: live lease, immediate closed-channel checking, authenticated recovery, heartbeat expiry, only one current-chat disconnect/recovery notice, five-second duration.");
             Console.WriteLine("PASS: two phones real pinned HTTPS, online expiry/reconnect, persisted identity/rename, scoped text/file/deletion, independent broadcast and concurrent verified downloads, legacy isolated.");
+            Console.WriteLine("PASS: repeated credentials do not duplicate; only offline phone is archivable, persistent archive preserves history and keys, same authenticated credential/new incoming restore, duplicates/progress leave archive intact.");
         }finally{if(Directory.Exists(root))Directory.Delete(root,true);}
     }
     static void Check(bool ok,string message){if(!ok)throw new Exception("Multi-phone test: "+message);}

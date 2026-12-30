@@ -21,6 +21,21 @@ public sealed class OfflineMailboxService : IAsyncDisposable
     private readonly Task runner;
     private readonly ConcurrentDictionary<string,bool> registered=new();
     private volatile bool hasServerContact;
+    private sealed record PeerCheck(CloudMailboxAvailability State,DateTimeOffset At);
+    private readonly ConcurrentDictionary<string,PeerCheck> peerChecks=new();
+    // A different peer's successful request is not evidence this peer can queue.
+    public CloudMailboxAvailability AvailabilityFor(string peer)
+    {
+        return peerChecks.TryGetValue(peer,out var check)&&DateTimeOffset.UtcNow-check.At<=TimeSpan.FromSeconds(25)
+            ?check.State:CloudMailboxAvailability.Checking;
+    }
+    private void SetPeerCheck(string peer,CloudMailboxAvailability state)=>peerChecks[peer]=new(state,DateTimeOffset.UtcNow);
+    private void ConfirmPeerContact(string peer)
+    {
+        var now=DateTimeOffset.UtcNow;
+        peerChecks.AddOrUpdate(peer,new PeerCheck(CloudMailboxAvailability.Available,now),
+            (_,old)=>new PeerCheck(old.State==CloudMailboxAvailability.CapacityFull?old.State:CloudMailboxAvailability.Available,now));
+    }
     public bool HasServerContact=>hasServerContact;
     private sealed record Receipt(string Stage,DateTimeOffset Time);
     public OfflineMailboxService(PhoneDirectory phones,OfflineMailboxClient client,DateTimeOffset enabledSince,string stateRoot)
@@ -65,7 +80,7 @@ public sealed class OfflineMailboxService : IAsyncDisposable
                     try{await SyncAsync(phone,ct);}
                     catch(OperationCanceledException) when(ct.IsCancellationRequested){throw;}
                     catch(Exception){
-                        registered.TryRemove(phone.Id,out _);hasServerContact=false;error=true;
+                        registered.TryRemove(phone.Id,out _);hasServerContact=false;error=true;SetPeerCheck(phone.Id,CloudMailboxAvailability.Unavailable);
                         foreach(var item in phone.Store.AllItems().Where(x=>x.Direction=="pc"&&x.Time>=enabledSince)){
                             try{if(Load(phone.Id,item.Id)?.Stage is not ("delivered" or "expired")&&!phone.Store.HasDirectReceipt(item.Id))
                                 phone.Store.ReportOffline(item.Id,"云端连接失败 · 本地记录保留",0,item.Kind=="text"?1:item.Size,false,true);
@@ -95,7 +110,7 @@ public sealed class OfflineMailboxService : IAsyncDisposable
         }
         // Receive first; acknowledgement is after verified durable save.
         var incoming=await client.ListIncomingAsync(peer,ct);
-        hasServerContact=true;
+        hasServerContact=true;ConfirmPeerContact(peer.Id);
         foreach(var manifest in incoming){
             try{await client.ImportAsync(peer,manifest,store,ct);}
             catch(OperationCanceledException) when(ct.IsCancellationRequested){throw;}
@@ -130,17 +145,20 @@ public sealed class OfflineMailboxService : IAsyncDisposable
                 uploading=true;
                 var uploaded=await client.UploadAsync(peer,item,item.Kind=="file"?store.FilePath(item):null,
                     sent=>store.ReportOffline(item.Id,"云端上传中",sent,total,true),ct);
+                SetPeerCheck(peer.Id,CloudMailboxAvailability.Available);
                 Save(peer.Id,item.Id,uploaded.Acked?"delivered":"committed");
                 store.ReportOffline(item.Id,uploaded.Acked?"对方已接收":"云端待接收",total,total,false);
             }catch(OperationCanceledException) when(ct.IsCancellationRequested){
                 store.ReportOffline(item.Id,"本地待上传 · 稍后重试",0,total,false);throw;
             }catch(HttpRequestException e){
+                SetPeerCheck(peer.Id,e.StatusCode==(HttpStatusCode)429?CloudMailboxAvailability.CapacityFull:CloudMailboxAvailability.Unavailable);
                 string label=e.StatusCode==(HttpStatusCode)429?"云端容量不足 · 等待重试":"云端连接失败 · 等待重试";
                 store.ReportOffline(item.Id,label,0,total,false,true);
                 // Clear registration and let the bounded outer retry re-establish it
                 // after server restart/revocation or a transient transport failure.
                 if(e.StatusCode!= (HttpStatusCode)429)throw;
             }catch(Exception){
+                SetPeerCheck(peer.Id,CloudMailboxAvailability.Unavailable);
                 store.ReportOffline(item.Id,"云端上传失败 · 本地文件保留",0,total,false,true);
             }finally{if(uploading)store.EndCloudUpload(item.Id);}
         }

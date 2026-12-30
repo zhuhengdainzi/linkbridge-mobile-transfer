@@ -18,6 +18,7 @@ public sealed class TransferStore
     private readonly Dictionary<string,TransferProgress> cloudProgress = new();
     public event Action? Changed;
     public event Action? RecordsChanged;
+    internal event Action? IncomingAdded;
     internal void NotifyRecordsChanged()=>RecordsChanged?.Invoke();
     public string DirectoryPath => root;
     public TransferStore(string path)
@@ -197,6 +198,7 @@ public sealed class TransferStore
             File.Move(final + ".tmp", final);
             items.Add(item); pending.Remove(item.Id);
         }
+        if(item.Direction=="phone")IncomingAdded?.Invoke();
         RecordsChanged?.Invoke(); Changed?.Invoke(); return item;
     }
     public TransferItem AddText(string text, string direction, string? senderId=null, string? senderName=null)
@@ -274,7 +276,7 @@ public sealed class TransferStore
     {
         ValidateIncoming(raw);
         var item=raw with{PreviewSha256=null,DurationSeconds=null};
-        string? temp=null;bool progressOwner=false;bool changed=false;
+        string? temp=null;bool progressOwner=false;bool changed=false;bool added=false;
         try{
             lock(gate){
                 // Reject conflicting IDs immediately, but still verify a duplicate upload body below.
@@ -314,7 +316,7 @@ public sealed class TransferStore
                 if(same is not null){item=same;}
                 else{
                     WriteAtomic(Path.Combine(root,item.Id+".json"),JsonSerializer.Serialize(item,Json));
-                    items.Add(item);
+                    items.Add(item);added=true;
                 }
                 if(progressOwner)pending.Remove(item.Id);
                 changed=true;
@@ -327,6 +329,7 @@ public sealed class TransferStore
                 if(changed)Report(item.Id,"已接收",item.Size,item.Size,false);
                 else if(Find(item.Id) is not null)Report(item.Id,"已接收",item.Size,item.Size,false);
             }
+            if(added)IncomingAdded?.Invoke();
             if(changed){RecordsChanged?.Invoke();Changed?.Invoke();}
             else if(progressOwner)Changed?.Invoke();
         }

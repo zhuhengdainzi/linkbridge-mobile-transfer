@@ -21,6 +21,13 @@ public sealed class LinkService : IAsyncDisposable
     private readonly string offlineRoot;
     private OfflineMailboxService? offlineMailbox;
     public bool OfflineEnabled=>offlineMailbox is not null;
+    public CloudMailboxAvailability OfflineAvailabilityFor(string id)
+    {
+        var mailbox=offlineMailbox;
+        if(mailbox is null||id==PhoneDirectory.LegacyId)return CloudMailboxAvailability.Disabled;
+        if(Phones.Mailbox(id) is null)return CloudMailboxAvailability.NeedsFirstConnection;
+        return mailbox.AvailabilityFor(id);
+    }
     public string OfflineStatus=>offlineMailbox is null?"离线暂存未启用（升级后需重新激活自建服务器）":
         offlineMailbox.HasServerContact?"云端离线暂存已启用":"云端离线暂存已启用 · 等待服务器或手机首次连接";
     public Uri? CustomRelayEndpoint { get; private set; }
@@ -119,7 +126,7 @@ public sealed class LinkService : IAsyncDisposable
             IDisposable lease;
             try {
                 var credential = context.Request.Headers.ContainsKey("X-LinkBridge-Phone") ? context.Request.Headers["X-LinkBridge-Phone"].ToString() : null;
-                lease=Phones.Begin(credential,context.Request.Headers["X-LinkBridge-Platform"].ToString(),context.Request.Path=="/api/health",out var store);
+                lease=Phones.Begin(credential,context.Request.Headers["X-LinkBridge-Platform"].ToString(),context.Request.Path=="/api/health",out var store,eventChannel:context.Request.Path=="/api/events");
                 context.Items["phone-store"]=store;
                 var id=credential is null?PhoneDirectory.LegacyId:PhoneDirectory.DeviceId(credential);
                 context.Items["phone-id"]=id;
