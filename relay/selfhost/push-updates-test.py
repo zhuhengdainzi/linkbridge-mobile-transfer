@@ -119,6 +119,8 @@ class PushTest(unittest.TestCase):
         # No local packages required for a completed verified stage.
         tag,result,_=push.upload(self.client,feed,assets_dir=self.root/'nonexistent',publish_wait=0)
         self.assertIn('atomically promoted',result)
+        self.assertFalse((self.mirror/'v0.4.9-preview').exists())
+        self.assertTrue((self.mirror/'v0.5.0-preview').exists())
         self.assertFalse((self.mirror/'.push-staging'/identity).exists())
         with urllib.request.urlopen(self.base+'/updates/update.json') as r:public=json.load(r)
         t,assets=mirror.parse_manifest(public,'mirror');self.assertEqual(t,tag)
@@ -142,6 +144,7 @@ class PushTest(unittest.TestCase):
         self.api(f'/{identity}/verify','POST',b'',expected=409)
         self.assertEqual((self.mirror/'update.json').read_bytes(),original)
         self.assertFalse((self.mirror/'v0.5.0-preview').exists())
+        self.assertTrue((self.mirror/'v0.4.9-preview').exists())
         push.upload(self.client,feed,assets_dir=files,publish_wait=0)
         self.assertTrue((self.mirror/'v0.5.0-preview').exists())
 

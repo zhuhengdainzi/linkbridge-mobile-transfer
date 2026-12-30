@@ -3,15 +3,17 @@ import 'package:flutter/material.dart';
 import '../services/link_service.dart';
 import '../services/media_preview.dart';
 import '../services/transfer_progress.dart';
+import '../services/voice_playback.dart';
 import 'transfer_status.dart';
 
 class ChatMessage extends StatelessWidget {
   const ChatMessage({super.key,required this.item,required this.onOpen,required this.onMenu,
-    this.preview,this.favorite=false,this.progress});
+    this.preview,this.favorite=false,this.progress,this.voice});
   final TransferItem item;
   final Future<Uint8List?>? preview;
   final VoidCallback onOpen,onMenu;
   final bool favorite;
+  final VoicePlayback? voice;
   final FileTransferProgress? progress;
 
   @override
@@ -35,6 +37,28 @@ class ChatMessage extends StatelessWidget {
           contextMenuBuilder:(context,state)=>AdaptiveTextSelectionToolbar.buttonItems(
             anchors:state.contextMenuAnchors,buttonItems:[...state.contextMenuButtonItems,
               ContextMenuButtonItem(label:'收藏/更多',onPressed:(){ContextMenuController.removeAny();onMenu();})])));
+    } else if(kind==ChatMediaKind.audio) {
+      Widget audio() {
+        final current=voice?.currentId==item.id;
+        final duration=voice?.duration(item.id)??item.durationSeconds;
+        final color=outgoing?const Color(0xFF95EC69):Colors.white;
+        final width=(110.0+(duration??0).clamp(0,60)*1.6).clamp(94.0,w*.60);
+        final active=current&&voice!.playing;
+        final loading=current&&voice!.loading;
+        return Column(crossAxisAlignment:outgoing?CrossAxisAlignment.end:CrossAxisAlignment.start,mainAxisSize:MainAxisSize.min,children:[
+          Semantics(button:true,label:loading?'语音加载中':active?'停止播放语音':'播放语音',child:Container(width:width,padding:const EdgeInsets.symmetric(horizontal:13,vertical:11),
+            decoration:BoxDecoration(color:color,borderRadius:BorderRadius.circular(7)),
+            child:Row(mainAxisAlignment:outgoing?MainAxisAlignment.end:MainAxisAlignment.start,children:[
+              if(outgoing)...[Text(duration==null?'语音':'${duration}″'),const SizedBox(width:9)],
+              if(loading)const SizedBox(width:18,height:18,child:CircularProgressIndicator(strokeWidth:2))
+              else Icon(active?Icons.graphic_eq_rounded:Icons.volume_up_rounded,size:24,color:const Color(0xFF202020)),
+              if(!outgoing)...[const SizedBox(width:9),Text(duration==null?'语音':'${duration}″')],
+            ]))),
+          if(current&&voice!.playing)SizedBox(width:width,child:LinearProgressIndicator(value:voice!.fraction,minHeight:2,color:const Color(0xFF159B57))),
+          if(state!=null&&!state.complete)SizedBox(width:width,child:TransferStatus(progress:state)),
+        ]);
+      }
+      content=voice==null?audio():ListenableBuilder(listenable:voice!,builder:(_,__)=>audio());
     } else if(media) {
       content=ClipRRect(borderRadius:BorderRadius.circular(7),child:ConstrainedBox(
         constraints:BoxConstraints(maxWidth:w*.58,maxHeight:230,minWidth:116,minHeight:86),

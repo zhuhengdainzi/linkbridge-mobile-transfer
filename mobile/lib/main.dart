@@ -17,6 +17,7 @@ import 'services/media_preview.dart';
 import 'widgets/chat_message.dart';
 import 'widgets/attachment_panel.dart';
 import 'widgets/media_viewer.dart';
+import 'services/voice_playback.dart';
 import 'widgets/input_dialogs.dart';
 import 'widgets/connection_notice.dart';
 import 'widgets/latest_message_list.dart';
@@ -37,28 +38,33 @@ import 'services/update_service.dart';
 import 'services/update_download_service.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+typedef PeerConnector = Future<ConnectedPeer> Function(Pairing pairing,
+    {List<Uri>? relayOrigins,String? phoneCredential});
+
 void main() => runApp(const LinkBridgeApp());
 
 class LinkBridgeApp extends StatelessWidget {
-  const LinkBridgeApp({super.key, this.autoCheckUpdates = true, this.autoConnect = true, this.directory});
+  const LinkBridgeApp({super.key, this.autoCheckUpdates = true, this.autoConnect = true, this.directory,this.connector=ConnectionRouter.connect});
   final bool autoConnect;
   final DeviceDirectory? directory;
+  final PeerConnector connector;
   final bool autoCheckUpdates;
   @override
   Widget build(BuildContext context) => MaterialApp(
         debugShowCheckedModeBanner: false,
         title: 'LinkBridge',
         theme: ThemeData(colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF2766D2)), useMaterial3: true, scaffoldBackgroundColor: const Color(0xFFEEF3F9), inputDecorationTheme: const InputDecorationTheme(filled: true, fillColor: Color(0xFFF4F7FB), border: OutlineInputBorder(borderSide: BorderSide.none, borderRadius: BorderRadius.all(Radius.circular(14))))),
-        home: TransferPage(autoCheckUpdates: autoCheckUpdates, autoConnect:autoConnect, directory:directory),
+        home: TransferPage(autoCheckUpdates: autoCheckUpdates, autoConnect:autoConnect, directory:directory,connector:connector),
       );
 }
 
 /// Root device directory and chat router. Each remembered peer owns its own
 /// mounted chat/session so switching screens never redirects a running transfer.
 class TransferPage extends StatefulWidget {
-  const TransferPage({super.key,this.autoCheckUpdates=true,this.autoConnect=true,this.directory});
+  const TransferPage({super.key,this.autoCheckUpdates=true,this.autoConnect=true,this.directory,this.connector=ConnectionRouter.connect});
   final bool autoCheckUpdates,autoConnect;
   final DeviceDirectory? directory;
+  final PeerConnector connector;
   @override State<TransferPage> createState()=>_TransferPageState();
 }
 class _PeerSummary {
@@ -81,7 +87,8 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
   UpdateInfo? _availableUpdate;
   double? _updateProgress;
   final List<OutgoingAttachment> _shared=[];
-  bool _choosingShare=false;
+  bool _choosingShare=false,_readingShared=false,_readShareAgain=false;
+  bool _sharePromptPending=false,_sharePromptScheduled=false;
 
   @override void initState(){
     super.initState();
@@ -101,20 +108,42 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
     _connectionNotice.clear();
     super.dispose();
   }
+  void _scheduleSharePrompt(){
+    if(!mounted||_loading||_choosingShare||_sharePromptScheduled||
+        !_sharePromptPending||_shared.isEmpty||_peers.isEmpty)return;
+    _sharePromptScheduled=true;
+    WidgetsBinding.instance.addPostFrameCallback((_){
+      _sharePromptScheduled=false;
+      if(mounted)unawaited(_chooseShare());
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
   Future<void> _readShared() async {
+    if(_readingShared){_readShareAgain=true;return;}
+    _readingShared=true;
     try{
-      final inbox=ShareInbox();
-      final added=await inbox.take();
-      if(!mounted)return;
-      if(inbox.warning!=null)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(inbox.warning!)));
-      if(added.isEmpty)return;
-      setState((){_shared.addAll(added);_selected=null;});
-      if(_peers.isNotEmpty)WidgetsBinding.instance.addPostFrameCallback((_){if(mounted)unawaited(_chooseShare());});
-    }catch(_){}
+      do{
+        _readShareAgain=false;
+        final inbox=ShareInbox();
+        final added=await inbox.take();
+        if(!mounted)return;
+        if(inbox.warning!=null)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(inbox.warning!)));
+        if(added.isNotEmpty){
+          // Native callbacks may arrive before the remembered computers have loaded.
+          // Keep the request pending until the directory is ready.
+          setState((){_shared.addAll(added);if(!_choosingShare)_selected=null;_sharePromptPending=true;});
+        }
+      }while(_readShareAgain&&mounted);
+    }catch(_){
+      if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('无法读取分享文件，请重新分享。')));
+    }finally{
+      _readingShared=false;
+      _scheduleSharePrompt();
+    }
   }
   Future<void> _chooseShare() async {
-    if(_choosingShare||_shared.isEmpty||_peers.isEmpty)return;
-    _choosingShare=true;
+    if(_choosingShare||_loading||_shared.isEmpty||_peers.isEmpty)return;
+    _choosingShare=true;_sharePromptPending=false;
     final batch=List<OutgoingAttachment>.of(_shared);
     try {
       final peer=await showDialog<SavedComputer>(context:context,builder:(ctx)=>SimpleDialog(
@@ -125,15 +154,31 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
       _open(peer.id);
       await WidgetsBinding.instance.endOfFrame;
       final chat=_chatKeys[peer.id]?.currentState;
-      if(chat==null||!mounted)return;
-      if(chat._groupId!=null){
-        await chat._selectConversation(null);
-        if(chat._groupId!=null)return;
+      var accepted=0;
+      if(chat!=null&&mounted&&chat._shareBusy){
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+          content:Text('正在等待电脑连接或同步完成，分享文件将自动开始发送。')));
       }
-      await chat._sendImported(batch,(attachment){
-        if(mounted)setState(()=>_shared.remove(attachment));
-      });
-    }finally{_choosingShare=false;}
+      if(chat!=null&&mounted&&await chat._waitForImportedSlot()){
+        if(chat._groupId!=null)await chat._selectConversation(null);
+        if(mounted&&chat._groupId==null&&_selected==peer.id){
+          await chat._sendImported(batch,(attachment){
+            accepted++;
+            if(mounted)setState(()=>_shared.remove(attachment));
+          });
+        }
+      }
+      if(mounted&&accepted<batch.length){
+        // Failed-to-start transfers remain in the inbox. Do not silently leave
+        // the user in an empty chat with the only retry control hidden.
+        if(accepted==0&&_selected==peer.id)_back();
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content:Text('仍有 ${batch.length-accepted} 个分享文件未进入发送队列，已保留，可从电脑列表重试。')));
+      }
+    }finally{
+      _choosingShare=false;
+      _scheduleSharePrompt();
+    }
   }
   Future<void> _restoreDirectory() async {
     try {
@@ -143,7 +188,7 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
       final records=await _directory.load();if(mounted)setState(()=>_peers=records);
     }
     catch(_){if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('无法读取已配对电脑，请重新扫码。')));}
-    finally{if(mounted)setState(()=>_loading=false);}
+    finally{if(mounted){setState(()=>_loading=false);_scheduleSharePrompt();}}
   }
   Future<void> _save() async{
     try{await _directory.save(List.of(_peers));}catch(_){if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('设备列表未能保存，请稍后重试。')));}
@@ -195,7 +240,7 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
         _selected=pairing.pin;
       });
       await _save();
-      if(mounted) _chatKeys[pairing.pin]?.currentState?._usePairing(pairing);
+      if(mounted){_chatKeys[pairing.pin]?.currentState?._usePairing(pairing);_scheduleSharePrompt();}
     }catch(e){if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text('配对失败：$e')));}
   }
   Future<void> _scan() async {
@@ -269,7 +314,7 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
           const SizedBox(width:10),OutlinedButton(onPressed:_loading?null:_pair,child:const Text('手动配对')),
         ]),
       ])),
-      if(_shared.isNotEmpty)ListTile(leading:const Icon(Icons.share,color:Color(0xFF2766D2)),title:Text('待发送分享文件（${_shared.length}）'),subtitle:Text(_peers.isEmpty?'请先添加电脑':'选择电脑直接发送'),onTap:_peers.isEmpty?null:_chooseShare,trailing:IconButton(tooltip:'取消分享',icon:const Icon(Icons.close),onPressed:()=>setState(()=>_shared.clear()))),
+      if(_shared.isNotEmpty)ListTile(leading:const Icon(Icons.share,color:Color(0xFF2766D2)),title:Text('待发送分享文件（${_shared.length}）'),subtitle:Text(_peers.isEmpty?'请先添加电脑':'选择电脑直接发送'),onTap:_peers.isEmpty?null:_chooseShare,trailing:IconButton(tooltip:'取消分享',icon:const Icon(Icons.close),onPressed:()=>setState((){_shared.clear();_sharePromptPending=false;}))),
       if(_updateProgress!=null)Padding(padding:const EdgeInsets.all(12),child:Column(children:[Text('正在下载新版 ${(_updateProgress!*100).toStringAsFixed(0)}%'),LinearProgressIndicator(value:_updateProgress)])),
       if(_availableUpdate!=null&&_updateProgress==null)TextButton.icon(onPressed:()=>_checkUpdate(true),icon:const Icon(Icons.system_update_alt),label:Text('发现新版 ${_availableUpdate!.version}')),
       Expanded(child:_loading?const Center(child:CircularProgressIndicator()):_peers.isEmpty?const Center(child:Column(mainAxisSize:MainAxisSize.min,children:[
@@ -301,7 +346,7 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
     return PopScope(canPop:selected<0,onPopInvokedWithResult:(didPop,result){if(!didPop&&selected>=0)_back();},child:IndexedStack(index:selected+1,children:[
       _directoryPage(),
       for(final peer in _peers)_DeviceChatPage(key:_chatKeys.putIfAbsent(peer.id,()=>GlobalKey<_DeviceChatPageState>()),record:peer,
-        active:_selected==peer.id,autoConnect:widget.autoConnect,relaySettings:_relaySettings,onBack:_back,onUpdated:_peerUpdated,onSummary:_summary,onNotice:_peerNotice),
+        active:_selected==peer.id,autoConnect:widget.autoConnect,connector:widget.connector,relaySettings:_relaySettings,onBack:_back,onUpdated:_peerUpdated,onSummary:_summary,onNotice:_peerNotice),
     ]));
   }
 
@@ -439,9 +484,10 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
 }
 
 class _DeviceChatPage extends StatefulWidget {
-  const _DeviceChatPage({super.key,required this.record,required this.active,required this.autoConnect,required this.relaySettings,required this.onBack,required this.onUpdated,required this.onSummary,required this.onNotice});
+  const _DeviceChatPage({super.key,required this.record,required this.active,required this.autoConnect,required this.connector,required this.relaySettings,required this.onBack,required this.onUpdated,required this.onSummary,required this.onNotice});
   final SavedComputer record;
   final bool active,autoConnect;
+  final PeerConnector connector;
   final RelaySettings relaySettings;
   final VoidCallback onBack;
   final void Function(String,Pairing,String) onUpdated;
@@ -451,6 +497,7 @@ class _DeviceChatPage extends StatefulWidget {
 }
 class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObserver {
   final _message=TextEditingController();
+  final _voice=VoicePlayback();
   final _inputFocus=FocusNode();
   final _attachments=AttachmentPicker();
   final _storage=const FlutterSecureStorage();
@@ -523,13 +570,14 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
   }
   @override void didUpdateWidget(covariant _DeviceChatPage oldWidget){
     super.didUpdateWidget(oldWidget);
+    if(oldWidget.active&&!widget.active)unawaited(_voice.stop());
     if(oldWidget.relaySettings!=widget.relaySettings){_refreshFailures.reset();_cloudReady=false;_mailboxError=null;_nextCloudSync=DateTime.fromMillisecondsSinceEpoch(0);_nextDirectAttempt=DateTime.fromMillisecondsSinceEpoch(0);}
     if(!oldWidget.active&&widget.active&&widget.autoConnect)WidgetsBinding.instance.addPostFrameCallback((_) {if(mounted)unawaited(_refresh());});
   }
   @override void didChangeAppLifecycleState(AppLifecycleState state){
     _foreground=state==AppLifecycleState.resumed;
     if(_foreground&&widget.autoConnect){_ensureEvents();unawaited(_refresh());}
-    else {_service?.stopEvents();}
+    else {_service?.stopEvents();unawaited(_voice.stop());}
   }
   void _ensureEvents(){
     final service=_service;
@@ -571,7 +619,7 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
     try {
       final settings=widget.relaySettings;
       final credential=await PhoneIdentity.credential(pairing.pin);
-      final peer = await ConnectionRouter.connect(pairing,phoneCredential:credential,relayOrigins:settings.origins);
+      final peer = await widget.connector(pairing,phoneCredential:credential,relayOrigins:settings.origins);
       _phoneLabel=PhoneIdentity.shortId(credential);
       if (!mounted) { peer.service.close(); return; }
       _service?.close();
@@ -593,6 +641,7 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
   }
 
   void _resetConversation(String? group){
+    unawaited(_voice.stop());
     final previous=_conversationKey;
     _drafts[previous]=_message.text;
     _pendingByConversation[previous]=Map.of(_pending);
@@ -754,7 +803,7 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
     try{await _deliverMailbox(entry);}catch(e){if(mounted&&widget.active)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(e is MailboxException?e.toString():'消息已保存在手机待发送队列，稍后重试。')));}
   }
   bool get _useCloudSend=>_cloudOrigin!=null&&(_service==null||_service!.supportsClientItemId);
-  Future<void> _cloudFile(OutgoingAttachment a)async{
+  Future<void> _cloudFile(OutgoingAttachment a,{VoidCallback? onAccepted})async{
     final size=await a.file.length();
     if(size>LocalAttachmentStore.maxBytes)throw const FormatException('文件上限 512 MB');
     final digest=(await sha256.bind(a.file.openRead()).first).toString();
@@ -762,6 +811,7 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
     await _attachmentsOnDisk.rememberSent(item,a.file);
     final entry=MailboxJournalEntry(item,'queued',_cloudOrigin!.toString());
     await _saveMailboxEntry(entry);
+    onAccepted?.call();
     try{await _deliverMailbox(entry);}catch(e){if(mounted&&widget.active)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text(e is MailboxException?e.toString():'文件已保存在手机待发送队列，稍后重试。')));}
   }
   Future<void> _retryMailbox(MailboxJournalEntry entry)=>_task(()async{
@@ -960,12 +1010,13 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
     if(found.isEmpty){unawaited(_receiveQueued());return;}
     await _task(() async{await _receive(found.first);});
   }
-  Future<void> _sendOne(OutgoingAttachment a,{PendingFile? retry}) async {
-    if(_useCloudSend&&retry==null){await _cloudFile(a);return;}
+  Future<void> _sendOne(OutgoingAttachment a,{PendingFile? retry,VoidCallback? onAccepted}) async {
+    if(_useCloudSend&&retry==null){await _cloudFile(a,onAccepted:onAccepted);return;}
     final service=_service!;
     final pending=retry??PendingFile(TransferItem.pending('local-${DateTime.now().microsecondsSinceEpoch}-${_pendingCounter++}',a.name,await a.file.length()),a.file.path);
     if(!mounted)return;
     setState(()=>_pending[pending.item.id]=pending);
+    onAccepted?.call();
     _fileProgress(pending.item.id,'准备文件',0,pending.item.size,waiting:true);
     try{
       final sent=await service.sendFile(a.file,a.name,(count,total)=>_fileProgress(pending.item.id,count==total?'等待校验':'发送中',count,total,waiting:count==total));
@@ -1032,9 +1083,24 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
       }
     });
   }
-  Future<void> _sendImported(List<OutgoingAttachment> items,void Function(OutgoingAttachment) done)=>_task(()async{
-    for(final item in items){await _sendOne(item);done(item);}
-  },allowMailbox:true);
+  bool get _shareBusy=>_busy||_connecting||_refreshing||_cloudSyncing;
+  Future<bool> _waitForImportedSlot() async{
+    // Resuming and opening a remembered chat starts its normal reconnect and
+    // cloud sync. An explicit share must not be dropped just because they run.
+    for(var i=0;i<150&&mounted&&_foreground&&_shareBusy;i++){
+      await Future<void>.delayed(const Duration(milliseconds:200));
+    }
+    return mounted&&_foreground&&!_shareBusy;
+  }
+  Future<void> _sendImported(List<OutgoingAttachment> items,void Function(OutgoingAttachment) done) async{
+    if(!await _waitForImportedSlot()||!widget.active||_groupId!=null)return;
+    await _task(()async{
+      for(final item in items){
+        if(!mounted||_groupId!=null)break;
+        await _sendOne(item,onAccepted:()=>done(item));
+      }
+    },allowMailbox:true);
+  }
   Future<void> _sendAttachments(List<OutgoingAttachment> picked) async {
     if(picked.isEmpty)return;
     await _task(() async {for(final a in picked){await _sendOne(a);}},allowMailbox:true);
@@ -1167,9 +1233,15 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
   },requireConnection:false);
 
   Future<void> _openFile(TransferItem item,{bool saveOnly=false}) => _task(() async {
+    final kind=MediaPreview.kind(item.name);
+    if(!saveOnly&&kind==ChatMediaKind.audio&&await _voice.toggleIfCurrent(item.id))return;
+    if(!saveOnly)await _voice.stop();
     final file = await _resolveAttachment(item);
     if (!mounted||!widget.active) return;
-    final kind=MediaPreview.kind(item.name);
+    if(!saveOnly&&kind==ChatMediaKind.audio){
+      await _voice.play(item.id,file);
+      return;
+    }
     if(!saveOnly&&(kind==ChatMediaKind.image||kind==ChatMediaKind.video||kind==ChatMediaKind.audio)){
       await Navigator.of(context).push(MaterialPageRoute(builder:(_)=>MediaViewer(file:file,name:item.name,kind:kind)));
       return;
@@ -1196,6 +1268,7 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _timer?.cancel();
+    _voice.dispose();
     _inputFocus.dispose();
     _service?.close();
     _message.dispose();
@@ -1235,7 +1308,7 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
               final t=x.time.toLocal();
               return Column(key:ValueKey(x.id),children:[
                 if(stamp)Padding(padding:const EdgeInsets.symmetric(vertical:9),child:Text('${t.month}/${t.day}  ${t.hour.toString().padLeft(2,'0')}:${t.minute.toString().padLeft(2,'0')}',style:const TextStyle(color:Color(0xFF929292),fontSize:11))),
-                ChatMessage(key:ValueKey(x.id),item:x,preview:_preview(x),favorite:_favorites.contains(x.id),progress:_progressById[x.id],onOpen:(){final queued=_groupId==null?_mailboxEntries[x.id]:null;if(queued!=null&&queued.item.direction=='phone'&&(queued.state=='queued'||queued.state=='expired')){unawaited(_retryMailbox(queued));return;}final pending=_pending[x.id];if(pending!=null){if(_progressById[x.id]?.failed==true)unawaited(_retry(pending));}else if(!_busy)unawaited(_openFile(x));},onMenu:(){if(!_pending.containsKey(x.id)&&!_busy)unawaited(_messageMenu(x));})
+                ChatMessage(key:ValueKey(x.id),item:x,voice:_voice,preview:_preview(x),favorite:_favorites.contains(x.id),progress:_progressById[x.id],onOpen:(){final queued=_groupId==null?_mailboxEntries[x.id]:null;if(queued!=null&&queued.item.direction=='phone'&&(queued.state=='queued'||queued.state=='expired')){unawaited(_retryMailbox(queued));return;}final pending=_pending[x.id];if(pending!=null){if(_progressById[x.id]?.failed==true)unawaited(_retry(pending));}else if(!_busy)unawaited(_openFile(x));},onMenu:(){if(!_pending.containsKey(x.id)&&!_busy)unawaited(_messageMenu(x));})
               ]);
             }))),
       Container(color:const Color(0xFFF5F5F5),padding:const EdgeInsets.symmetric(horizontal:8,vertical:8),child:Row(crossAxisAlignment:CrossAxisAlignment.end,children:[

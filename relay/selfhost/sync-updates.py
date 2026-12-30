@@ -193,7 +193,7 @@ def download(open_url,asset,destination):
             fail('Source package digest or size mismatch')
         f.flush();os.fsync(f.fileno())
 
-def prune_verified(root,current_tag,keep=2):
+def prune_verified(root,current_tag,keep=1):
     """Prune older *mirror-only* dirs, never unknown directories or active version."""
     candidates=[]
     for child in root.iterdir():
@@ -210,7 +210,7 @@ def prune_verified(root,current_tag,keep=2):
         except (OSError,MirrorError):
             continue
     candidates.sort(reverse=True)
-    for _,child in candidates[max(keep,2):]:
+    for _,child in candidates[max(keep,1):]:
         if child.name!=current_tag:
             try:
                 shutil.rmtree(child)
