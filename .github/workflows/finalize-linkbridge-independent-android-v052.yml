@@ -1,0 +1,257 @@
+name: Publish explicitly independent Android 0.5.2 build
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: linkbridge-preview-v02
+  cancel-in-progress: false
+jobs:
+  finalize:
+    if: github.repository == 'zhuhengdainzi/linkbridge-mobile-transfer' && github.ref == 'refs/heads/main'
+    environment: linkbridge-android-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    outputs:
+      tag: ${{ steps.verify-source.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Verify actual successful build and source
+        id: verify-source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: 52863750247
+          SIGNED_SHA: b292b3096d7064924c3eb4545ca7fbd720479a97b5ec420f4f8d7c5d936f7ae4
+        run: |
+          set -euo pipefail
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]]
+          [[ "$SIGNED_SHA" =~ ^[0-9a-f]{64}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" > "$RUNNER_TEMP/lb-run.json"
+          jq -e '.head_branch == "main" and .event == "workflow_dispatch" and .status == "completed" and .conclusion == "success" and (.path | startswith(".github/workflows/build.yml"))' "$RUNNER_TEMP/lb-run.json"
+          build_sha=$(jq -r '.head_sha' "$RUNNER_TEMP/lb-run.json")
+          [[ "$build_sha" =~ ^[0-9a-f]{40}$ ]]
+          test "$build_sha" = 9bdb6a6fb61213a390243b6e0a65e987286e500a
+          git merge-base --is-ancestor "$build_sha" HEAD
+          # A repair to this verification workflow alone may occur after the successful build.
+          # Every application source, dependency, build workflow and other tracked file must remain identical.
+          git diff --exit-code "$build_sha" HEAD -- . ':(exclude).github/workflows/finalize-linkbridge-independent-android-v052.yml'
+          # Compare the tracked runtime files to the independently built checkout.
+          git ls-files -z mobile | python3 -c 'import sys, hashlib; from pathlib import Path; paths=sorted(p for p in sys.stdin.buffer.read().decode().split(chr(0)) if p and not p.startswith("mobile/test/") and p!="mobile/analysis_options.yaml"); print("".join(f"{hashlib.sha256(Path(p).read_bytes()).hexdigest()}  {p}\n" for p in paths),end="")' > "$RUNNER_TEMP/independent-source.sha256"
+          test "$(wc -l < "$RUNNER_TEMP/independent-source.sha256")" -eq 74
+          echo "2871d4f058ec0d3dde5e1c867b5e6d45f13e9e4263c7d292bdd830ea6b14f803  $RUNNER_TEMP/independent-source.sha256" | sha256sum -c -
+          echo "Verified exact application source tree from build $build_sha." 
+          version=$(sed -nE 's/^version: ([0-9]+\.[0-9]+\.[0-9]+)\+[0-9]+$/\1/p' mobile/pubspec.yaml)
+          test -n "$version"
+          tag="v$version-preview"
+          release_id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[] | select(.tag_name==\"$tag\" and .draft) | .id")
+          [[ "$release_id" =~ ^[0-9]+$ ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "release_id=$release_id" >> "$GITHUB_OUTPUT"
+          echo "build_sha=$build_sha" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v6
+        with:
+          name: windows-exe
+          run-id: 52863750247
+          github-token: ${{ github.token }}
+          path: verified-builds
+      - uses: actions/download-artifact@v6
+        with:
+          name: ios-ipa
+          run-id: 52863750247
+          github-token: ${{ github.token }}
+          path: verified-builds
+      - name: Prepare pinned official Android verification tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "${JAVA_HOME_21_X64:-}" && -x "$JAVA_HOME_21_X64/bin/java" ]]; then
+            export JAVA_HOME="$JAVA_HOME_21_X64"
+            export PATH="$JAVA_HOME/bin:$PATH"
+            echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+            echo "$JAVA_HOME/bin" >> "$GITHUB_PATH"
+          fi
+          export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$RUNNER_TEMP/android-sdk}}"
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
+          mkdir -p "$ANDROID_HOME/cmdline-tools"
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -x "$SDKMANAGER" ]]; then
+            curl -fsSL --retry 3 https://dl.google.com/android/repository/commandlinetools-linux-13114758_latest.zip -o "$RUNNER_TEMP/android-verify-tools.zip"
+            echo "5fdcc763663eefb86a5b8879697aa6088b041e70  $RUNNER_TEMP/android-verify-tools.zip" | sha1sum -c -
+            unzip -q "$RUNNER_TEMP/android-verify-tools.zip" -d "$RUNNER_TEMP/android-verify-tools"
+            mv "$RUNNER_TEMP/android-verify-tools/cmdline-tools" "$ANDROID_HOME/cmdline-tools/pinned"
+            SDKMANAGER="$ANDROID_HOME/cmdline-tools/pinned/bin/sdkmanager"
+          fi
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+          dirname "$SDKMANAGER" >> "$GITHUB_PATH"
+          yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" "build-tools;36.0.0"
+          test -x "$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          test -x "$(dirname "$SDKMANAGER")/apkanalyzer"
+          echo "LINKBRIDGE_APKANALYZER=$(dirname "$SDKMANAGER")/apkanalyzer" >> "$GITHUB_ENV"
+      - name: Verify independent Android build provenance and fixed signature
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.verify-source.outputs.tag }}
+          VERSION: ${{ steps.verify-source.outputs.version }}
+          SIGNED_SHA: b292b3096d7064924c3eb4545ca7fbd720479a97b5ec420f4f8d7c5d936f7ae4
+          LINKBRIDGE_ANDROID_CERT_SHA256: ${{ vars.LINKBRIDGE_ANDROID_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          name="LinkBridge-Android-arm64-v$VERSION.apk"
+          gh release download "$TAG" --pattern "$name" --dir verified-builds
+          printf '%s  %s\n' "$SIGNED_SHA" "verified-builds/$name" | sha256sum -c -
+          apksigner="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          apkanalyzer="$LINKBRIDGE_APKANALYZER"
+          test -x "$apksigner"
+          test -x "$apkanalyzer"
+          python3 mobile/configure_release_signing.py verify --apk "verified-builds/$name" --apksigner "$apksigner" --apkanalyzer "$apkanalyzer"
+          test "$("$apkanalyzer" manifest version-name "verified-builds/$name")" = "$VERSION"
+          test "$("$apkanalyzer" manifest application-id "verified-builds/$name")" = com.linkbridge.linkbridge
+          test "$("$apkanalyzer" manifest version-code "verified-builds/$name")" = 23
+          test "$(stat -c %s "verified-builds/$name")" = 36265060
+          test "$LINKBRIDGE_ANDROID_CERT_SHA256" = c7b7d1d7a9e990be1a2d5e7c2bc4544c5ea892e75ba0ebdee5bb68ec0fef88e9
+          "$apksigner" verify --verbose --print-certs "verified-builds/$name" | tee "$RUNNER_TEMP/apk-signature.txt"
+          grep -Fx 'Verified using v2 scheme (APK Signature Scheme v2): true' "$RUNNER_TEMP/apk-signature.txt"
+          python3 - <<'PYCODE'
+          import os, json, zipfile
+          from pathlib import Path
+          version = os.environ["VERSION"]
+          apk = Path("verified-builds") / f"LinkBridge-Android-arm64-v{version}.apk"
+          with zipfile.ZipFile(apk) as z:
+              assert z.testzip() is None
+              names = z.namelist()
+              assert len(set(names)) == len(names)
+              assert "lib/arm64-v8a/libapp.so" in names
+              assert "lib/arm64-v8a/libflutter.so" in names
+              # Flutter AOT and engine are arm64-only. Some third-party plugin
+              # libraries bundle auxiliary ABIs even in the arm64 build.
+              runtime = {n for n in names if n.startswith("lib/") and n.rsplit("/",1)[-1] in {"libapp.so","libflutter.so"}}
+              assert runtime == {"lib/arm64-v8a/libapp.so", "lib/arm64-v8a/libflutter.so"}
+              auxiliary = {n for n in names if n.startswith("lib/") and n.endswith(".so")} - runtime
+              plugin_libs = {"libbarhopper_v3.so", "libdartjni.so", "libimage_processing_util_jni.so", "libsurface_util_jni.so"}
+              expected_aux = {f"lib/{abi}/{lib}" for abi in ("arm64-v8a","armeabi-v7a","x86_64") for lib in plugin_libs}
+              assert auxiliary == expected_aux, "Unexpected auxiliary ABI content"
+          provenance = {
+              "version": "0.5.2+23",
+              "android": {
+                  "origin": "Independent cloud build, expressly owner-authorized. Not the signed payload of the GitHub CI unsigned APK.",
+                  "source_commit": "9bdb6a6fb61213a390243b6e0a65e987286e500a",
+                  "ci_source_commit": "9bdb6a6fb61213a390243b6e0a65e987286e500a",
+                  "tracked_runtime_sha256_manifest": "2871d4f058ec0d3dde5e1c867b5e6d45f13e9e4263c7d292bdd830ea6b14f803",
+                  "runtime_files": 74,
+                  "apk_sha256": os.environ["SIGNED_SHA"],
+                  "apk_bytes": 36265060,
+                  "cert_sha256": os.environ["LINKBRIDGE_ANDROID_CERT_SHA256"],
+                  "package": "com.linkbridge.linkbridge",
+                  "abi": "arm64-v8a", "auxiliary_plugin_abis": ["arm64-v8a", "armeabi-v7a", "x86_64"], "debuggable": False
+              },
+              "windows_ios_origin": "GitHub Actions successful run 52863750247, attempt 2"
+          }
+          Path("LinkBridge-0.5.2-build-provenance.json").write_text(json.dumps(provenance, indent=2)+"\n")
+          PYCODE
+          gh release upload "$TAG" LinkBridge-0.5.2-build-provenance.json --clobber
+          cp "verified-builds/$name" LinkBridge-Android-arm64.apk
+          gh release upload "$TAG" LinkBridge-Android-arm64.apk --clobber
+      - name: Publish only complete verified release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.verify-source.outputs.tag }}
+          RELEASE_ID: ${{ steps.verify-source.outputs.release_id }}
+          BUILD_SHA: ${{ steps.verify-source.outputs.build_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_ID" =~ ^[0-9]+$ ]]
+          export RELEASE_JSON="$RUNNER_TEMP/release.json"
+          export RELEASE_ASSETS="$RUNNER_TEMP/release-assets.json"
+          cat > "$RUNNER_TEMP/check_release.py" <<'PY'
+          import hashlib, json, os, sys
+          from pathlib import Path
+          tag = os.environ['TAG']
+          data = json.loads(Path(os.environ['RELEASE_JSON']).read_text())
+          assets = json.loads(Path(os.environ['RELEASE_ASSETS']).read_text())
+          assert data['tag_name'] == tag and str(data['id']) == os.environ['RELEASE_ID']
+          published = sys.argv[1] == 'published'
+          if published:
+              assert data['draft'] is False
+          v = tag.removeprefix('v').removesuffix('-preview')
+          pairs = {'LinkBridge-Windows-x64.exe':f'LinkBridge-Windows-x64-v{v}.exe','LinkBridge-Android-arm64.apk':f'LinkBridge-Android-arm64-v{v}.apk','LinkBridge-iOS-unsigned.ipa':f'LinkBridge-iOS-v{v}-unsigned.ipa'}
+          expected = {}
+          for alias, name in pairs.items():
+              with (Path('verified-builds') / name).open('rb') as f:
+                  digest = 'sha256:' + hashlib.file_digest(f, 'sha256').hexdigest()
+              size = (Path('verified-builds') / name).stat().st_size
+              assert size > 0
+              expected[alias] = expected[name] = (size, digest)
+          prefix = 'https://github.com/' + os.environ['GITHUB_REPOSITORY'] + '/releases/download/' + tag + '/'
+          selected = {}
+          for asset in assets:
+              name = asset['name']
+              if name not in expected:
+                  continue
+              assert name not in selected
+              size, digest = expected[name]
+              assert asset['state'] == 'uploaded' and asset['size'] == size, 'Incomplete or wrong-size release asset'
+              if asset.get('digest') is not None or published:
+                  assert asset.get('digest') == digest, 'Remote digest differs from verified CI artifact'
+              if published:
+                  assert asset['browser_download_url'] == prefix + name
+              selected[name] = {'name':name,'browser_download_url':prefix+name,'digest':digest,'size':size}
+          assert set(selected) == set(expected), 'Missing release assets'
+          if published:
+              p = Path('update.json')
+              def version(v): return tuple(map(int, v.removeprefix('v').split('-')[0].split('.')))
+              if p.exists() and version(json.loads(p.read_text())[0]['tag_name']) > version(tag):
+                  raise SystemExit('Refusing to downgrade update manifest')
+              p.write_text(json.dumps([{'tag_name':tag,'draft':False,'assets':sorted(selected.values(),key=lambda x:x['name'])}], indent=2) + '\n')
+          print('Validated release assets against verified CI Windows/iOS and pinned independent Android APK.')
+          PY
+          fetch_release() {
+            gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" > "$RELEASE_JSON" &&
+            gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?per_page=100" | jq 'add' > "$RELEASE_ASSETS"
+          }
+          retry_check() {
+            for attempt in $(seq 1 12); do
+              if fetch_release && python3 "$RUNNER_TEMP/check_release.py" "$1"; then return 0; fi
+              sleep 10
+            done
+            return 1
+          }
+          retry_check draft
+          if jq -e '.draft == true' "$RELEASE_JSON" >/dev/null; then
+            # Keep the source distinction visible on the public Release page.
+            jq -r '.body // ""' "$RELEASE_JSON" > "$RUNNER_TEMP/release-notes.md"
+            cat >> "$RUNNER_TEMP/release-notes.md" <<'NOTES'
+
+          ### Build provenance / 构建来源
+          Windows and iOS: GitHub Actions run 52863750247 (attempt 2).
+          Android: independently built from the matching application source on the cloud computer, with the fixed Release certificate. It is not the signed binary payload of the CI unsigned APK. The owner approved this separate origin; the exact APK SHA-256 and certificate fingerprint are recorded in the attached provenance JSON.
+          安卓为独立云端 Release 编译和固定签名，非 GitHub 未签名包的逐字节签名结果；版本、签名及完整性已验证。
+          NOTES
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" -F body=@"$RUNNER_TEMP/release-notes.md" -f tag_name="$TAG" -f target_commitish="$BUILD_SHA" --silent
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" -f tag_name="$TAG" -f target_commitish="$BUILD_SHA" -F draft=false --silent
+          fi
+          retry_check published
+          if [ -f update.json ]; then
+            git add update.json
+            if ! git diff --cached --quiet; then
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git commit -m "Publish verified LinkBridge update manifest"
+              git push origin HEAD:main
+            fi
+          fi
+  push-domestic-mirror:
+    needs: finalize
+    if: needs.finalize.result == 'success'
+    uses: ./.github/workflows/push-update-mirror.yml
+    with:
+      tag: ${{ needs.finalize.outputs.tag }}
+      stage_only: false
+    secrets:
+      LINKBRIDGE_UPDATE_PUSH_TOKEN: ${{ secrets.LINKBRIDGE_UPDATE_PUSH_TOKEN }}
