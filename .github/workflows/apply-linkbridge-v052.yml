@@ -1,0 +1,36 @@
+name: Apply reviewed LinkBridge 0.5.2 changes
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: linkbridge-preview-v02
+  cancel-in-progress: false
+jobs:
+  apply-reviewed-source:
+    if: github.repository == 'zhuhengdainzi/linkbridge-mobile-transfer' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+      - name: Verify reviewed patch and apply once
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          grep -qx 'version: 0.5.1+22' mobile/pubspec.yaml
+          printf '%s  %s\n' '5d4fcf5ba06c0edb5b38af8ba0dc57edb1f22c74ef8349b64e0e50257efb175b' '.github/workflows/linkbridge-v052-reviewed.patch' | sha256sum -c -
+          git apply --check .github/workflows/linkbridge-v052-reviewed.patch
+          git apply .github/workflows/linkbridge-v052-reviewed.patch
+          git diff --check
+          grep -qx 'version: 0.5.2+23' mobile/pubspec.yaml
+          python3 -B tests/windows_chat_ui.py
+          python3 -B mobile/test/android_release_signing_test.py
+          python3 -B relay/selfhost/sync-updates-test.py
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add desktop mobile relay README.md
+          git commit -m 'Release LinkBridge 0.5.2: fix shared files and improve inline media playback' -m 'Wait for peer synchronization before sending imported files; handle cold-start selection and keep failed-to-start attachments visible. Add inline voice playback, full-screen photo zoom and video controls with focused regression tests. Synchronize version 0.5.2 across clients. Change the server source retention default to one verified complete version, preserving safe atomic promotion and old active files on failure; the live server script requires deployment.'
+          git push origin HEAD:main
