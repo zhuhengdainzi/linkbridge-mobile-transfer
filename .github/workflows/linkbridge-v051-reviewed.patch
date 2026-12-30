@@ -1,0 +1,3053 @@
+diff --git a/.github/workflows/build.yml b/.github/workflows/build.yml
+index eb35fb3..8230f63 100644
+--- a/.github/workflows/build.yml
++++ b/.github/workflows/build.yml
+@@ -49,7 +49,7 @@ jobs:
+             test "$(gh release view "$TAG" --json isDraft --jq '.isDraft')" = true || { echo 'Version already published; bump version before distributing changed bytes.'; exit 1; }
+             gh release edit "$TAG" --target "${{ steps.source.outputs.sha }}"
+           else
+-            gh release create "$TAG" --target "${{ steps.source.outputs.sha }}" --draft --prerelease --title "LinkBridge $VERSION Preview" --notes 'Private encrypted offline mailbox with the self-hosted relay only; peer enrollment requires reactivation and an initial connection on upgraded devices. Group chats retain PC-online delivery. Mobile condensed progress and location cards; Windows clipboard file confirmation and enhanced image viewer. Verified domestic HTTPS update mirror with GitHub fallback. Real Windows EXE and Android/iOS build/tests gate the release. iOS IPA unsigned; physical device testing remains required.'
++            gh release create "$TAG" --target "${{ steps.source.outputs.sha }}" --draft --prerelease --title "LinkBridge $VERSION Preview" --notes 'Fix mobile relay dialog lifecycle, transient disconnect confirmation, message auto-scroll and video landscape playback. Windows offline conversation archive preserves history/credentials; video fullscreen and message auto-scroll. Both clients show verified connection state and a central five-second disconnect/recovery notice. Android non-debuggable release APK uses a persistent signing certificate: the first migration from old debug APKs may require reinstall; back up important data first. Three verified assets gate publication. iOS IPA unsigned; physical device testing remains required.'
+           fi
+           release_id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[] | select(.tag_name==\"$TAG\" and .draft) | .id")
+           [[ "$release_id" =~ ^[0-9]+$ ]]
+@@ -186,6 +186,7 @@ jobs:
+   android:
+     needs: prepare-release
+     if: inputs.platform == 'all' || inputs.platform == 'android' || inputs.platform == 'mobile' || inputs.platform == 'desktop-android'
++    environment: linkbridge-android-release
+     env:
+       VERSION: ${{ needs.prepare-release.outputs.version }}
+       TAG: ${{ needs.prepare-release.outputs.tag }}
+@@ -238,6 +239,7 @@ jobs:
+           python bootstrap.py
+           python3 ../tests/native_share.py
+           flutter pub get
++          python3 -B test/android_release_signing_test.py
+           flutter analyze --no-fatal-infos
+           flutter test
+       - uses: actions/setup-dotnet@v5
+@@ -282,12 +284,24 @@ jobs:
+           dotnet run --project desktop/LinkBridge.Host -c Release --no-build -- --test-offline-mailbox
+           cd mobile
+           flutter test test/offline_mailbox_test.dart
+-      - name: Compile and verify Android APK
++      - name: Compile and verify signed Android Release APK
++        env:
++          LINKBRIDGE_ANDROID_KEYSTORE_B64: ${{ secrets.LINKBRIDGE_ANDROID_KEYSTORE_B64 }}
++          LINKBRIDGE_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.LINKBRIDGE_ANDROID_KEYSTORE_PASSWORD }}
++          LINKBRIDGE_ANDROID_CERT_SHA256: ${{ vars.LINKBRIDGE_ANDROID_CERT_SHA256 }}
+         run: |
++          set -euo pipefail
++          test "$GITHUB_EVENT_NAME" = workflow_dispatch
++          test "$GITHUB_REF" = refs/heads/main
+           cd mobile
+-          flutter build apk --debug --target-platform android-arm64
+-          cp build/app/outputs/flutter-apk/app-debug.apk "../LinkBridge-Android-arm64-v$VERSION.apk"
+-          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose "../LinkBridge-Android-arm64-v$VERSION.apk"
++          export LINKBRIDGE_ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/linkbridge-release.p12"
++          umask 077
++          trap 'rm -f "$LINKBRIDGE_ANDROID_KEYSTORE_PATH"' EXIT
++          python3 configure_release_signing.py prepare --keystore "$LINKBRIDGE_ANDROID_KEYSTORE_PATH"
++          unset LINKBRIDGE_ANDROID_KEYSTORE_B64
++          flutter build apk --release --target-platform android-arm64
++          cp build/app/outputs/flutter-apk/app-release.apk "../LinkBridge-Android-arm64-v$VERSION.apk"
++          python3 configure_release_signing.py verify --apk "../LinkBridge-Android-arm64-v$VERSION.apk" --apksigner "$ANDROID_HOME/build-tools/36.0.0/apksigner" --apkanalyzer "$(command -v apkanalyzer)"
+           cp "../LinkBridge-Android-arm64-v$VERSION.apk" ../LinkBridge-Android-arm64.apk
+       - uses: actions/upload-artifact@v7
+         with:
+diff --git a/README.md b/README.md
+index d114f6e..6e20a37 100644
+--- a/README.md
++++ b/README.md
+@@ -121,3 +121,12 @@ Windows 传输记录改为微信式聊天气泡，电脑发出消息右侧浅绿
+ - 自建服务器默认邮箱总容量为 2 GiB，保存 7 天；已确认接收的密文最多再保留 24 小时。用户可根据服务器容量调整，建议持续观察磁盘和公网流量。云端已提交消息与本地删除不是撤回；清理云端按确认/有效期处理。
+ - 手机传输进度显示在卡片内，图像/视频使用环形进度；位置消息有独立详情及系统地图入口。Windows 文件/剪贴板图片粘贴须明确确认接收会话，普通文字粘贴不受影响。图片原图查看器支持适应窗口、原始比例、缩放、平移和前后切换。
+ - 三端安装包仍由 GitHub Actions 构建；国内镜像仅复制三端通过验证的完整发布，严格校验版本、文件名、字节数及 SHA-256，原子更新清单。新版优先使用 https://hengnuoan.cn/linkbridge/updates/ ，GitHub 官方项目地址为备用。旧版首次切换下载源时可手动下载新版；iOS IPA 仍需用户签名。
++
++## 0.5.1 Preview：连接稳定性、会话与视频体验
++
++- 修复手机自建中转设置窗口销毁输入控制器过早引发的 Flutter 红屏问题。已在线的暂时性网络超时首次保留连接，连续第二次失败才标记离线；认证和证书错误不放宽。
++- 手机与 Windows 当前会话新增消息自动滚动到底部，既有传输进度和其他会话不干扰；手机视频支持横屏全屏，Windows 视频支持全屏和 Esc 退出。
++- Windows 可右键归档/恢复离线设备会话，保留聊天、配对与云端离线邮箱；原设备认证重连或收到新消息时重新显示。不会按设备名自动合并。
++- 手机和电脑明确显示连接中、连接检测、在线及离线；当前会话确认掉线或恢复时，居中提示5秒后自动消失，不阻塞交互。云端暂存状态与设备在线状态分开。
++- Android 使用长期固定发布证书构建 Release APK。早期 Debug APK 签名不同，首次迁移可能无法覆盖安装；先保留重要文件与记录，不要盲目卸载。后续同签名覆盖更新保留安装标识。
++- iOS 仍提供未签名 IPA，三端真机实际通信须验证。
+diff --git a/desktop/LinkBridge.Core/ConnectionPresence.cs b/desktop/LinkBridge.Core/ConnectionPresence.cs
+new file mode 100644
+index 0000000..5ba3667
+--- /dev/null
++++ b/desktop/LinkBridge.Core/ConnectionPresence.cs
+@@ -0,0 +1,28 @@
++namespace LinkBridge.Core;
++
++public enum PhonePresence { Offline, Checking, Online }
++public enum CloudMailboxAvailability { Disabled, NeedsFirstConnection, Checking, Available, Unavailable, CapacityFull }
++
++/// <summary>Only notify transitions of the selected private conversation.
++/// Checking is an honest temporary observation, not a confirmed disconnect.</summary>
++public sealed class ConnectionNoticeTracker
++{
++    public static readonly TimeSpan DisplayDuration=TimeSpan.FromSeconds(5);
++    private string? conversation;
++    private PhonePresence? confirmed;
++    public string? Observe(string? id,bool isGroup,PhonePresence presence)
++    {
++        if(id!=conversation||isGroup||id is null)
++        {
++            conversation=id;
++            confirmed=isGroup||id is null||presence==PhonePresence.Checking?null:presence;
++            return null;
++        }
++        if(presence==PhonePresence.Checking)return null;
++        string? message=null;
++        if(confirmed is not null&&confirmed!=presence)
++            message=presence==PhonePresence.Online?"手机连接已恢复":"手机已离线";
++        confirmed=presence;
++        return message;
++    }
++}
+diff --git a/desktop/LinkBridge.Core/LinkService.cs b/desktop/LinkBridge.Core/LinkService.cs
+index 2c162a8..f16ec35 100644
+--- a/desktop/LinkBridge.Core/LinkService.cs
++++ b/desktop/LinkBridge.Core/LinkService.cs
+@@ -21,6 +21,13 @@ public sealed class LinkService : IAsyncDisposable
+     private readonly string offlineRoot;
+     private OfflineMailboxService? offlineMailbox;
+     public bool OfflineEnabled=>offlineMailbox is not null;
++    public CloudMailboxAvailability OfflineAvailabilityFor(string id)
++    {
++        var mailbox=offlineMailbox;
++        if(mailbox is null||id==PhoneDirectory.LegacyId)return CloudMailboxAvailability.Disabled;
++        if(Phones.Mailbox(id) is null)return CloudMailboxAvailability.NeedsFirstConnection;
++        return mailbox.AvailabilityFor(id);
++    }
+     public string OfflineStatus=>offlineMailbox is null?"离线暂存未启用（升级后需重新激活自建服务器）":
+         offlineMailbox.HasServerContact?"云端离线暂存已启用":"云端离线暂存已启用 · 等待服务器或手机首次连接";
+     public Uri? CustomRelayEndpoint { get; private set; }
+@@ -119,7 +126,7 @@ public sealed class LinkService : IAsyncDisposable
+             IDisposable lease;
+             try {
+                 var credential = context.Request.Headers.ContainsKey("X-LinkBridge-Phone") ? context.Request.Headers["X-LinkBridge-Phone"].ToString() : null;
+-                lease=Phones.Begin(credential,context.Request.Headers["X-LinkBridge-Platform"].ToString(),context.Request.Path=="/api/health",out var store);
++                lease=Phones.Begin(credential,context.Request.Headers["X-LinkBridge-Platform"].ToString(),context.Request.Path=="/api/health",out var store,eventChannel:context.Request.Path=="/api/events");
+                 context.Items["phone-store"]=store;
+                 var id=credential is null?PhoneDirectory.LegacyId:PhoneDirectory.DeviceId(credential);
+                 context.Items["phone-id"]=id;
+diff --git a/desktop/LinkBridge.Core/OfflineMailboxService.cs b/desktop/LinkBridge.Core/OfflineMailboxService.cs
+index 73a6077..595d68d 100644
+--- a/desktop/LinkBridge.Core/OfflineMailboxService.cs
++++ b/desktop/LinkBridge.Core/OfflineMailboxService.cs
+@@ -21,6 +21,21 @@ public sealed class OfflineMailboxService : IAsyncDisposable
+     private readonly Task runner;
+     private readonly ConcurrentDictionary<string,bool> registered=new();
+     private volatile bool hasServerContact;
++    private sealed record PeerCheck(CloudMailboxAvailability State,DateTimeOffset At);
++    private readonly ConcurrentDictionary<string,PeerCheck> peerChecks=new();
++    // A different peer's successful request is not evidence this peer can queue.
++    public CloudMailboxAvailability AvailabilityFor(string peer)
++    {
++        return peerChecks.TryGetValue(peer,out var check)&&DateTimeOffset.UtcNow-check.At<=TimeSpan.FromSeconds(25)
++            ?check.State:CloudMailboxAvailability.Checking;
++    }
++    private void SetPeerCheck(string peer,CloudMailboxAvailability state)=>peerChecks[peer]=new(state,DateTimeOffset.UtcNow);
++    private void ConfirmPeerContact(string peer)
++    {
++        var now=DateTimeOffset.UtcNow;
++        peerChecks.AddOrUpdate(peer,new PeerCheck(CloudMailboxAvailability.Available,now),
++            (_,old)=>new PeerCheck(old.State==CloudMailboxAvailability.CapacityFull?old.State:CloudMailboxAvailability.Available,now));
++    }
+     public bool HasServerContact=>hasServerContact;
+     private sealed record Receipt(string Stage,DateTimeOffset Time);
+     public OfflineMailboxService(PhoneDirectory phones,OfflineMailboxClient client,DateTimeOffset enabledSince,string stateRoot)
+@@ -65,7 +80,7 @@ public sealed class OfflineMailboxService : IAsyncDisposable
+                     try{await SyncAsync(phone,ct);}
+                     catch(OperationCanceledException) when(ct.IsCancellationRequested){throw;}
+                     catch(Exception){
+-                        registered.TryRemove(phone.Id,out _);hasServerContact=false;error=true;
++                        registered.TryRemove(phone.Id,out _);hasServerContact=false;error=true;SetPeerCheck(phone.Id,CloudMailboxAvailability.Unavailable);
+                         foreach(var item in phone.Store.AllItems().Where(x=>x.Direction=="pc"&&x.Time>=enabledSince)){
+                             try{if(Load(phone.Id,item.Id)?.Stage is not ("delivered" or "expired")&&!phone.Store.HasDirectReceipt(item.Id))
+                                 phone.Store.ReportOffline(item.Id,"云端连接失败 · 本地记录保留",0,item.Kind=="text"?1:item.Size,false,true);
+@@ -95,7 +110,7 @@ public sealed class OfflineMailboxService : IAsyncDisposable
+         }
+         // Receive first; acknowledgement is after verified durable save.
+         var incoming=await client.ListIncomingAsync(peer,ct);
+-        hasServerContact=true;
++        hasServerContact=true;ConfirmPeerContact(peer.Id);
+         foreach(var manifest in incoming){
+             try{await client.ImportAsync(peer,manifest,store,ct);}
+             catch(OperationCanceledException) when(ct.IsCancellationRequested){throw;}
+@@ -130,17 +145,20 @@ public sealed class OfflineMailboxService : IAsyncDisposable
+                 uploading=true;
+                 var uploaded=await client.UploadAsync(peer,item,item.Kind=="file"?store.FilePath(item):null,
+                     sent=>store.ReportOffline(item.Id,"云端上传中",sent,total,true),ct);
++                SetPeerCheck(peer.Id,CloudMailboxAvailability.Available);
+                 Save(peer.Id,item.Id,uploaded.Acked?"delivered":"committed");
+                 store.ReportOffline(item.Id,uploaded.Acked?"对方已接收":"云端待接收",total,total,false);
+             }catch(OperationCanceledException) when(ct.IsCancellationRequested){
+                 store.ReportOffline(item.Id,"本地待上传 · 稍后重试",0,total,false);throw;
+             }catch(HttpRequestException e){
++                SetPeerCheck(peer.Id,e.StatusCode==(HttpStatusCode)429?CloudMailboxAvailability.CapacityFull:CloudMailboxAvailability.Unavailable);
+                 string label=e.StatusCode==(HttpStatusCode)429?"云端容量不足 · 等待重试":"云端连接失败 · 等待重试";
+                 store.ReportOffline(item.Id,label,0,total,false,true);
+                 // Clear registration and let the bounded outer retry re-establish it
+                 // after server restart/revocation or a transient transport failure.
+                 if(e.StatusCode!= (HttpStatusCode)429)throw;
+             }catch(Exception){
++                SetPeerCheck(peer.Id,CloudMailboxAvailability.Unavailable);
+                 store.ReportOffline(item.Id,"云端上传失败 · 本地文件保留",0,total,false,true);
+             }finally{if(uploading)store.EndCloudUpload(item.Id);}
+         }
+diff --git a/desktop/LinkBridge.Core/PhoneDirectory.cs b/desktop/LinkBridge.Core/PhoneDirectory.cs
+index b6ea719..7c21eb7 100644
+--- a/desktop/LinkBridge.Core/PhoneDirectory.cs
++++ b/desktop/LinkBridge.Core/PhoneDirectory.cs
+@@ -10,6 +10,7 @@ public sealed class PhoneDirectory
+ {
+     public const string LegacyId = "legacy";
+     public static readonly TimeSpan OfflineAfter = TimeSpan.FromSeconds(45);
++    public static readonly TimeSpan CheckAfter = TimeSpan.FromSeconds(20);
+     private readonly object gate = new();
+     private readonly string root;
+     private readonly Dictionary<string, Entry> entries = new();
+@@ -24,11 +25,13 @@ public sealed class PhoneDirectory
+         public TransferStore Store = store;
+         public DateTimeOffset Seen;
+         public OfflinePeer? Mailbox;
+-        public int Active;
++        public int Active, EventChannels;
++        public bool EventChannelInterrupted;
++        public bool Archived;
+     }
+-    public sealed record Phone(string Id, string Name, bool Online, DateTimeOffset LastSeen, TransferStore Store, string Category="未分组")
++    public sealed record Phone(string Id, string Name, bool Online, DateTimeOffset LastSeen, TransferStore Store, string Category="未分组", bool Archived=false, PhonePresence Presence=PhonePresence.Offline)
+     {
+-        public string Display => Name + (Online ? " · 在线" : " · 离线");
++        public string Display => Name + (Presence==PhonePresence.Online?" · 在线":Presence==PhonePresence.Checking?" · 连接待确认":" · 离线");
+     }
+     public PhoneDirectory(string root, TransferStore legacy, Func<DateTimeOffset>? clock = null, string? pairingSecret = null)
+     {
+@@ -42,6 +45,7 @@ public sealed class PhoneDirectory
+             var name=File.Exists(Path.Combine(dir,"name.txt"))?File.ReadAllText(Path.Combine(dir,"name.txt")):"手机 "+id[..6];
+             var entry=Add(id,name,new TransferStore(Path.Combine(dir,"Transfers")));
+             if(File.Exists(Path.Combine(dir,"category.txt")))entry.Category=File.ReadAllText(Path.Combine(dir,"category.txt"));
++            entry.Archived=File.Exists(Path.Combine(dir,"archived.txt"));
+             try{
+                 var keyFile=Path.Combine(dir,"offline-peer.json");
+                 if(File.Exists(keyFile)){
+@@ -56,14 +60,74 @@ public sealed class PhoneDirectory
+         var e=new Entry(id,name,store);
+         entries.Add(id,e);
+         store.Changed+=()=>Changed?.Invoke();
++        store.IncomingAdded+=()=>RestoreOnActivity(e);
+         return e;
+     }
+     public Phone[] List()
+     {
+         lock(gate) return entries.Values.Where(e=>e.Id!=LegacyId||e.Seen!=default||e.Store.List().Length>0)
+-            .Select(e=>new Phone(e.Id,e.Name,e.Active>0||clock()-e.Seen<=OfflineAfter,e.Seen,e.Store,e.Category))
++            .Select(e=>new Phone(e.Id,e.Name,IsOnline(e),e.Seen,e.Store,e.Category,e.Archived,PresenceOf(e)))
+             .OrderBy(e=>e.Id==LegacyId).ThenBy(e=>e.Name).ThenBy(e=>e.Id).ToArray();
+     }
++    private bool IsOnline(Entry entry)=>entry.Active>0||clock()-entry.Seen<=OfflineAfter;
++    // Online remains unchanged for transfer routing/leases. Presence is an
++    // additional UI observation: a closed event channel or stale heartbeat is
++    // uncertain, not proof the mobile device is still online or reconnecting.
++    private PhonePresence PresenceOf(Entry entry)
++    {
++        if(entry.Active>0)return PhonePresence.Online;
++        if(entry.Seen==default||clock()-entry.Seen>OfflineAfter)return PhonePresence.Offline;
++        return entry.EventChannelInterrupted||clock()-entry.Seen>CheckAfter?PhonePresence.Checking:PhonePresence.Online;
++    }
++    public Phone[] Visible()=>List().Where(p=>!p.Archived).ToArray();
++    public Phone[] Archived()=>List().Where(p=>p.Archived).ToArray();
++    // Archive is a local presentation preference, not removal from the peer
++    // directory. The original store, keys, receipts and group membership stay in place.
++    public void Archive(string id)
++    {
++        if(id==LegacyId)throw new ArgumentException("旧版共用记录不能归档");
++        lock(gate)
++        {
++            var entry=entries.GetValueOrDefault(id)??throw new ArgumentException("手机不存在");
++            if(IsOnline(entry))throw new InvalidOperationException("手机当前在线，不能移出会话列表");
++            if(entry.Archived)return;
++            var file=Path.Combine(root,entry.Id,"archived.txt");
++            File.WriteAllText(file+".tmp","archived");
++            File.Move(file+".tmp",file,true);
++            entry.Archived=true;
++        }
++        Changed?.Invoke();
++    }
++    public void Restore(string id)
++    {
++        lock(gate)
++        {
++            var entry=entries.GetValueOrDefault(id)??throw new ArgumentException("手机不存在");
++            if(!entry.Archived)return;
++            RestoreLocked(entry);
++        }
++        Changed?.Invoke();
++    }
++    private void RestoreLocked(Entry entry)
++    {
++        File.Delete(Path.Combine(root,entry.Id,"archived.txt"));
++        entry.Archived=false;
++    }
++    private bool TryRestoreLocked(Entry entry)
++    {
++        if(!entry.Archived)return false;
++        // The UI preference must never block a cryptographically authenticated
++        // connection or a durable incoming message/receipt.
++        try{RestoreLocked(entry);return true;}
++        catch(IOException){entry.Archived=false;return true;}
++        catch(UnauthorizedAccessException){entry.Archived=false;return true;}
++    }
++    private void RestoreOnActivity(Entry entry)
++    {
++        bool restored;
++        lock(gate)restored=TryRestoreLocked(entry);
++        if(restored)Changed?.Invoke();
++    }
+     public OfflinePeer? Mailbox(string id){lock(gate)return entries.GetValueOrDefault(id)?.Mailbox;}
+     public TransferStore? Find(string id){lock(gate)return entries.GetValueOrDefault(id)?.Store;}
+     public string Name(string id){lock(gate)return entries.GetValueOrDefault(id)?.Name??"手机";}
+@@ -96,10 +160,12 @@ public sealed class PhoneDirectory
+         return targets.Length;
+     }
+     public static string DeviceId(string credential)=>Convert.ToHexString(SHA256.HashData(Encoding.ASCII.GetBytes(credential.ToLowerInvariant()))).ToLowerInvariant();
+-    public IDisposable Begin(string? credential,string? platform,bool health,out TransferStore store)
++    public IDisposable Begin(string? credential,string? platform,bool health,out TransferStore store,bool eventChannel=false)
+     {
+         Entry entry;
+         bool mailboxReady=false;
++        bool restored=false;
++        bool presenceChanged=false;
+         bool track=credential is not null || !health;
+         lock(gate)
+         {
+@@ -115,6 +181,8 @@ public sealed class PhoneDirectory
+                     File.WriteAllText(Path.Combine(dir,"name.txt"),name);
+                     entry=Add(id,name,new TransferStore(Path.Combine(dir,"Transfers")));
+                 }
++                // Called only after pairing-token and credential validation.
++                restored=TryRestoreLocked(entry);
+                 if(entry.Mailbox is null && pairingSecret is not null)
+                 {
+                     var derived=OfflinePeer.Derive(pairingSecret,credential);
+@@ -128,10 +196,27 @@ public sealed class PhoneDirectory
+                 }
+             }
+             store=entry.Store;
+-            if(track){entry.Seen=clock();entry.Active++;}
++            if(track){
++                var before=PresenceOf(entry);
++                entry.Seen=clock();entry.Active++;entry.EventChannelInterrupted=false;
++                if(eventChannel)entry.EventChannels++;
++                presenceChanged=before!=PresenceOf(entry);
++            }
+         }
+         if(mailboxReady)MailboxReady?.Invoke();
+-        return new Lease(()=>{if(track)lock(gate){entry.Active--;entry.Seen=clock();}});
++        if(restored||presenceChanged)Changed?.Invoke();
++        return new Lease(()=>{
++            if(!track)return;
++            bool changed;
++            lock(gate){
++                var before=PresenceOf(entry);
++                entry.Active--;entry.Seen=clock();
++                if(eventChannel){entry.EventChannels--;if(entry.EventChannels==0)entry.EventChannelInterrupted=true;}
++                else entry.EventChannelInterrupted=false;
++                changed=before!=PresenceOf(entry);
++            }
++            if(changed)Changed?.Invoke();
++        });
+     }
+     private sealed class Lease(Action release):IDisposable
+     {
+diff --git a/desktop/LinkBridge.Core/TransferStore.cs b/desktop/LinkBridge.Core/TransferStore.cs
+index 00f43d2..7157fba 100644
+--- a/desktop/LinkBridge.Core/TransferStore.cs
++++ b/desktop/LinkBridge.Core/TransferStore.cs
+@@ -18,6 +18,7 @@ public sealed class TransferStore
+     private readonly Dictionary<string,TransferProgress> cloudProgress = new();
+     public event Action? Changed;
+     public event Action? RecordsChanged;
++    internal event Action? IncomingAdded;
+     internal void NotifyRecordsChanged()=>RecordsChanged?.Invoke();
+     public string DirectoryPath => root;
+     public TransferStore(string path)
+@@ -197,6 +198,7 @@ public sealed class TransferStore
+             File.Move(final + ".tmp", final);
+             items.Add(item); pending.Remove(item.Id);
+         }
++        if(item.Direction=="phone")IncomingAdded?.Invoke();
+         RecordsChanged?.Invoke(); Changed?.Invoke(); return item;
+     }
+     public TransferItem AddText(string text, string direction, string? senderId=null, string? senderName=null)
+@@ -274,7 +276,7 @@ public sealed class TransferStore
+     {
+         ValidateIncoming(raw);
+         var item=raw with{PreviewSha256=null,DurationSeconds=null};
+-        string? temp=null;bool progressOwner=false;bool changed=false;
++        string? temp=null;bool progressOwner=false;bool changed=false;bool added=false;
+         try{
+             lock(gate){
+                 // Reject conflicting IDs immediately, but still verify a duplicate upload body below.
+@@ -314,7 +316,7 @@ public sealed class TransferStore
+                 if(same is not null){item=same;}
+                 else{
+                     WriteAtomic(Path.Combine(root,item.Id+".json"),JsonSerializer.Serialize(item,Json));
+-                    items.Add(item);
++                    items.Add(item);added=true;
+                 }
+                 if(progressOwner)pending.Remove(item.Id);
+                 changed=true;
+@@ -327,6 +329,7 @@ public sealed class TransferStore
+                 if(changed)Report(item.Id,"已接收",item.Size,item.Size,false);
+                 else if(Find(item.Id) is not null)Report(item.Id,"已接收",item.Size,item.Size,false);
+             }
++            if(added)IncomingAdded?.Invoke();
+             if(changed){RecordsChanged?.Invoke();Changed?.Invoke();}
+             else if(progressOwner)Changed?.Invoke();
+         }
+diff --git a/desktop/LinkBridge.Core/UpdateService.cs b/desktop/LinkBridge.Core/UpdateService.cs
+index a1983f6..fc1af7b 100644
+--- a/desktop/LinkBridge.Core/UpdateService.cs
++++ b/desktop/LinkBridge.Core/UpdateService.cs
+@@ -8,7 +8,7 @@ namespace LinkBridge.Core;
+ public sealed record UpdateInfo(Version Version, Uri Download, string Sha256, long Size);
+ public static class UpdateService
+ {
+-    public const string CurrentVersion = "0.5.0";
++    public const string CurrentVersion = "0.5.1";
+     public const string MirrorBase = "https://hengnuoan.cn/linkbridge/updates";
+     public const string MirrorFeed = MirrorBase + "/update.json";
+     public const string Repo = "https://github.com/zhuhengdainzi/linkbridge-mobile-transfer";
+diff --git a/desktop/LinkBridge.Host/GroupEventTest.cs b/desktop/LinkBridge.Host/GroupEventTest.cs
+index 7985f86..c88727b 100644
+--- a/desktop/LinkBridge.Host/GroupEventTest.cs
++++ b/desktop/LinkBridge.Host/GroupEventTest.cs
+@@ -72,7 +72,14 @@ internal static class GroupEventTest
+                 Check(await Next(ea)=="changed"&&await Next(eb)=="changed","revocation notified");
+                 using(var res=await gb.GetAsync("api/files/"+item.Id))Check(res.StatusCode==HttpStatusCode.Forbidden,"revoked member denied");
+                 Check((await gb.GetAsync("api/items")).StatusCode==HttpStatusCode.Forbidden,"revoked history denied");
+-                ea.Abort();eb.Abort();ec.Abort();
++                Check(host.Phones.List().Single(p=>p.Id==ids[0]).Presence==PhonePresence.Online,"real socket marks phone online");
++                ea.Abort();
++                for(int i=0;i<40&&host.Phones.List().Single(p=>p.Id==ids[0]).Presence!=PhonePresence.Checking;i++)await Task.Delay(100);
++                Check(host.Phones.List().Single(p=>p.Id==ids[0]) is {Presence:PhonePresence.Checking,Online:true},"real closed event channel quickly enters checking");
++                Check(host.Phones.List().Single(p=>p.Id==ids[1]).Presence==PhonePresence.Online,"unrelated live socket unaffected");
++                await a.GetStringAsync("api/health");
++                Check(host.Phones.List().Single(p=>p.Id==ids[0]).Presence==PhonePresence.Online,"real authenticated health request immediately recovers");
++                eb.Abort();ec.Abort();
+             }
+             await using(var restarted=new LinkService(root,17445)){
+                 Check(restarted.Groups.Find(groupId)?.Members.SequenceEqual([ids[0]])==true,"members persist");
+diff --git a/desktop/LinkBridge.Host/MultiPhoneTest.cs b/desktop/LinkBridge.Host/MultiPhoneTest.cs
+index 4c7dd00..cf20aed 100644
+--- a/desktop/LinkBridge.Host/MultiPhoneTest.cs
++++ b/desktop/LinkBridge.Host/MultiPhoneTest.cs
+@@ -61,7 +61,62 @@ internal static class MultiPhoneTest
+             Check(!directory.List().Single(x=>x.Id==aid).Online,"heartbeat expiry");
+             using(directory.Begin(a,"ios",true,out _)){}
+             Check(directory.List().Single(x=>x.Id==aid).Online,"reconnect same identity");
++            Check(directory.List().Count(x=>x.Id==aid)==1,"repeated pairing never duplicates the same credential");
++            try{directory.Archive(aid);throw new Exception("Archive accepted online phone");}catch(InvalidOperationException){}
++            try{directory.Archive(PhoneDirectory.LegacyId);throw new Exception("Archive accepted legacy store");}catch(ArgumentException){}
++            clock+=PhoneDirectory.OfflineAfter+TimeSpan.FromSeconds(1);
++            var originalStore=directory.Find(aid)!;
++            var originalPeer=directory.Mailbox(aid);
++            var originalIds=originalStore.List().Select(x=>x.Id).ToHashSet();
++            directory.Archive(aid);
++            Check(directory.Archived().Single().Id==aid&&!directory.Visible().Any(x=>x.Id==aid),"offline archiving hides only this card");
++            Check(directory.Visible().Any(x=>x.Id==bid)&&directory.List().Any(x=>x.Id==aid),"other device visible; mailbox peer still enumerable");
++            var restarted=new PhoneDirectory(Path.Combine(root,"Phones"),new TransferStore(Path.Combine(root,"Transfers")),()=>clock);
++            Check(restarted.Archived().Single().Id==aid&&restarted.Find(aid)!.List().Select(x=>x.Id).ToHashSet().SetEquals(originalIds),"archive persists and records preserved");
++            Check(originalPeer is not null&&restarted.Mailbox(aid)==originalPeer,"offline peer authentication/encryption material preserved");
++            restarted.Restore(aid);
++            Check(restarted.Visible().Count(x=>x.Id==aid)==1,"explicit restore preserves identity");
++            restarted.Archive(aid);
++            TransferStore restoredStore;
++            using(restarted.Begin(a,"android",true,out restoredStore))
++                Check(restoredStore==restarted.Find(aid)&&restarted.Visible().Count(x=>x.Id==aid)==1,"authenticated reconnect restores same store");
++            clock+=PhoneDirectory.OfflineAfter+TimeSpan.FromSeconds(1);
++            restarted.Archive(aid);
++            var newIncoming=new TransferItem(Guid.NewGuid().ToString("N"),"text","phone","offline incoming","",0,"",DateTimeOffset.UtcNow);
++            await restoredStore.ImportIncomingAsync(newIncoming,null,CancellationToken.None);
++            Check(restarted.Visible().Any(x=>x.Id==aid)&&restoredStore.Find(newIncoming.Id) is not null,"new offline incoming message restores archived chat");
++            restarted.Archive(aid);
++            await restoredStore.ImportIncomingAsync(newIncoming,null,CancellationToken.None);
++            Check(restarted.Archived().Any(x=>x.Id==aid),"duplicate delivery must not restore archived chat");
++            var outbound=restoredStore.AddText("queued (not incoming)","pc");
++            restoredStore.Report(outbound.Id,"queued",0,1,true);
++            Check(restarted.Archived().Any(x=>x.Id==aid),"outgoing or progress-only notification must not restore archived chat");
++            // Synthetic clock validates the UI observation without changing the
++            // original online lease used for transfer routing.
++            var presenceClock=DateTimeOffset.UtcNow;
++            var observed=new PhoneDirectory(Path.Combine(root,"presence"),new TransferStore(Path.Combine(root,"presence-legacy")),()=>presenceClock);
++            int events=0;observed.Changed+=()=>events++;
++            var ws=observed.Begin(a,"android",false,out _,eventChannel:true);
++            Check(observed.List().Single().Presence==PhonePresence.Online&&events==1,"authenticated event channel reports online immediately");
++            presenceClock+=TimeSpan.FromMinutes(2);
++            Check(observed.List().Single().Presence==PhonePresence.Online,"live event lease is not mistaken for stale heartbeat");
++            ws.Dispose();
++            Check(observed.List().Single() is {Presence:PhonePresence.Checking,Online:true}&&events==2,"closed event channel prompts confirmation immediately, original lease unchanged");
++            using(observed.Begin(a,"android",true,out _)){}
++            Check(observed.List().Single().Presence==PhonePresence.Online&&events==3,"authenticated heartbeat recovers immediately");
++            presenceClock+=PhoneDirectory.CheckAfter+TimeSpan.FromSeconds(1);
++            Check(observed.List().Single() is {Presence:PhonePresence.Checking,Online:true},"stale heartbeat marked uncertain, not offline yet");
++            presenceClock+=PhoneDirectory.OfflineAfter;
++            Check(observed.List().Single() is {Presence:PhonePresence.Offline,Online:false},"expired original lease is offline");
++            var notices=new ConnectionNoticeTracker();
++            Check(notices.Observe(aid,false,PhonePresence.Online)==null,"no notification when opening a chat");
++            Check(notices.Observe(aid,false,PhonePresence.Checking)==null&&notices.Observe(aid,false,PhonePresence.Offline)=="手机已离线","one confirmed disconnect notification");
++            Check(notices.Observe(aid,false,PhonePresence.Offline)==null&&notices.Observe(aid,false,PhonePresence.Online)=="手机连接已恢复"&&notices.Observe(aid,false,PhonePresence.Online)==null,"recovery once, duplicate states quiet");
++            Check(notices.Observe(bid,false,PhonePresence.Offline)==null&&notices.Observe("group:1",true,PhonePresence.Online)==null&&notices.Observe("group:1",true,PhonePresence.Offline)==null,"no other-chat/initial/group notification");
++            Check(ConnectionNoticeTracker.DisplayDuration==TimeSpan.FromSeconds(5),"five-second exact notice duration");
++            Console.WriteLine("PASS: live lease, immediate closed-channel checking, authenticated recovery, heartbeat expiry, only one current-chat disconnect/recovery notice, five-second duration.");
+             Console.WriteLine("PASS: two phones real pinned HTTPS, online expiry/reconnect, persisted identity/rename, scoped text/file/deletion, independent broadcast and concurrent verified downloads, legacy isolated.");
++            Console.WriteLine("PASS: repeated credentials do not duplicate; only offline phone is archivable, persistent archive preserves history and keys, same authenticated credential/new incoming restore, duplicates/progress leave archive intact.");
+         }finally{if(Directory.Exists(root))Directory.Delete(root,true);}
+     }
+     static void Check(bool ok,string message){if(!ok)throw new Exception("Multi-phone test: "+message);}
+diff --git a/desktop/LinkBridge.Host/OfflineMailboxTest.cs b/desktop/LinkBridge.Host/OfflineMailboxTest.cs
+index b53c4e7..65b7e14 100644
+--- a/desktop/LinkBridge.Host/OfflineMailboxTest.cs
++++ b/desktop/LinkBridge.Host/OfflineMailboxTest.cs
+@@ -147,6 +147,8 @@ internal static class OfflineMailboxTest
+             await UploadFromPhone(phone,codec,peer,mailbox,new TransferItem(stableFile,"file","phone","","stable.bin",payload.Length,digest,DateTimeOffset.UtcNow),payload);
+             service=new LinkService(temp,Port());await service.StartAsync(ct.Token);
+             store=service.Phones.Find(peer.Id)!;
++            service.Phones.Archive(peer.Id);
++            Check(service.Phones.Archived().Any(p=>p.Id==peer.Id)&&service.Phones.Mailbox(peer.Id)==peer,"Archived peer keys preserved");
+             pump=new OfflineMailboxService(service.Phones,Client(origin,room,host),since,Path.Combine(temp,"test-receipts"));
+             await WaitFor(async()=> (await Manifest(phone,HttpMethod.Get,mailbox+"/p2h/"+cloudText.Id)).Acked&&
+                 (await Manifest(phone,HttpMethod.Get,mailbox+"/p2h/"+cloudFile.Id)).Acked&&
+@@ -154,6 +156,10 @@ internal static class OfflineMailboxTest
+                 "Reverse import/receipt not completed");
+             Check(store.List().Count(x=>x.Id==stableText)==1&&store.List().Count(x=>x.Id==stableFile)==1&&store.Find(cloudText.Id)?.Text==cloudText.Text&&
+                 File.ReadAllBytes(store.FilePath(store.Find(cloudFile.Id)!)).SequenceEqual(payload),"Reverse durable import or dedup failed");
++            Check(service.Phones.Visible().Any(p=>p.Id==peer.Id),"Durable incoming mailbox record restores archived peer automatically");
++            Check(service.Phones.List().Single(p=>p.Id==peer.Id).Presence==PhonePresence.Offline,"cloud availability must not imply device online");
++            Check(pump.AvailabilityFor(peer.Id)==CloudMailboxAvailability.Available&&pump.AvailabilityFor(new string('a',64))==CloudMailboxAvailability.Checking,
++                "real successful peer mailbox contact is per-peer, does not imply other peers available");
+             await WaitFor(()=>Task.FromResult(store.DisplayList().Count(x=>(x.Item.Id==queued.Id||x.Item.Id==queuedFile.Id)&&x.Progress?.Label=="对方已接收")==2),
+                 "PC did not restore cloud delivery receipts");
+             Console.WriteLine("PASS: real HTTPS stable IDs; no historical upload; direct ACK honored; real relay PC->phone and phone->PC offline text/file; restart, dedup, durable verified ACK.");
+diff --git a/desktop/LinkBridge.Windows/LinkBridge.Windows.csproj b/desktop/LinkBridge.Windows/LinkBridge.Windows.csproj
+index e06a612..cbad595 100644
+--- a/desktop/LinkBridge.Windows/LinkBridge.Windows.csproj
++++ b/desktop/LinkBridge.Windows/LinkBridge.Windows.csproj
+@@ -1,5 +1,5 @@
+ <Project Sdk="Microsoft.NET.Sdk">
+-  <PropertyGroup><Version>0.5.0</Version><ApplicationIcon>Assets/LinkBridge.ico</ApplicationIcon><OutputType>WinExe</OutputType><TargetFramework>net10.0-windows</TargetFramework><UseWPF>true</UseWPF><EnableWindowsTargeting>true</EnableWindowsTargeting><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings></PropertyGroup>
++  <PropertyGroup><Version>0.5.1</Version><ApplicationIcon>Assets/LinkBridge.ico</ApplicationIcon><OutputType>WinExe</OutputType><TargetFramework>net10.0-windows</TargetFramework><UseWPF>true</UseWPF><EnableWindowsTargeting>true</EnableWindowsTargeting><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings></PropertyGroup>
+   <ItemGroup><Resource Include="Assets/LinkBridge.ico"/><Resource Include="Assets/LinkBridge.png"/></ItemGroup>
+   <ItemGroup><PackageReference Include="QRCoder" Version="1.6.0"/><ProjectReference Include="../LinkBridge.Core/LinkBridge.Core.csproj"/></ItemGroup>
+ </Project>
+diff --git a/desktop/LinkBridge.Windows/MainWindow.xaml b/desktop/LinkBridge.Windows/MainWindow.xaml
+index 5f8e34f..8202360 100644
+--- a/desktop/LinkBridge.Windows/MainWindow.xaml
++++ b/desktop/LinkBridge.Windows/MainWindow.xaml
+@@ -31,7 +31,7 @@
+           </Grid></DataTemplate></ListBox.ItemTemplate>
+         </ListBox>
+         <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto" MaxHeight="300"><StackPanel>
+-          <WrapPanel Margin="0,8,0,6"><Button Click="RenamePhone" Content="备注" Padding="9,5" Margin="2"/><Button Click="CategorizePhone" Content="分组" Padding="9,5" Margin="2"/><Button Click="ManageGroup" Content="群管理" Padding="9,5" Margin="2"/><Button Click="SendGroup" Content="群发" Padding="9,5" Margin="2"/></WrapPanel>
++          <WrapPanel Margin="0,8,0,6"><Button Click="RenamePhone" Content="备注" Padding="9,5" Margin="2"/><Button Click="CategorizePhone" Content="分组" Padding="9,5" Margin="2"/><Button Click="ManageGroup" Content="群管理" Padding="9,5" Margin="2"/><Button Click="SendGroup" Content="群发" Padding="9,5" Margin="2"/><Button x:Name="ArchivedChatButton" Click="RestoreArchivedChats" Content="已归档 (0)" Padding="9,5" Margin="2" ToolTip="恢复移出列表的设备，历史记录仍保留"/></WrapPanel>
+           <Expander Header="扫码添加手机 / 网络设置" IsExpanded="True" x:Name="PairingSection" FontWeight="SemiBold"><StackPanel Margin="0,9,0,0">
+           <TextBlock Text="扫码添加手机" FontSize="16" FontWeight="Bold"/>
+           <TextBlock Text="打开手机客户端，扫一扫即可配对" Foreground="#64748B" Margin="0,6,0,12"/>
+@@ -51,7 +51,7 @@
+       <Border Grid.Column="2" Background="White" CornerRadius="15" Padding="20" PreviewKeyDown="OnChatPreviewKeyDown">
+         <Grid>
+           <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+-          <DockPanel Margin="0,0,0,12"><Button DockPanel.Dock="Right" Content="右键分享" Click="EnableExplorerShare" ToolTip="启用资源管理器发送到 LinkBridge" Padding="12,7" Margin="6,0" VerticalAlignment="Center"/><Button DockPanel.Dock="Right" Content="清空记录" Click="ClearRecords" Padding="12,7" VerticalAlignment="Center"/><StackPanel><TextBlock x:Name="ChatTitle" Text="请选择手机会话" FontSize="20" FontWeight="Bold"/><TextBlock Text="拖入文件或 Ctrl+V 粘贴文件/图片 · 选中文字 Ctrl+C" Foreground="#64748B" Margin="0,5,0,0"/></StackPanel></DockPanel>
++          <DockPanel Margin="0,0,0,12"><Button DockPanel.Dock="Right" Content="右键分享" Click="EnableExplorerShare" ToolTip="启用资源管理器发送到 LinkBridge" Padding="12,7" Margin="6,0" VerticalAlignment="Center"/><Button DockPanel.Dock="Right" Content="清空记录" Click="ClearRecords" Padding="12,7" VerticalAlignment="Center"/><StackPanel><TextBlock x:Name="ChatTitle" Text="请选择手机会话" FontSize="20" FontWeight="Bold"/><TextBlock x:Name="ChatConnectionStatus" Text="请选择会话查看连接状态" FontSize="13" FontWeight="SemiBold" Foreground="#687B8A" Margin="0,4,0,0"/><TextBlock Text="拖入文件或 Ctrl+V 粘贴文件/图片 · 选中文字 Ctrl+C" Foreground="#64748B" Margin="0,5,0,0"/></StackPanel></DockPanel>
+           <ListView x:Name="History" Grid.Row="1" Background="#ECECEC" BorderThickness="0"
+                     ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                     ScrollViewer.VerticalScrollBarVisibility="Auto"
+@@ -173,5 +173,9 @@
+       </Border>
+     </Grid>
+     <Border Grid.Row="2" Background="#E2ECF7" CornerRadius="10" Padding="12,9" Margin="0,14,0,0"><TextBlock x:Name="StatusText" Text="正在自检安全传输服务…" Foreground="#305478"/></Border>
++    <Border x:Name="ConnectionToast" Grid.RowSpan="3" Panel.ZIndex="100" HorizontalAlignment="Center" VerticalAlignment="Center"
++            Background="#EE253645" CornerRadius="12" Padding="24,15" Visibility="Collapsed" IsHitTestVisible="False" Focusable="False">
++      <TextBlock x:Name="ConnectionToastText" Foreground="White" FontSize="17" FontWeight="SemiBold" MaxWidth="390" TextAlignment="Center"/>
++    </Border>
+   </Grid>
+ </Window>
+diff --git a/desktop/LinkBridge.Windows/MainWindow.xaml.cs b/desktop/LinkBridge.Windows/MainWindow.xaml.cs
+index a097a92..1337045 100644
+--- a/desktop/LinkBridge.Windows/MainWindow.xaml.cs
++++ b/desktop/LinkBridge.Windows/MainWindow.xaml.cs
+@@ -22,6 +22,11 @@ public partial class MainWindow : Window
+     private string? phoneId;
+     private bool syncingPhones,hasShownPhone,pastingAttachments;
+     private string phoneSignature="";
++    private int historyScrollGeneration;
++    private readonly ConnectionNoticeTracker presenceNotices=new();
++    private string? presenceConversation;
++    private readonly System.Windows.Threading.DispatcherTimer connectionToastTimer =
++        new(){Interval=ConnectionNoticeTracker.DisplayDuration};
+     private readonly Dictionary<string,string> drafts=new();
+     private TransferStore? CurrentStore=>phoneId is null?null:phoneId.StartsWith("group:")?service?.Groups.Find(phoneId[6..])?.Store:service?.Phones.Find(phoneId);
+     private TransferStore RequireStore()=>CurrentStore??throw new InvalidOperationException("请先选择一台手机（扫码连接后显示）");
+@@ -40,6 +45,7 @@ public partial class MainWindow : Window
+         DataObject.AddPastingHandler(MessageInput, OnMessagePasting);
+         remoteStatus.Tick += (_,_) => {UpdateRemoteHint();RefreshPhones();};
+         remoteStatus.Start();
++        connectionToastTimer.Tick+=(_,_)=>HideConnectionToast();
+     }
+     private ContextMenu CreateChatMenu()
+     {
+@@ -47,11 +53,12 @@ public partial class MainWindow : Window
+         // compiled BAML may resolve that connection against the wrong type.
+         var menu=new ContextMenu();
+         void Add(string label,RoutedEventHandler handler){var entry=new MenuItem{Header=label};entry.Click+=handler;menu.Items.Add(entry);}
+-        Add("修改备注",RenamePhone);Add("设置联系人分组",CategorizePhone);Add("管理群成员",ManageGroup);
++        Add("修改备注",RenamePhone);Add("设置联系人分组",CategorizePhone);Add("管理群成员",ManageGroup);Add("移出会话列表（归档）",ArchivePhone);
+         menu.Opened+=(_,_)=>{var selected=Phones.SelectedItem as ChatEntry;
+             ((MenuItem)menu.Items[0]).IsEnabled=selected is {IsGroup:false}&&selected.Id!=PhoneDirectory.LegacyId;
+             ((MenuItem)menu.Items[1]).IsEnabled=((MenuItem)menu.Items[0]).IsEnabled;
+-            ((MenuItem)menu.Items[2]).IsEnabled=selected is {IsGroup:true};};
++            ((MenuItem)menu.Items[2]).IsEnabled=selected is {IsGroup:true};
++            ((MenuItem)menu.Items[3]).IsEnabled=selected is {IsGroup:false,Online:false}&&selected.Id!=PhoneDirectory.LegacyId;};
+         return menu;
+     }
+     internal async Task VerifyUiAsync(string directory)
+@@ -69,11 +76,90 @@ public partial class MainWindow : Window
+             RefreshPhones();
+             Phones.SelectedItem=Phones.Items.Cast<ChatEntry>().Single(x=>x.Id=="group:"+group.Id);
+             await Dispatcher.InvokeAsync(()=>UpdateLayout(),System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+-            if(!IsLoaded||!IsVisible||Phones.Items.Count!=3||rows.Count!=1||!ChatTitle.Text.StartsWith("启动测试群")||Phones.ContextMenu?.Items.Count!=3)
++            if(!IsLoaded||!IsVisible||Phones.Items.Count!=3||rows.Count!=1||!ChatTitle.Text.StartsWith("启动测试群")||Phones.ContextMenu?.Items.Count!=4)
+                 throw new InvalidOperationException("Main-window/group UI smoke test failed");
+             ready = true;
+             await VerifyAttachmentUiAsync(directory, fixture, group.Store);
+-        } finally { ready=false;service=null;remoteStatus.Stop(); }
++            await VerifyChatArchiveAndScrollAsync(fixture,a,b);
++            await VerifyConnectionToastAsync();
++        } finally { ready=false;service=null;remoteStatus.Stop();HideConnectionToast(); }
++    }
++    // Invoked by the real packaged --smoke-ui path on Windows.
++    private async Task VerifyChatArchiveAndScrollAsync(LinkService fixture,string a,string b)
++    {
++        string aid=PhoneDirectory.DeviceId(a),bid=PhoneDirectory.DeviceId(b);
++        var store=fixture.Phones.Find(aid)!;
++        var other=fixture.Phones.Find(bid)!;
++        // Populate the visible conversation with enough rows to exercise scroll.
++        for(int i=0;i<70;i++)store.AddText("scroll-test "+i,"phone");
++        RefreshPhones();Phones.SelectedItem=Phones.Items.Cast<ChatEntry>().Single(x=>x.Id==aid);
++        RefreshHistory();
++        async Task Layout()=>await Dispatcher.InvokeAsync(()=>UpdateLayout(),System.Windows.Threading.DispatcherPriority.ApplicationIdle);
++        await Layout();
++        var scroll=FindDescendant<ScrollViewer>(History)??throw new InvalidOperationException("History scroll viewer missing");
++        if(scroll.ScrollableHeight<=2||scroll.VerticalOffset<scroll.ScrollableHeight-1)
++            throw new InvalidOperationException("Initial selected conversation did not follow latest");
++        scroll.ScrollToTop();await Layout();
++        var last=store.List().First();
++        store.Report(last.Id,"状态变化",1,2,true);RefreshHistory();await Layout();
++        if(scroll.VerticalOffset>1)throw new InvalidOperationException("Progress unexpectedly moved current conversation");
++        other.AddText("other conversation test","phone");RefreshPhones();RefreshHistory();await Layout();
++        if(phoneId!=aid||scroll.VerticalOffset>1)throw new InvalidOperationException("Another conversation stole the current scroll position");
++        store.AddText("new incoming scroll test","phone");RefreshHistory();await Layout();
++        if(scroll.VerticalOffset<scroll.ScrollableHeight-1)throw new InvalidOperationException("New incoming did not jump to latest");
++        // Start an isolated persisted directory with an archived peer, then
++        // use the actual MainWindow controls to verify filtering and restoration.
++        var syntheticClock=DateTimeOffset.UtcNow;
++        var archiveRoot=Path.Combine(store.DirectoryPath,"archive-ui-fixture");
++        var prep=new PhoneDirectory(Path.Combine(archiveRoot,"Phones"),new TransferStore(Path.Combine(archiveRoot,"Transfers")),()=>syntheticClock);
++        string testCredential=new string('c',64);
++        string testId=PhoneDirectory.DeviceId(testCredential);
++        using(prep.Begin(testCredential,"android",true,out var archiveStore))
++            archiveStore.AddText("preserved archived message","phone");
++        using(prep.Begin(new string('d',64),"ios",true,out _)){}
++        syntheticClock+=PhoneDirectory.OfflineAfter+TimeSpan.FromSeconds(1);
++        prep.Archive(testId);
++        await using var archiveHost=new LinkService(archiveRoot,17450);
++        try
++        {
++            service=archiveHost;phoneId=null;phoneSignature="";rows.Clear();RefreshPhones();await Layout();
++            if(Phones.Items.Count!=1||Phones.Items.Cast<ChatEntry>().Any(x=>x.Id==testId)||!ArchivedChatButton.Content.ToString()!.Contains("(1)"))
++                throw new InvalidOperationException("Offline archive fixture not hidden from actual conversation list");
++            archiveHost.Phones.Restore(testId);
++            RefreshPhones();Phones.SelectedItem=Phones.Items.Cast<ChatEntry>().Single(x=>x.Id==testId);await Layout();
++            if(Phones.Items.Count!=2||!ArchivedChatButton.Content.ToString()!.Contains("(0)")||rows.Single().Content!="preserved archived message")
++                throw new InvalidOperationException("Restored conversation did not show its original history");
++        }
++        finally{service=fixture;phoneId=null;phoneSignature="";rows.Clear();RefreshPhones();}
++    }
++    private async Task VerifyConnectionToastAsync()
++    {
++        // Keep the real timer and overlay; pause only the unrelated status polling
++        // during these synthetic observations in the packaged Windows smoke mode.
++        remoteStatus.Stop();
++        var online=new ChatEntry("synthetic","手机验证","未分组","在线",true,false,PhonePresence.Online);
++        UpdateConversationPresence(null);UpdateConversationPresence(online);
++        if(ConnectionToast.Visibility!=Visibility.Collapsed||ChatConnectionStatus.Text!="手机在线")throw new InvalidOperationException("Opening online chat should be quiet");
++        UpdateConversationPresence(online with{Presence=PhonePresence.Checking});
++        if(!ChatConnectionStatus.Text.Contains("待确认")||ConnectionToast.Visibility!=Visibility.Collapsed)throw new InvalidOperationException("Unconfirmed device status is not honest");
++        var offline=online with{Presence=PhonePresence.Offline,Online=false};
++        UpdateConversationPresence(offline);
++        await Dispatcher.InvokeAsync(()=>UpdateLayout(),System.Windows.Threading.DispatcherPriority.ApplicationIdle);
++        if(ConnectionToast.Visibility!=Visibility.Visible||ConnectionToastText.Text!="手机已离线"||ConnectionToast.IsHitTestVisible||
++            !connectionToastTimer.IsEnabled||connectionToastTimer.Interval!=TimeSpan.FromSeconds(5))
++            throw new InvalidOperationException("Centered five-second offline notice missing");
++        var grid=(FrameworkElement)VisualTreeHelper.GetParent(ConnectionToast);
++        var center=ConnectionToast.TranslatePoint(new Point(ConnectionToast.ActualWidth/2,ConnectionToast.ActualHeight/2),grid);
++        if(Math.Abs(center.X-grid.ActualWidth/2)>1||Math.Abs(center.Y-grid.ActualHeight/2)>1)throw new InvalidOperationException("Connection notice not centered");
++        await Task.Delay(5500);
++        UpdateConversationPresence(offline);
++        if(ConnectionToast.Visibility!=Visibility.Collapsed||connectionToastTimer.IsEnabled||!ChatConnectionStatus.Text.Contains("手机已离线"))
++            throw new InvalidOperationException("Notice did not expire, duplicate restarted timer, or persistent status missing");
++        UpdateConversationPresence(online);
++        if(ConnectionToast.Visibility!=Visibility.Visible||ConnectionToastText.Text!="手机连接已恢复")throw new InvalidOperationException("Recovery notification missing");
++        UpdateConversationPresence(online with{Id="other"});
++        if(ConnectionToast.Visibility!=Visibility.Collapsed||connectionToastTimer.IsEnabled)throw new InvalidOperationException("Switch conversation did not clear notice");
++        UpdateConversationPresence(null);
+     }
+     private async void OnLoaded(object sender, RoutedEventArgs args)
+     {
+@@ -249,12 +335,12 @@ public partial class MainWindow : Window
+         buttons.Children.Add(copy); buttons.Children.Add(browser); buttons.Children.Add(close);
+         panel.Children.Add(buttons); dialog.Content = panel; dialog.ShowDialog();
+     }
+-    public sealed record ChatEntry(string Id,string Name,string Category,string Detail,bool Online,bool IsGroup)
++    public sealed record ChatEntry(string Id,string Name,string Category,string Detail,bool Online,bool IsGroup,PhonePresence Presence)
+     {
+         public string Avatar=>IsGroup?"群":Name.Length==0?"手":Name[..1];
+         public string AvatarColor=>IsGroup?"#438C74":"#5687B5";
+-        public string StatusColor=>Online?"#26AD72":"#9AA3AE";
+-        public string Display=>Name+" · "+(IsGroup?Detail.Split(" · ")[0]:Online?"在线":"离线");
++        public string StatusColor=>Presence==PhonePresence.Online?"#26AD72":Presence==PhonePresence.Checking?"#D68A24":"#9AA3AE";
++        public string Display=>Name+" · "+(IsGroup?Detail.Split(" · ")[0]:Presence==PhonePresence.Online?"在线":Presence==PhonePresence.Checking?"连接待确认":"离线");
+     }
+     private void SelectContextChat(object sender,System.Windows.Input.MouseButtonEventArgs e)
+     {
+@@ -270,12 +356,22 @@ public partial class MainWindow : Window
+             var item=store.List().FirstOrDefault();
+             return status+(item==null?"":" · "+(item.Kind=="file"?"[文件] "+item.Name:item.Text.Replace("\r"," ").Replace("\n"," ")));
+         }
+-        var devices=phones.Select(p=>new ChatEntry(p.Id,p.Name,p.Category,Summary(p.Store,p.Online?"在线":"离线"),p.Online,false))
+-          .Concat(service.Groups.List().Select(g=>new ChatEntry("group:"+g.Id,g.Name,"群聊",Summary(g.Store,$"{g.Members.Length+1} 人"),phones.Any(p=>g.Members.Contains(p.Id)&&p.Online),true))).ToArray();
++        ArchivedChatButton.Content=$"已归档 ({phones.Count(p=>p.Archived)})";
++        string PresenceText(PhonePresence p)=>p==PhonePresence.Online?"在线":p==PhonePresence.Checking?"连接待确认":"离线";
++        PhonePresence GroupPresence(string[] members)
++        {
++            var presence=phones.Where(p=>members.Contains(p.Id)).Select(p=>p.Presence).ToArray();
++            return presence.Contains(PhonePresence.Online)?PhonePresence.Online:
++                presence.Contains(PhonePresence.Checking)?PhonePresence.Checking:PhonePresence.Offline;
++        }
++        var devices=phones.Where(p=>!p.Archived).Select(p=>new ChatEntry(p.Id,p.Name,p.Category,Summary(p.Store,PresenceText(p.Presence)),p.Online,false,p.Presence))
++          .Concat(service.Groups.List().Select(g=>new ChatEntry("group:"+g.Id,g.Name,"群聊",Summary(g.Store,$"{g.Members.Length+1} 人"),phones.Any(p=>g.Members.Contains(p.Id)&&p.Online),true,GroupPresence(g.Members)))).ToArray();
+         var search=SearchChats.Text.Trim();
+         var visible=devices.Where(p=>p.Name.Contains(search,StringComparison.CurrentCultureIgnoreCase)).OrderBy(p=>p.Category).ThenBy(p=>p.Name).ToArray();
+-        var signature=search+"|"+string.Join("|",visible.Select(p=>$"{p.Id}:{p.Online}:{p.Name}:{p.Category}:{p.Detail}"));
+-        if(signature==phoneSignature)return;
++        var signature=search+"|"+string.Join("|",visible.Select(p=>$"{p.Id}:{p.Online}:{p.Presence}:{p.Name}:{p.Category}:{p.Detail}"));
++        // The current conversation's cloud state can change without a new row or
++        // device presence change. Always update independently of list rebuilding.
++        if(signature==phoneSignature){UpdateConversationPresence(devices.FirstOrDefault(p=>p.Id==phoneId));return;}
+         phoneSignature=signature;
+         syncingPhones=true;
+         try{
+@@ -289,7 +385,7 @@ public partial class MainWindow : Window
+         }
+         if(!hasShownPhone&&phones.Any(p=>p.Id!=PhoneDirectory.LegacyId)){hasShownPhone=true;PairingSection.IsExpanded=false;}
+         if(phoneId is null&&visible.Length==1&&visible[0].Id!=PhoneDirectory.LegacyId)Phones.SelectedIndex=0;
+-        ChatTitle.Text=devices.FirstOrDefault(p=>p.Id==phoneId)?.Display??"请选择会话";
++        UpdateConversationPresence(devices.FirstOrDefault(p=>p.Id==phoneId));
+     }
+     private void PhoneChanged(object sender,SelectionChangedEventArgs e)
+     {
+@@ -298,9 +394,82 @@ public partial class MainWindow : Window
+         if(phoneId is not null)drafts[phoneId]=MessageInput.Text;
+         phoneId=phone.Id;
+         MessageInput.Text=drafts.GetValueOrDefault(phone.Id,"");
+-        ChatTitle.Text=phone.Display;
++        UpdateConversationPresence(phone);
+         rows.Clear();RefreshHistory();
+     }
++    private void UpdateConversationPresence(ChatEntry? entry)
++    {
++        string? id=entry?.Id;
++        if(id!=presenceConversation){presenceConversation=id;HideConnectionToast();}
++        ChatTitle.Text=entry is null?"请选择会话":entry.IsGroup?entry.Display:entry.Name;
++        var presence=entry?.Presence??PhonePresence.Offline;
++        string text;
++        if(entry is null)text="请选择会话查看连接状态";
++        else if(entry.IsGroup)text=presence==PhonePresence.Online?"有群成员在线 · 群聊不支持云端暂存":
++            presence==PhonePresence.Checking?"群成员连接待确认 · 群聊不支持云端暂存":"群成员均离线 · 群聊不支持云端暂存";
++        else
++        {
++            var device=presence==PhonePresence.Online?"手机在线":
++                presence==PhonePresence.Checking?"手机连接待确认 · 等待响应":"手机已离线";
++            var cloud=service?.OfflineAvailabilityFor(entry.Id)??CloudMailboxAvailability.Disabled;
++            if(presence==PhonePresence.Online)text=device;
++            else text=device+" · "+(cloud switch{
++                CloudMailboxAvailability.Available=>"云端暂存可用",
++                CloudMailboxAvailability.NeedsFirstConnection=>"离线暂存需手机先连接一次",
++                CloudMailboxAvailability.Checking=>"云端暂存状态待确认，消息保留本地",
++                CloudMailboxAvailability.CapacityFull=>"云端容量暂不足，消息保留本地",
++                CloudMailboxAvailability.Unavailable=>"云端暂存暂不可用，消息保留本地",
++                _=>"未启用云端暂存，消息保留本地"
++            });
++        }
++        ChatConnectionStatus.Text=text;
++        ChatConnectionStatus.Foreground=entry is null?Brushes.SlateGray:presence==PhonePresence.Online?
++            Brushes.ForestGreen:presence==PhonePresence.Checking?Brushes.DarkGoldenrod:Brushes.DimGray;
++        // Legacy shared history is not one identifiable device; do not emit a
++        // misleading per-device disconnect notice for it.
++        var notice=presenceNotices.Observe(id,entry?.IsGroup==true||id==PhoneDirectory.LegacyId,presence);
++        if(notice is not null)ShowConnectionToast(notice);
++    }
++    private void ShowConnectionToast(string message)
++    {
++        // Centered, single visual overlay; never a modal popup or focus grab.
++        connectionToastTimer.Stop();ConnectionToastText.Text=message;
++        ConnectionToast.Visibility=Visibility.Visible;connectionToastTimer.Start();
++    }
++    private void HideConnectionToast()
++    {
++        connectionToastTimer.Stop();ConnectionToast.Visibility=Visibility.Collapsed;
++        ConnectionToastText.Text="";
++    }
++    private void ArchivePhone(object sender,RoutedEventArgs args)
++    {
++        if(service is null||Phones.SelectedItem is not ChatEntry {IsGroup:false,Online:false} phone||phone.Id==PhoneDirectory.LegacyId)return;
++        if(MessageBox.Show(this,$"将离线设备「{phone.Name}」移出会话列表？\n聊天记录、文件、配对密钥及群成员关系均会保留。可从「已归档」恢复；设备重新连接或收到新消息时也会自动恢复。","移出会话列表",MessageBoxButton.YesNo,MessageBoxImage.Question,MessageBoxResult.No)!=MessageBoxResult.Yes)return;
++        try{service.Phones.Archive(phone.Id);RefreshPhones();RefreshHistory();}
++        catch(Exception ex){StatusText.Text=ex.Message;}
++    }
++    private void RestoreArchivedChats(object sender,RoutedEventArgs args)
++    {
++        if(service is null)return;
++        var directory=service.Phones;
++        var archived=directory.Archived();
++        if(archived.Length==0){StatusText.Text="没有已归档的会话";return;}
++        var dialog=new Window{Title="已归档的设备会话",Owner=this,Width=430,Height=370,WindowStartupLocation=WindowStartupLocation.CenterOwner};
++        var panel=new DockPanel{Margin=new Thickness(16)};
++        var hint=new TextBlock{Text="聊天记录和文件仍然保留。请选择需要恢复到会话列表的设备。",TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,0,0,12)};
++        DockPanel.SetDock(hint,Dock.Top);panel.Children.Add(hint);
++        var restore=new Button{Content="恢复到会话列表",IsDefault=true,Padding=new Thickness(12,8,12,8),Margin=new Thickness(0,12,0,0)};
++        DockPanel.SetDock(restore,Dock.Bottom);panel.Children.Add(restore);
++        var list=new ListBox{ItemsSource=archived,DisplayMemberPath=nameof(PhoneDirectory.Phone.Display),SelectedIndex=0};
++        panel.Children.Add(list);
++        restore.Click+=(_,_)=>{
++            if(list.SelectedItem is not PhoneDirectory.Phone phone)return;
++            try{directory.Restore(phone.Id);dialog.DialogResult=true;SearchChats.Clear();RefreshPhones();
++                Phones.SelectedItem=Phones.Items.Cast<ChatEntry>().FirstOrDefault(c=>c.Id==phone.Id);}
++            catch(Exception ex){MessageBox.Show(dialog,ex.Message);}
++        };
++        dialog.Content=panel;dialog.ShowDialog();
++    }
+     private void CategorizePhone(object sender,RoutedEventArgs e)
+     {
+         if(service is null||Phones.SelectedItem is not ChatEntry phone||phone.IsGroup||phone.Id==PhoneDirectory.LegacyId)return;
+@@ -317,7 +486,7 @@ public partial class MainWindow : Window
+     private void EditGroup(GroupDirectory.Group? group)
+     {
+         if(service is null)return;
+-        var devices=service.Phones.List().Where(p=>p.Id!=PhoneDirectory.LegacyId).ToArray();
++        var devices=service.Phones.List().Where(p=>p.Id!=PhoneDirectory.LegacyId&&(!p.Archived||group?.Members.Contains(p.Id)==true)).ToArray();
+         if(devices.Length==0){MessageBox.Show(this,"请先扫码添加手机。");return;}
+         var dialog=new Window{Title=group==null?"创建群聊":"管理群聊",Owner=this,Width=400,Height=460,WindowStartupLocation=WindowStartupLocation.CenterOwner};
+         var panel=new DockPanel{Margin=new Thickness(15)};
+@@ -345,9 +514,10 @@ public partial class MainWindow : Window
+         if (store is null) { rows.Clear(); return; }
+         // Preserve existing row controls so newly arriving messages do not
+         // destroy text selection/focus. Display chronologically like a chat.
+-        var scroll = FindDescendant<ScrollViewer>(History);
+-        bool follow = rows.Count == 0 || scroll is null ||
+-            scroll.VerticalOffset >= scroll.ScrollableHeight - 1;
++        // Follow only real new rows, even if the user is reading older messages.
++        // The transfer store also notifies on progress/receipt/preview updates;
++        // these must never repeatedly jump the scroll position.
++        bool follow = false;
+         var latest = store.DisplayList().OrderBy(x => x.Item.Time)
+             .ThenBy(x => x.Item.Id).ToArray();
+         var ids = latest.Select(x => x.Item.Id).ToHashSet();
+@@ -357,7 +527,7 @@ public partial class MainWindow : Window
+         for (int i = 0; i < latest.Length; i++)
+         {
+             var next=latest[i];
+-            if (known.Add(next.Item.Id)) rows.Insert(i, MakeRow(store,next.Item,next.Progress,next.Pending));
++            if (known.Add(next.Item.Id)) {rows.Insert(i, MakeRow(store,next.Item,next.Progress,next.Pending));follow=true;}
+             else if (i < rows.Count && rows[i].Item.Id == next.Item.Id)
+             {
+                 var old=rows[i];
+@@ -366,7 +536,17 @@ public partial class MainWindow : Window
+                 else old.UpdateProgress(next.Progress);
+             }
+         }
+-        if (follow && rows.Count > 0) History.ScrollIntoView(rows[^1]);
++        if (follow && rows.Count > 0) QueueFollowLatest(store);
++    }
++    private void QueueFollowLatest(TransferStore store)
++    {
++        var generation=++historyScrollGeneration;
++        Dispatcher.BeginInvoke(new Action(()=>{
++            // A queued layout pass for another conversation cannot move this one.
++            if(closing||generation!=historyScrollGeneration||!ReferenceEquals(CurrentStore,store)||rows.Count==0)return;
++            History.ScrollIntoView(rows[^1]);History.UpdateLayout();
++            FindDescendant<ScrollViewer>(History)?.ScrollToEnd();
++        }),System.Windows.Threading.DispatcherPriority.Loaded);
+     }
+     private static T? FindDescendant<T>(DependencyObject parent) where T : DependencyObject
+     {
+@@ -520,7 +700,7 @@ public partial class MainWindow : Window
+     private async void SendGroup(object sender,RoutedEventArgs args)
+     {
+         if(service is null)return;
+-        var phones=service.Phones.List().Where(p=>p.Id!=PhoneDirectory.LegacyId).ToArray();
++        var phones=service.Phones.Visible().Where(p=>p.Id!=PhoneDirectory.LegacyId).ToArray();
+         if(phones.Length==0){MessageBox.Show(this,"请先用新版手机客户端扫码连接。");return;}
+         var dialog=new Window{Title="选择群发手机",Owner=this,Width=430,Height=490,WindowStartupLocation=WindowStartupLocation.CenterOwner,Background=Brushes.White};
+         var panel=new DockPanel{Margin=new Thickness(16)};
+@@ -838,13 +1018,13 @@ public partial class MainWindow : Window
+     }
+     private async void OnClosing(object? sender, CancelEventArgs args)
+     {
+-        if (uiSmokeMode) { remoteStatus.Stop(); return; }
++        if (uiSmokeMode) { remoteStatus.Stop(); HideConnectionToast(); return; }
+         if (closed) return;
+         args.Cancel = true;
+         if (closing) return;
+         closing = true;
+         stopping.Cancel();
+-        remoteStatus.Stop();
++        remoteStatus.Stop();HideConnectionToast();
+         try
+         {
+             if (service is not null) { await service.DisposeAsync(); service = null; }
+diff --git a/desktop/LinkBridge.Windows/MediaPreviewService.cs b/desktop/LinkBridge.Windows/MediaPreviewService.cs
+index 6dc04d1..ff0e195 100644
+--- a/desktop/LinkBridge.Windows/MediaPreviewService.cs
++++ b/desktop/LinkBridge.Windows/MediaPreviewService.cs
+@@ -72,6 +72,7 @@ public static class MediaPreviewService
+         var kind=TransferStore.MediaKind(item.Name);
+         var win=new Window{Title=item.Name,Owner=owner,Width=760,Height=560,WindowStartupLocation=WindowStartupLocation.CenterOwner,Background=Brushes.Black};
+         if(kind is not ("video" or "audio"))return;
++        win.MinWidth=520;win.MinHeight=260;win.ResizeMode=ResizeMode.CanResize;
+         string directory=Path.Combine(Path.GetTempPath(),"LinkBridge-Media",Guid.NewGuid().ToString("N"));
+         Directory.CreateDirectory(directory);
+         string media=Path.Combine(directory,"media"+Path.GetExtension(item.Name));
+@@ -87,6 +88,39 @@ public static class MediaPreviewService
+             var scrub=new System.Windows.Controls.Slider{Width=230,Minimum=0,Maximum=1,Margin=new Thickness(14,0,8,0)};
+             var label=new System.Windows.Controls.TextBlock{Foreground=Brushes.White,VerticalAlignment=VerticalAlignment.Center,Text="0:00",Margin=new Thickness(5)};
+             controls.Children.Add(play);controls.Children.Add(pause);controls.Children.Add(scrub);controls.Children.Add(label);
++            if(kind=="video")
++            {
++                var full=new System.Windows.Controls.Button{Content="全屏",ToolTip="F11 或双击视频全屏，Esc 退出",Padding=new Thickness(12,6,12,6),Margin=new Thickness(8,0,0,0)};
++                controls.Children.Add(full);
++                bool fullscreen=false;
++                WindowState previousState=WindowState.Normal;
++                void ToggleFullscreen()
++                {
++                    if(!fullscreen)
++                    {
++                        previousState=win.WindowState;
++                        win.WindowState=WindowState.Normal;
++                        win.WindowStyle=WindowStyle.None;win.ResizeMode=ResizeMode.NoResize;
++                        win.WindowState=WindowState.Maximized;
++                    }
++                    else
++                    {
++                        win.WindowState=WindowState.Normal;
++                        win.WindowStyle=WindowStyle.SingleBorderWindow;win.ResizeMode=ResizeMode.CanResize;
++                        win.WindowState=previousState;
++                    }
++                    fullscreen=!fullscreen;full.Content=fullscreen?"退出全屏":"全屏";
++                }
++                // Reuse the same MediaElement and Source: playback position and
++                // play/pause state continue unchanged when the window is resized.
++                full.Click+=(_,_)=>ToggleFullscreen();
++                element.MouseLeftButtonDown+=(_,e)=>{if(e.ClickCount==2){ToggleFullscreen();e.Handled=true;}};
++                win.PreviewKeyDown+=(_,e)=>{
++                    if(e.Key==System.Windows.Input.Key.F11||(fullscreen&&e.Key==System.Windows.Input.Key.Escape)){
++                        ToggleFullscreen();e.Handled=true;
++                    }
++                };
++            }
+             System.Windows.Controls.DockPanel.SetDock(controls,System.Windows.Controls.Dock.Bottom);layout.Children.Add(controls);layout.Children.Add(element);
+             win.Content=layout;play.Click+=(_,_)=>element.Play();pause.Click+=(_,_)=>element.Pause();
+             element.MediaOpened+=(_,_)=>{if(element.NaturalDuration.HasTimeSpan)scrub.Maximum=Math.Max(1,element.NaturalDuration.TimeSpan.TotalSeconds);};
+diff --git a/mobile/configure_release_signing.py b/mobile/configure_release_signing.py
+new file mode 100644
+index 0000000..d6bdd4b
+--- /dev/null
++++ b/mobile/configure_release_signing.py
+@@ -0,0 +1,121 @@
++"""Configure a generated Flutter Android project for the owner's stable release key.
++
++Only run on an explicitly authorized release runner. No private key is part of
++source control. The only persistent key copy is the owner's private keystore /
++repository secret. The signing file is temporary and the password comes only
++from environment variables in the build step.
++"""
++from __future__ import annotations
++import argparse
++import base64
++import hashlib
++import os
++from pathlib import Path
++import re
++import subprocess
++
++KEY_ALIAS = "linkbridge-release"
++B64 = "LINKBRIDGE_ANDROID_KEYSTORE_B64"
++PASSWORD = "LINKBRIDGE_ANDROID_KEYSTORE_PASSWORD"
++PATH_ENV = "LINKBRIDGE_ANDROID_KEYSTORE_PATH"
++CERT = "LINKBRIDGE_ANDROID_CERT_SHA256"
++OLD = """    buildTypes {
++        release {
++            // TODO: Add your own signing config for the release build.
++            // Signing with the debug keys for now, so `flutter run --release` works.
++            signingConfig = signingConfigs.getByName("debug")
++        }
++    }"""
++NEW = """    signingConfigs {
++        create("linkbridgeRelease") {
++            storeType = "PKCS12"
++            storeFile = file(requireNotNull(System.getenv("LINKBRIDGE_ANDROID_KEYSTORE_PATH")))
++            storePassword = requireNotNull(System.getenv("LINKBRIDGE_ANDROID_KEYSTORE_PASSWORD"))
++            keyAlias = "linkbridge-release"
++            keyPassword = requireNotNull(System.getenv("LINKBRIDGE_ANDROID_KEYSTORE_PASSWORD"))
++        }
++    }
++    buildTypes {
++        release {
++            signingConfig = signingConfigs.getByName("linkbridgeRelease")
++        }
++    }"""
++
++def expected_cert() -> str:
++    value = os.environ.get(CERT, "").lower().replace(":", "").strip()
++    if not re.fullmatch(r"[0-9a-f]{64}", value):
++        raise ValueError("Missing or invalid expected release certificate fingerprint")
++    return value
++
++def configure_gradle(path: Path) -> None:
++    source = path.read_text(encoding="utf-8")
++    if source.count(OLD) != 1 or NEW in source:
++        raise ValueError("Unexpected Flutter Android signing template; review explicitly")
++    path.write_text(source.replace(OLD, NEW), encoding="utf-8")
++
++def prepare(keystore: Path, gradle: Path) -> None:
++    expected = expected_cert()
++    encoded = os.environ.get(B64, "")
++    if not encoded or not os.environ.get(PASSWORD):
++        raise ValueError("Missing owner release signing secrets; refusing debug fallback")
++    try:
++        key_bytes=base64.b64decode(encoded, validate=True)
++    except Exception:
++        raise ValueError("Invalid release keystore data") from None
++    if not key_bytes or len(key_bytes) > 256 * 1024:
++        raise ValueError("Invalid release keystore size")
++    # Exclusive create: never overwrite an unrelated file / symlink.
++    fd=os.open(keystore, os.O_WRONLY|os.O_CREAT|os.O_EXCL, 0o600)
++    try:
++        with os.fdopen(fd, "wb") as output:
++            output.write(key_bytes)
++        # keytool reads the password from environment. Never output its command
++        # output or errors that might disclose credential-adjacent information.
++        export = subprocess.run(
++            ["keytool", "-exportcert", "-storetype", "PKCS12", "-keystore",
++             str(keystore), "-storepass:env", PASSWORD, "-alias", KEY_ALIAS],
++            check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
++        )
++        if export.returncode:
++            raise ValueError("Release keystore did not open or owner alias is missing")
++        if hashlib.sha256(export.stdout).hexdigest() != expected:
++            raise ValueError("Release keystore signer differs from pinned certificate")
++        configure_gradle(gradle)
++    except Exception:
++        keystore.unlink(missing_ok=True)
++        raise
++    print("Owner release signing configuration and certificate verified.")
++
++def verify(apk: Path, apksigner: str, apkanalyzer: str) -> None:
++    run=subprocess.run([apksigner,"verify","--verbose","--print-certs",str(apk)],capture_output=True,text=True)
++    if run.returncode:
++        raise ValueError("APK signature verification failed")
++    fingerprints=re.findall(r"^Signer #\d+ certificate SHA-256 digest:\s*([0-9a-fA-F]{64})\s*$",run.stdout,re.MULTILINE)
++    if [x.lower() for x in fingerprints] != [expected_cert()]:
++        raise ValueError("APK signer differs from pinned certificate")
++    debug=subprocess.run([apkanalyzer,"manifest","debuggable",str(apk)],capture_output=True,text=True)
++    if debug.returncode or debug.stdout.strip().lower()!="false":
++        raise ValueError("APK AndroidManifest is debuggable or could not be verified")
++    print("Release APK signature and non-debuggable manifest verified.")
++
++def main() -> None:
++    cli=argparse.ArgumentParser()
++    sub=cli.add_subparsers(dest="action",required=True)
++    prep=sub.add_parser("prepare")
++    prep.add_argument("--keystore",type=Path,required=True)
++    prep.add_argument("--gradle",type=Path,default=Path("android/app/build.gradle.kts"))
++    check=sub.add_parser("verify")
++    check.add_argument("--apk",type=Path,required=True)
++    check.add_argument("--apksigner",required=True)
++    check.add_argument("--apkanalyzer",required=True)
++    args=cli.parse_args()
++    try:
++        if args.action=="prepare":
++            prepare(args.keystore,args.gradle)
++        else:
++            verify(args.apk,args.apksigner,args.apkanalyzer)
++    except (ValueError,OSError,subprocess.SubprocessError):
++        # Deliberately suppress underlying secret-bearing tool output.
++        raise SystemExit("Release signing or verification failed. No unsigned/debug fallback.")
++if __name__=="__main__":
++    main()
+diff --git a/mobile/lib/main.dart b/mobile/lib/main.dart
+index 2c418a5..62b2197 100644
+--- a/mobile/lib/main.dart
++++ b/mobile/lib/main.dart
+@@ -17,6 +17,9 @@ import 'services/media_preview.dart';
+ import 'widgets/chat_message.dart';
+ import 'widgets/attachment_panel.dart';
+ import 'widgets/media_viewer.dart';
++import 'widgets/input_dialogs.dart';
++import 'widgets/connection_notice.dart';
++import 'widgets/latest_message_list.dart';
+ import 'widgets/voice_record_dialog.dart';
+ import 'services/attachment_picker.dart';
+ import 'package:flutter/material.dart';
+@@ -26,6 +29,8 @@ import 'services/pairing.dart';
+ import 'services/connection_router.dart';
+ import 'services/relay_tunnel.dart';
+ import 'services/relay_settings.dart';
++import 'services/refresh_failure_budget.dart';
++import 'services/peer_connection_status.dart';
+ import 'scan_page.dart';
+ import 'services/transfer_actions.dart';
+ import 'services/update_service.dart';
+@@ -59,14 +64,16 @@ class TransferPage extends StatefulWidget {
+ class _PeerSummary {
+   final String status,detail;
+   final bool online,busy;
++  final bool checking;
+   final DateTime? last;
+   final List<GroupInfo> groups;
+-  const _PeerSummary(this.status,this.detail,this.online,this.busy,this.last,[this.groups=const []]);
++  const _PeerSummary(this.status,this.detail,this.online,this.busy,this.last,[this.groups=const [],this.checking=false]);
+ }
+ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver {
+   late final DeviceDirectory _directory;
+   List<SavedComputer> _peers=[];
+   final Map<String,_PeerSummary> _summaries={};
++  final _connectionNotice=ConnectionNotice();
+   final Map<String,GlobalKey<_DeviceChatPageState>> _chatKeys={};
+   String? _selected;
+   bool _loading=true,_checkingUpdate=false;
+@@ -86,10 +93,12 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
+   }
+   @override void didChangeAppLifecycleState(AppLifecycleState state){
+     if(state==AppLifecycleState.resumed)unawaited(_readShared());
++    else _connectionNotice.clear();
+   }
+   @override void dispose(){
+     WidgetsBinding.instance.removeObserver(this);
+     ShareInbox.channel.setMethodCallHandler(null);
++    _connectionNotice.clear();
+     super.dispose();
+   }
+   Future<void> _readShared() async {
+@@ -139,6 +148,12 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
+   Future<void> _save() async{
+     try{await _directory.save(List.of(_peers));}catch(_){if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('设备列表未能保存，请稍后重试。')));}
+   }
++  void _peerNotice(String id,String notice){
++    if(!mounted||(_selected!=null&&_selected!=id)||ModalRoute.of(context)?.isCurrent!=true)return;
++    final matches=_peers.where((p)=>p.id==id);
++    if(matches.isEmpty)return;
++    _connectionNotice.show(context,_selected==null?'${matches.first.displayName}：$notice':notice);
++  }
+   void _summary(String id,_PeerSummary summary){
+     if(!mounted||!_peers.any((p)=>p.id==id))return;
+     setState(()=>_summaries[id]=summary);
+@@ -153,14 +168,14 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
+     if(old.pairing.encoded==pairing.encoded&&old.name==name)return;
+     setState(()=>_peers[index]=old.updated(pairing,name));unawaited(_save());
+   }
+-  void _open(String id){FocusManager.instance.primaryFocus?.unfocus();setState(()=>_selected=id);}
++  void _open(String id){_connectionNotice.clear();FocusManager.instance.primaryFocus?.unfocus();setState(()=>_selected=id);}
+   Future<void> _openChat(String id,String? group) async {
+     _open(id);
+     await WidgetsBinding.instance.endOfFrame;
+     final chat=_chatKeys[id]?.currentState;
+     if(chat!=null&&mounted)await chat._selectConversation(group);
+   }
+-  void _back(){FocusManager.instance.primaryFocus?.unfocus();setState(()=>_selected=null);}
++  void _back(){_connectionNotice.clear();FocusManager.instance.primaryFocus?.unfocus();setState(()=>_selected=null);}
+   Future<void> _add(String raw) async{
+     try{
+       final pairing=Pairing.parse(raw);
+@@ -188,16 +203,10 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
+     if(value!=null&&mounted)await _add(value);
+   }
+   Future<void> _pair() async {
+-    final controller=TextEditingController();
+-    try {
+-      final value=await showDialog<String>(context:context,builder:(ctx)=>AlertDialog(
+-        title:const Text('手动配对电脑'),
+-        content:Column(mainAxisSize:MainAxisSize.min,children:[
+-          const Text('请粘贴电脑端复制的完整配对链接。'),
+-          const SizedBox(height:12),TextField(controller:controller,maxLines:4,decoration:const InputDecoration(labelText:'配对链接'))
+-        ]),actions:[TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('取消')),FilledButton(onPressed:()=>Navigator.pop(ctx,controller.text),child:const Text('连接'))]));
+-      if(value!=null&&mounted)await _add(value);
+-    }finally{controller.dispose();}
++    final value=await showDialog<String>(context:context,builder:(_)=>const TextInputDialog(
++      title:'手动配对电脑',confirmLabel:'连接',description:'请粘贴电脑端复制的完整配对链接。',
++      fieldLabel:'配对链接',maxLines:4));
++    if(value!=null&&mounted)await _add(value);
+   }
+   Future<void> _manage(SavedComputer peer) async{
+     final action=await showModalBottomSheet<String>(context:context,builder:(ctx)=>SafeArea(child:Column(mainAxisSize:MainAxisSize.min,children:[
+@@ -206,49 +215,30 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
+     ])));
+     if(!mounted)return;
+     if(action=='rename'){
+-      final c=TextEditingController(text:peer.alias??peer.name);
+-      try{
+-        final reply=await showDialog<String>(context:context,builder:(ctx)=>AlertDialog(title:const Text('电脑备注'),content:TextField(controller:c,maxLength:40),actions:[
+-          TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('取消')),FilledButton(onPressed:()=>Navigator.pop(ctx,c.text.trim()),child:const Text('保存'))]));
+-        if(reply!=null&&mounted){
+-          final i=_peers.indexWhere((p)=>p.id==peer.id);if(i<0)return;
+-          setState(()=>_peers[i]=SavedComputer(_peers[i].pairing,_peers[i].name,alias:reply));
+-          await _save();
+-        }
+-      }finally{c.dispose();}
++      final reply=await showDialog<String>(context:context,builder:(_)=>TextInputDialog(
++        title:'电脑备注',confirmLabel:'保存',initial:peer.alias??peer.name,maxLength:40,trim:true));
++      if(reply!=null&&mounted){
++        final i=_peers.indexWhere((p)=>p.id==peer.id);if(i<0)return;
++        setState(()=>_peers[i]=SavedComputer(_peers[i].pairing,_peers[i].name,alias:reply));
++        await _save();
++      }
+     }else if(action=='forget'){
+       if(_summaries[peer.id]?.busy==true){ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('文件传输中，请完成后取消配对。')));return;}
+       final ok=await showDialog<bool>(context:context,builder:(ctx)=>AlertDialog(title:Text('取消配对 ${peer.displayName}？'),content:const Text('该电脑将从列表移除；电脑上的文件和历史不会删除。'),actions:[
+         TextButton(onPressed:()=>Navigator.pop(ctx,false),child:const Text('取消')),FilledButton(onPressed:()=>Navigator.pop(ctx,true),child:const Text('取消配对'))]));
+       if(ok==true&&mounted&&_summaries[peer.id]?.busy!=true){
++        _connectionNotice.clear();
+         setState((){_peers.removeWhere((p)=>p.id==peer.id);_summaries.remove(peer.id);_chatKeys.remove(peer.id);if(_selected==peer.id)_selected=null;});
+         await _save();
+       }
+     }
+   }
++  bool _configuringRelay=false;
+   Future<void> _configureRelay() async {
+-    var mode=_relaySettings.mode;
+-    final controller=TextEditingController(text:_relaySettings.customOrigin?.toString()??'');
+-    String? error;
++    if(_configuringRelay)return;
++    _configuringRelay=true;
+     try{
+-      final updated=await showDialog<RelaySettings>(context:context,builder:(ctx)=>StatefulBuilder(builder:(ctx,setDialog)=>AlertDialog(
+-        title:const Text('异地中转服务器'),
+-        content:SingleChildScrollView(child:Column(mainAxisSize:MainAxisSize.min,crossAxisAlignment:CrossAxisAlignment.start,children:[
+-          const Text('局域网始终优先直连。仅异地连接使用此设置。'),
+-          for(final option in RelayMode.values)RadioListTile<RelayMode>(value:option,groupValue:mode,onChanged:(v)=>setDialog(()=>mode=v!),
+-            title:Text(switch(option){RelayMode.automatic=>'自动选择（自建优先）',RelayMode.free=>'免费 Cloudflare',RelayMode.custom=>'我的服务器'})),
+-          TextField(controller:controller,keyboardType:TextInputType.url,autocorrect:false,decoration:InputDecoration(labelText:'自建 WSS 地址',hintText:'wss://relay.example.com',errorText:error)),
+-          const SizedBox(height:8),const Text('自建服务须先部署，并在电脑端配置同一地址。切换不会删除配对记录或会话。',style:TextStyle(fontSize:12)),
+-        ])),
+-        actions:[TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('取消')),FilledButton(onPressed:(){
+-          try{
+-            final value=controller.text.trim();
+-            final endpoint=value.isEmpty?null:RelaySettings.parseCustom(value);
+-            if(mode==RelayMode.custom&&endpoint==null)throw const FormatException('请输入自建服务器地址');
+-            Navigator.pop(ctx,RelaySettings(mode:mode,customOrigin:endpoint));
+-          }on FormatException catch(e){setDialog(()=>error=e.message);}
+-        },child:const Text('保存'))],
+-      )));
++      final updated=await showDialog<RelaySettings>(context:context,builder:(_)=>RelaySettingsDialog(initial:_relaySettings));
+       if(updated==null||!mounted||updated==_relaySettings)return;
+       await updated.save(_directory.storage);
+       if(!mounted)return;
+@@ -257,7 +247,7 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
+       if(mounted)_refreshAll();
+     }catch(_){
+       if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('中转设置保存失败，已保留原设置')));
+-    }finally{controller.dispose();}
++    }finally{_configuringRelay=false;}
+   }
+   void _refreshAll(){for(final key in _chatKeys.values){unawaited(key.currentState?._refresh(forceHealth:true)??Future.value());}}
+   List<SavedComputer> get _orderedPeers => List<SavedComputer>.of(_peers)..sort((a,b)=>(_summaries[b.id]?.last??DateTime.fromMillisecondsSinceEpoch(0)).compareTo(_summaries[a.id]?.last??DateTime.fromMillisecondsSinceEpoch(0)));
+@@ -291,10 +281,10 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
+           onTap:()=>_openChat(peer.id,null),onLongPress:()=>_manage(peer),
+           leading:Stack(clipBehavior:Clip.none,children:[
+             Container(width:54,height:54,decoration:BoxDecoration(color:const Color(0xFFE0ECF9),borderRadius:BorderRadius.circular(9)),child:const Icon(Icons.desktop_windows_rounded,color:Color(0xFF315A82),size:31)),
+-            Positioned(bottom:-1,right:-1,child:Container(width:13,height:13,decoration:BoxDecoration(color:online?const Color(0xFF23A36D):const Color(0xFF9099A5),shape:BoxShape.circle,border:Border.all(color:Colors.white,width:2))))
++            Positioned(bottom:-1,right:-1,child:Container(width:13,height:13,decoration:BoxDecoration(color:online?const Color(0xFF23A36D):summary?.checking==true?const Color(0xFFEAA328):const Color(0xFF9099A5),shape:BoxShape.circle,border:Border.all(color:Colors.white,width:2))))
+           ]),
+           title:Text(peer.displayName,maxLines:1,overflow:TextOverflow.ellipsis,style:const TextStyle(fontSize:17,fontWeight:FontWeight.w600)),
+-          subtitle:Text('${summary?.status??'正在连接'}${summary?.detail.isNotEmpty==true?' · ${summary!.detail}':''}',maxLines:1,overflow:TextOverflow.ellipsis),
++          subtitle:Text('${summary?.status??'未连接'}${summary?.detail.isNotEmpty==true?' · ${summary!.detail}':''}',maxLines:1,overflow:TextOverflow.ellipsis),
+           trailing:SizedBox(width:48,child:Column(mainAxisSize:MainAxisSize.min,children:[Text(time,style:const TextStyle(fontSize:11,color:Colors.grey)),if(summary?.busy==true)const Icon(Icons.swap_horiz,color:Color(0xFF159B57),size:18)else GestureDetector(onTap:()=>_manage(peer),child:const Padding(padding:EdgeInsets.symmetric(vertical:8,horizontal:6),child:Icon(Icons.more_horiz,size:19)))])),
+         ),
+         for(final g in summary?.groups??<GroupInfo>[]) ListTile(
+@@ -311,7 +301,7 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
+     return PopScope(canPop:selected<0,onPopInvokedWithResult:(didPop,result){if(!didPop&&selected>=0)_back();},child:IndexedStack(index:selected+1,children:[
+       _directoryPage(),
+       for(final peer in _peers)_DeviceChatPage(key:_chatKeys.putIfAbsent(peer.id,()=>GlobalKey<_DeviceChatPageState>()),record:peer,
+-        active:_selected==peer.id,autoConnect:widget.autoConnect,relaySettings:_relaySettings,onBack:_back,onUpdated:_peerUpdated,onSummary:_summary),
++        active:_selected==peer.id,autoConnect:widget.autoConnect,relaySettings:_relaySettings,onBack:_back,onUpdated:_peerUpdated,onSummary:_summary,onNotice:_peerNotice),
+     ]));
+   }
+ 
+@@ -449,13 +439,14 @@ class _TransferPageState extends State<TransferPage> with WidgetsBindingObserver
+ }
+ 
+ class _DeviceChatPage extends StatefulWidget {
+-  const _DeviceChatPage({super.key,required this.record,required this.active,required this.autoConnect,required this.relaySettings,required this.onBack,required this.onUpdated,required this.onSummary});
++  const _DeviceChatPage({super.key,required this.record,required this.active,required this.autoConnect,required this.relaySettings,required this.onBack,required this.onUpdated,required this.onSummary,required this.onNotice});
+   final SavedComputer record;
+   final bool active,autoConnect;
+   final RelaySettings relaySettings;
+   final VoidCallback onBack;
+   final void Function(String,Pairing,String) onUpdated;
+   final void Function(String,_PeerSummary) onSummary;
++  final void Function(String,String) onNotice;
+   @override State<_DeviceChatPage> createState()=>_DeviceChatPageState();
+ }
+ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObserver {
+@@ -486,9 +477,21 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
+   String _phoneLabel='';
+   Timer? _timer;
+   bool _eventDirty = false;
+-  String _status='已配对 · 正在连接';
+-  String? _connectionError;
+-  bool get _connected=>_service!=null&&!_status.startsWith('连接中断');
++  final _refreshFailures=RefreshFailureBudget();
++  bool _historyStorageWarned=false;
++  final _connection=PeerConnectionStatus();
++  String? _connectionError,_mailboxError;
++  bool get _connected=>_service!=null;
++  String get _connectionLabel=>_connection.label(retrying:_connecting);
++  bool get _checkingConnection=>_connection.phase==PeerConnectionPhase.connecting||_connection.phase==PeerConnectionPhase.checking||(_connection.phase==PeerConnectionPhase.offline&&_connecting);
++  bool get _offlineCloudReady=>_cloudReady&&_groupId==null&&!_connection.online;
++  void _changeConnection(PeerConnectionPhase phase,{String? error}) {
++    if(!mounted)return;
++    final notice=_connection.transition(phase);
++    setState(()=>_connectionError=error);
++    _notify();
++    if(notice!=null&&_foreground)widget.onNotice(widget.record.id,notice);
++  }
+   String get _route=>_service==null?(_cloudReady&&_groupId==null?'云端离线信箱':''):_service!.isRelayed?(_service!.relay!.isFree?'免费中转':'自建中转'):Pairing.isOverlay(_service!.pairing.uri.host)?'外网组网':'局域网直连';
+   List<TransferItem> _items=[];
+   bool _panelOpen=false,_emojiOpen=false;
+@@ -514,13 +517,13 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
+       if(!widget.autoConnect||!_foreground)return;
+       _ensureEvents();
+       final interval=_service?.eventsHealthy==true?const Duration(seconds:60):(widget.active?const Duration(seconds:3):_hiddenInterval);
+-      if(_appliedRelay!=widget.relaySettings||_eventDirty||DateTime.now().difference(_lastRefresh)>=interval||(_cloudOrigin!=null&&DateTime.now().isAfter(_nextCloudSync)))unawaited(_refresh());
++      if(_appliedRelay!=widget.relaySettings||_refreshFailures.awaitingRetry||_eventDirty||DateTime.now().difference(_lastRefresh)>=interval||(_cloudOrigin!=null&&DateTime.now().isAfter(_nextCloudSync)))unawaited(_refresh());
+     });
+     WidgetsBinding.instance.addPostFrameCallback((_) {if(mounted){_notify();if(widget.autoConnect)unawaited(_refresh());}});
+   }
+   @override void didUpdateWidget(covariant _DeviceChatPage oldWidget){
+     super.didUpdateWidget(oldWidget);
+-    if(oldWidget.relaySettings!=widget.relaySettings){_cloudReady=false;_nextCloudSync=DateTime.fromMillisecondsSinceEpoch(0);_nextDirectAttempt=DateTime.fromMillisecondsSinceEpoch(0);}
++    if(oldWidget.relaySettings!=widget.relaySettings){_refreshFailures.reset();_cloudReady=false;_mailboxError=null;_nextCloudSync=DateTime.fromMillisecondsSinceEpoch(0);_nextDirectAttempt=DateTime.fromMillisecondsSinceEpoch(0);}
+     if(!oldWidget.active&&widget.active&&widget.autoConnect)WidgetsBinding.instance.addPostFrameCallback((_) {if(mounted)unawaited(_refresh());});
+   }
+   @override void didChangeAppLifecycleState(AppLifecycleState state){
+@@ -547,8 +550,8 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
+   void _notify(){
+     if(!mounted)return;
+     final recent=_items.isEmpty?null:_items.first;
+-    widget.onSummary(widget.record.id,_PeerSummary(_connected?(_route+' · 在线'):(_cloudReady&&_groupId==null?'电脑离线 · 云端可用':_connecting?'正在连接':'未连接 · 自动重试'),
+-      _busy?'正在传输':recent==null?'':recent.kind=='file'?'[文件] ${recent.name}':recent.text,_connected,_busy,recent?.time,List<GroupInfo>.of(_groups)));
++    widget.onSummary(widget.record.id,_PeerSummary(_connection.online?(_connectionLabel+' · '+_route):(_connectionLabel+(_offlineCloudReady?' · 云端可用':'')),
++      _busy?'正在传输':recent==null?'':recent.kind=='file'?'[文件] ${recent.name}':recent.text,_connection.online,_busy,recent?.time,List<GroupInfo>.of(_groups),_checkingConnection));
+   }
+   Future<void> _persist(Pairing pairing) async {
+     _remembered=pairing;
+@@ -556,13 +559,15 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
+   }
+   void _usePairing(Pairing pairing){
+     if(_busy||_connecting||_refreshing||pairing.pin!=widget.record.id)return;
+-    _remembered=pairing;_service?.close();_service=null;_cloudReady=false;_nextDirectAttempt=DateTime.fromMillisecondsSinceEpoch(0);
++    _remembered=pairing;_service?.close();_service=null;_refreshFailures.reset();_cloudReady=false;_nextDirectAttempt=DateTime.fromMillisecondsSinceEpoch(0);
++    _changeConnection(PeerConnectionPhase.disconnected);
+     if(widget.autoConnect)unawaited(_refresh());
+   }
+ 
+   Future<void> _connectPeer(Pairing pairing, {bool clearHistory = false}) async {
+     if (_connecting) return;
+     _connecting = true;
++    _changeConnection(_connection.phase==PeerConnectionPhase.offline?PeerConnectionPhase.offline:PeerConnectionPhase.connecting,error:_connectionError);
+     try {
+       final settings=widget.relaySettings;
+       final credential=await PhoneIdentity.credential(pairing.pin);
+@@ -571,6 +576,7 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
+       if (!mounted) { peer.service.close(); return; }
+       _service?.close();
+       _service = peer.service;
++      _refreshFailures.reset();
+       _appliedRelay=settings;
+       _service!.groupId=_groupId;
+       _deviceName = peer.name;
+@@ -578,11 +584,11 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
+       await _persist(peer.pairing);
+       if (mounted) setState(() {
+         if (clearHistory) { _items = []; _previewCache.clear(); }
+-        _status = '已连接 · $_deviceName';
+-        _connectionError = null;
+       });
++      _changeConnection(PeerConnectionPhase.online);
+     } finally {
+       _connecting = false;
++      if(mounted){setState((){});_notify();}
+     }
+   }
+ 
+@@ -709,7 +715,7 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
+       cloud=await _newMailbox(origin);
+       final list=await cloud.list();
+       if(!mounted||_cloudOrigin!=origin)return;
+-      _cloudReady=true;
++      setState((){_cloudReady=true;_mailboxError=null;});_notify();
+       // Receive complete authenticated payloads. Acknowledgement is strictly
+       // after the verified local file and durable journal metadata exist.
+       for(final manifest in list){
+@@ -735,7 +741,7 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
+       }
+     }catch(e){
+       _cloudReady=false;
+-      if(mounted&&!_connected)setState(()=>_connectionError=e is MailboxException?e.toString():'电脑离线，离线信箱暂不可用。待发送记录保留在手机中。');
++      if(mounted)setState(()=>_mailboxError=e is MailboxException?e.toString():'离线信箱暂不可用。待发送记录保留在手机中。');
+       _nextCloudSync=DateTime.now().add(const Duration(seconds:30));
+     }finally{cloud?.close();_cloudSyncing=false;if(mounted){setState((){});_notify();}}
+   }
+@@ -780,6 +786,13 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
+     return '操作失败：$e';
+   }
+ 
++  void _reportHistoryStorageFailure(){
++    if(!mounted||_historyStorageWarned)return;
++    _historyStorageWarned=true;
++    if(widget.active)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
++      content:Text('聊天记录本地缓存暂未保存，将在下次同步重试。电脑连接不受影响。')));
++  }
++
+   String get _networkHelp => '无法访问电脑。确认电脑保持开机、LinkBridge 正在运行且两端能上网；App 将自动重连。';
+ 
+   Future<void> _refresh({bool forceHealth = false}) async {
+@@ -790,12 +803,11 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
+     if(forceHealth)_nextDirectAttempt=DateTime.fromMillisecondsSinceEpoch(0);
+     LinkService? service = _service;
+     if(service?.isRelayed==true&&_appliedRelay!=widget.relaySettings){
+-      service!.close();_service=null;service=null;
++      service!.close();_service=null;service=null;_refreshFailures.reset();
+     }else if(service!=null){_appliedRelay=widget.relaySettings;}
+     try {
+       if (service == null) {
+         if(_cloudOrigin!=null&&DateTime.now().isBefore(_nextDirectAttempt)){await _refreshMailbox();return;}
+-        setState(() => _status = '已配对 · 正在自动连接');
+         await _connectPeer(_remembered);
+         service = _service;
+       }
+@@ -826,12 +838,12 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
+           _items = _mergeMailbox(data);
+           final present={..._items.map((x)=>x.id),..._pending.keys};
+           _progressById.removeWhere((id,_)=>!present.contains(id));
+-          _status = '已连接 · $_deviceName';
+-          _connectionError = null;
+         });
+         final signature=_signature(_items);
+         if(signature!=_historySignature){
+-          await _history.saveVerified(_items);_historySignature=signature;
++          try{
++            await _history.saveVerified(_items);_historySignature=signature;_historyStorageWarned=false;
++          }catch(_){_reportHistoryStorageFailure();}
+         }
+         if(_groupId==null&&!_busy){
+           // Direct records have reached the authoritative PC. Reconcile only
+@@ -839,7 +851,9 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
+           for(final item in data){
+             final entry=_mailboxEntries[item.id];
+             if(entry!=null&&entry.state!='receiving'&&_items.take(100).any((x)=>x.id==item.id)){
+-              await _mailboxJournal.remove(item.id);_mailboxEntries.remove(item.id);
++              try{
++                await _mailboxJournal.remove(item.id);_mailboxEntries.remove(item.id);
++              }catch(_){_reportHistoryStorageFailure();}
+             }
+           }
+           if(service.supportsClientItemId){
+@@ -863,7 +877,7 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
+               _service = direct.service; _service!.groupId=_groupId; _deviceName = direct.name; service.close();
+               service = direct.service;
+               await _persist(direct.pairing);
+-              if (mounted) setState(() => _status = '已连接 · $_deviceName');
++              if (mounted) setState(() {});
+             } else { direct.service.close(); }
+           } catch (_) { /* The working relay remains in use. */ }
+         }
+@@ -874,15 +888,22 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
+           if (changed && mounted) setState(() {});
+         }
+       }
++      if(mounted&&identical(service,_service)){_refreshFailures.reset();_changeConnection(PeerConnectionPhase.online);}
+     } catch (e) {
+       if (mounted && !_busy && identical(service, _service)) {
+-        _service?.close();
+-        _service = null;
+-        if(_cloudOrigin!=null)_nextDirectAttempt=DateTime.now().add(const Duration(seconds:60));
+-        setState(() {
+-          _status = '连接中断，正在自动重连…';
+-          _connectionError = service?.relay?.lastFailure?.message ?? _friendlyError(e);
+-        });
++        // One temporary network error is not an offline transition. The timer
++        // detects awaitingRetry and verifies again within its normal 3s tick,
++        // rather than waiting the otherwise healthy event interval (60s).
++        final retain=service!=null&&_connected&&!_refreshFailures.shouldDisconnect(e);
++        if(!retain){
++          _service?.close();
++          _service = null;
++          _refreshFailures.reset();
++          if(_cloudOrigin!=null)_nextDirectAttempt=DateTime.now().add(const Duration(seconds:60));
++          _changeConnection(PeerConnectionPhase.offline,error:service?.relay?.lastFailure?.message ?? _friendlyError(e));
++        }else{
++          _changeConnection(PeerConnectionPhase.checking,error:service.relay?.lastFailure?.message ?? _friendlyError(e));
++        }
+       }
+     } finally {
+       if(mounted&&_groupId==null)await _refreshMailbox();
+@@ -1056,16 +1077,11 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
+             actions:[TextButton(onPressed:()=>Navigator.pop(ctx,false),child:const Text('取消')),FilledButton(onPressed:()=>Navigator.pop(ctx,true),child:const Text('发送'))]));
+           if(send==true&&mounted)await _sendAttachments([await ChatExtras.location(position.latitude,position.longitude)]);break;
+         case ChatAction.contact:
+-          final name=TextEditingController(),phone=TextEditingController(),email=TextEditingController();
+-          try {
+-            final send=await showDialog<bool>(context:context,builder:(ctx)=>AlertDialog(title:const Text('发送个人名片'),
+-              content:SingleChildScrollView(child:Column(mainAxisSize:MainAxisSize.min,children:[
+-                TextField(controller:name,decoration:const InputDecoration(labelText:'姓名')),
+-                const SizedBox(height:8),TextField(controller:phone,keyboardType:TextInputType.phone,decoration:const InputDecoration(labelText:'电话')),
+-                const SizedBox(height:8),TextField(controller:email,keyboardType:TextInputType.emailAddress,decoration:const InputDecoration(labelText:'邮箱')),
+-              ])),actions:[TextButton(onPressed:()=>Navigator.pop(ctx,false),child:const Text('取消')),FilledButton(onPressed:()=>Navigator.pop(ctx,true),child:const Text('发送'))]));
+-            if(send==true&&mounted)await _sendAttachments([await ChatExtras.contact(name.text,phone.text,email.text)]);
+-          } finally {name.dispose();phone.dispose();email.dispose();}
++          final contact=await showDialog<(String,String,String)>(context:context,builder:(_)=>const ContactDialog());
++          if(contact!=null&&mounted){
++            final file=await ChatExtras.contact(contact.$1,contact.$2,contact.$3);
++            if(mounted)await _sendAttachments([file]);
++          }
+           break;
+         case ChatAction.favorites:
+           final favorites=_items.where((i)=>_favorites.contains(i.id)).toList();
+@@ -1194,21 +1210,30 @@ class _DeviceChatPageState extends State<_DeviceChatPage> with WidgetsBindingObs
+       leading:IconButton(onPressed:widget.onBack,icon:const Icon(Icons.arrow_back),tooltip:'返回电脑列表'),
+       title:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[
+         Text(_groupId==null?widget.record.displayName:_groupName,maxLines:1,overflow:TextOverflow.ellipsis,style:const TextStyle(fontWeight:FontWeight.bold,fontSize:19)),
+-        Text(_groupId!=null?'群聊 · ${widget.record.displayName}':_connected?'在线 · $_route · 手机 $_phoneLabel':_cloudReady?'电脑离线 · 云端信箱':'未连接 · 自动重试',style:const TextStyle(fontSize:12,color:Color(0xFFC3D9F4)))
++        Row(children:[
++          Icon(Icons.circle,size:9,color:_connection.online?const Color(0xFF6DE9A9):_checkingConnection?const Color(0xFFFFD07A):const Color(0xFFB7C1CD)),
++          const SizedBox(width:5),
++          Flexible(child:Text(_connection.online?'在线 · $_route · 手机 $_phoneLabel':_connectionLabel+(_offlineCloudReady?' · 云端可用':''),maxLines:1,overflow:TextOverflow.ellipsis,style:const TextStyle(fontSize:12,color:Color(0xFFC3D9F4)))),
++        ])
+       ]),actions:[IconButton(onPressed:()=>_refresh(forceHealth:true),icon:const Icon(Icons.refresh),tooltip:'重新连接'),IconButton(onPressed:_busy?null:_chooseConversation,icon:const Icon(Icons.groups_outlined),tooltip:'电脑私聊与群聊'),if(_groupId==null)IconButton(onPressed:_busy?null:()=>_deleteRecords(),icon:const Icon(Icons.delete_sweep_outlined),tooltip:'清空记录')]),
+     body: SafeArea(child:Column(children:[
+-      if(!_connected)Container(color:const Color(0xFFFFF4DB),width:double.infinity,padding:const EdgeInsets.all(10),child:Text(_cloudReady&&_groupId==null?'电脑离线，可加密暂存到自建服务器，接收后确认。':_groupId!=null?'群聊暂不支持云端离线传输。':_connecting?'正在连接电脑…':_connectionError??'已记住这台电脑，电脑在线后将自动连接。',style:const TextStyle(fontSize:12))),
++      if(!_connection.online)Container(color:const Color(0xFFFFF4DB),width:double.infinity,padding:const EdgeInsets.all(10),child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[
++        Text(_checkingConnection?'$_connectionLabel…':_connectionError??'已记住这台电脑，电脑在线后将自动连接。',style:const TextStyle(fontSize:12)),
++        if(_offlineCloudReady)const Text('云端信箱已验证可用，可加密暂存，电脑接收后确认。',style:TextStyle(fontSize:12)),
++        if(_checkingConnection&&_connectionError!=null)Text(_connectionError!,style:const TextStyle(fontSize:12)),
++        if(!_offlineCloudReady&&_groupId==null&&_mailboxError!=null)Text(_mailboxError!,style:const TextStyle(fontSize:12)),
++        if(_groupId!=null&&!_checkingConnection)const Text('群聊暂不支持云端离线传输。',style:TextStyle(fontSize:12)),
++      ])),
+       Expanded(child: Container(color: const Color(0xFFECECEC),child:visibleItems.isEmpty
+         ? Center(child:Column(mainAxisSize:MainAxisSize.min,children:[
+           Icon(Icons.swap_horiz_rounded,size:42,color:Colors.grey.shade500),const SizedBox(height:12),
+-          Text(_connected?'还没有传输记录':_cloudReady?'云端信箱可用':'连接后开始互传',style:const TextStyle(color:Color(0xFF777777))),
++          Text(_connection.online?'还没有传输记录':_offlineCloudReady?'云端信箱可用':'连接后开始互传',style:const TextStyle(color:Color(0xFF777777))),
+         ]))
+-        : ListView.builder(reverse:true,keyboardDismissBehavior:ScrollViewKeyboardDismissBehavior.onDrag,
+-            padding:const EdgeInsets.fromLTRB(12,8,12,10),itemCount:visibleItems.length,itemBuilder:(context,index){
++        : LatestMessageList(items:visibleItems,active:widget.active,conversationKey:_conversationKey,itemBuilder:(context,index){
+               final x=visibleItems[index];
+               final stamp=index==visibleItems.length-1||x.time.difference(visibleItems[index+1].time).abs()>const Duration(minutes:5);
+               final t=x.time.toLocal();
+-              return Column(children:[
++              return Column(key:ValueKey(x.id),children:[
+                 if(stamp)Padding(padding:const EdgeInsets.symmetric(vertical:9),child:Text('${t.month}/${t.day}  ${t.hour.toString().padLeft(2,'0')}:${t.minute.toString().padLeft(2,'0')}',style:const TextStyle(color:Color(0xFF929292),fontSize:11))),
+                 ChatMessage(key:ValueKey(x.id),item:x,preview:_preview(x),favorite:_favorites.contains(x.id),progress:_progressById[x.id],onOpen:(){final queued=_groupId==null?_mailboxEntries[x.id]:null;if(queued!=null&&queued.item.direction=='phone'&&(queued.state=='queued'||queued.state=='expired')){unawaited(_retryMailbox(queued));return;}final pending=_pending[x.id];if(pending!=null){if(_progressById[x.id]?.failed==true)unawaited(_retry(pending));}else if(!_busy)unawaited(_openFile(x));},onMenu:(){if(!_pending.containsKey(x.id)&&!_busy)unawaited(_messageMenu(x));})
+               ]);
+diff --git a/mobile/lib/services/peer_connection_status.dart b/mobile/lib/services/peer_connection_status.dart
+new file mode 100644
+index 0000000..fe3b7a5
+--- /dev/null
++++ b/mobile/lib/services/peer_connection_status.dart
+@@ -0,0 +1,42 @@
++enum PeerConnectionPhase { disconnected, connecting, online, checking, offline, paused }
++
++/// PC status is independent of the cloud mailbox. Only authenticated success
++/// marks a PC online; one transient failure is a visible verification state.
++class PeerConnectionStatus {
++  PeerConnectionPhase phase = PeerConnectionPhase.disconnected;
++  bool _wasOnline = false;
++  bool _outageNotified = false;
++  bool get online => phase == PeerConnectionPhase.online;
++  String label({bool retrying = false}) => switch (phase) {
++    PeerConnectionPhase.disconnected => '未连接',
++    PeerConnectionPhase.connecting => '正在连接',
++    PeerConnectionPhase.online => '在线',
++    PeerConnectionPhase.checking => '正在检测连接（1/2）',
++    PeerConnectionPhase.offline => retrying ? '已离线 · 正在重连' : '已离线',
++    PeerConnectionPhase.paused => '已断开',
++  };
++  /// At most one notice per confirmed outage and recovery.
++  String? transition(PeerConnectionPhase next) {
++    if (next == phase) return null;
++    phase = next;
++    switch (next) {
++      case PeerConnectionPhase.online:
++        final recovered = _wasOnline && _outageNotified;
++        _wasOnline = true;
++        _outageNotified = false;
++        return recovered ? '电脑连接已恢复' : null;
++      case PeerConnectionPhase.offline:
++        if (_wasOnline && !_outageNotified) {
++          _outageNotified = true;
++          return '电脑连接已断开，将自动重连';
++        }
++        return null;
++      case PeerConnectionPhase.paused:
++        _wasOnline = false;
++        _outageNotified = false;
++        return null;
++      default:
++        return null;
++    }
++  }
++}
+diff --git a/mobile/lib/services/phone_identity.dart b/mobile/lib/services/phone_identity.dart
+index 7885896..8e6c01d 100644
+--- a/mobile/lib/services/phone_identity.dart
++++ b/mobile/lib/services/phone_identity.dart
+@@ -12,7 +12,14 @@ class PhoneIdentity {
+   static Future<String> _load() async {
+     const storage=FlutterSecureStorage();
+     final existing=await storage.read(key:storageKey);
+-    if(existing!=null&&RegExp(r'^[0-9a-f]{64}$').hasMatch(existing))return existing;
++    if(existing!=null){
++      // A normal update retains this secret. Do not silently rotate an
++      // existing but invalid identity and create another device on the PC.
++      if(!RegExp(r'^[0-9a-f]{64}$').hasMatch(existing)){
++        throw const FormatException('手机设备身份数据异常，请保留原应用数据，勿卸载重装。');
++      }
++      return existing;
++    }
+     final random=Random.secure();
+     final secret=List.generate(32,(_)=>random.nextInt(256).toRadixString(16).padLeft(2,'0')).join();
+     await storage.write(key:storageKey,value:secret);
+diff --git a/mobile/lib/services/refresh_failure_budget.dart b/mobile/lib/services/refresh_failure_budget.dart
+new file mode 100644
+index 0000000..f8c494a
+--- /dev/null
++++ b/mobile/lib/services/refresh_failure_budget.dart
+@@ -0,0 +1,42 @@
++import 'dart:async';
++import 'dart:io';
++
++/// Tolerate only a single transient failure of an *already authenticated*
++/// connection. This does not relax TLS/identity/protocol validation, and it
++/// does not control the initial connection or offline retry policy.
++class RefreshFailureBudget {
++  int _failures = 0;
++  bool get awaitingRetry => _failures == 1;
++
++  void reset() => _failures = 0;
++
++  bool shouldDisconnect(Object error) {
++    if (!_transient(error)) {
++      reset();
++      return true;
++    }
++    if (++_failures >= 2) {
++      reset();
++      return true;
++    }
++    return false;
++  }
++
++  static bool _transient(Object error) {
++    if (error is SocketException || error is TimeoutException) return true;
++    if (error is HttpException) {
++      // _json wraps explicit HTTP status. 401/403 and unexpected protocol
++      // responses are not treated as transient authenticated connections.
++      final status = RegExp(r'^电脑端返回 (\d{3})$').firstMatch(error.message);
++      if (status != null) {
++        return const {'408', '429', '500', '502', '503', '504'}
++            .contains(status.group(1));
++      }
++      // HttpClient's transport failure can surface as HttpException rather
++      // than SocketException, but unknown HTTP/protocol errors fail closed.
++      return error.message.startsWith('Connection closed') ||
++          error.message.startsWith('Connection terminated');
++    }
++    return false;
++  }
++}
+diff --git a/mobile/lib/services/update_service.dart b/mobile/lib/services/update_service.dart
+index 1dfa899..d478f14 100644
+--- a/mobile/lib/services/update_service.dart
++++ b/mobile/lib/services/update_service.dart
+@@ -11,7 +11,7 @@ class UpdateInfo {
+ }
+ 
+ class UpdateService {
+-  static const currentVersion = '0.5.0';
++  static const currentVersion = '0.5.1';
+   static const mirrorBase = 'https://hengnuoan.cn/linkbridge/updates';
+   static const mirrorFeed = '$mirrorBase/update.json';
+   static const repo = 'https://github.com/zhuhengdainzi/linkbridge-mobile-transfer';
+diff --git a/mobile/lib/widgets/connection_notice.dart b/mobile/lib/widgets/connection_notice.dart
+new file mode 100644
+index 0000000..35ff3c7
+--- /dev/null
++++ b/mobile/lib/widgets/connection_notice.dart
+@@ -0,0 +1,43 @@
++import 'dart:async';
++import 'package:flutter/material.dart';
++
++/// One pointer-transparent, centered five-second notice. Replaces a previous
++/// notice rather than stacking and never blocks chat input or navigation.
++class ConnectionNotice {
++  OverlayEntry? _entry;
++  Timer? _timer;
++  String? _message;
++
++  void show(BuildContext context, String message) {
++    if (_entry != null && _message == message) return;
++    clear();
++    final overlay = Overlay.maybeOf(context);
++    if (overlay == null) return;
++    _message = message;
++    _entry = OverlayEntry(builder: (_) => Positioned.fill(
++      child: IgnorePointer(child: Center(child: SafeArea(child: Padding(
++        padding: const EdgeInsets.all(24),
++        child: Material(
++          color: const Color(0xE6263446),
++          borderRadius: BorderRadius.circular(12),
++          child: Padding(padding: const EdgeInsets.symmetric(horizontal:20,vertical:14),
++            child: Text(message,textAlign:TextAlign.center,style:const TextStyle(color:Colors.white,fontSize:15))),
++        ),
++      )))),
++    ));
++    overlay.insert(_entry!);
++    _timer = Timer(const Duration(seconds:5), clear);
++  }
++
++  void clear() {
++    _timer?.cancel();
++    _timer = null;
++    final entry = _entry;
++    _entry = null;
++    _message = null;
++    if (entry != null) {
++      entry.remove();
++      entry.dispose();
++    }
++  }
++}
+diff --git a/mobile/lib/widgets/input_dialogs.dart b/mobile/lib/widgets/input_dialogs.dart
+new file mode 100644
+index 0000000..a978cf1
+--- /dev/null
++++ b/mobile/lib/widgets/input_dialogs.dart
+@@ -0,0 +1,250 @@
++import 'package:flutter/material.dart';
++
++import '../services/relay_settings.dart';
++
++/// Dialog routes own their controllers until their exit animation has finished.
++/// showDialog's Future resolves on pop, *before* the old route is deactivated.
++class RelaySettingsDialog extends StatefulWidget {
++  const RelaySettingsDialog({super.key, required this.initial});
++  final RelaySettings initial;
++
++  @override
++  State<RelaySettingsDialog> createState() => _RelaySettingsDialogState();
++}
++
++class _RelaySettingsDialogState extends State<RelaySettingsDialog> {
++  late RelayMode _mode = widget.initial.mode;
++  late final TextEditingController _controller;
++  String? _error;
++  bool _closing = false;
++
++  @override
++  void initState() {
++    super.initState();
++    _controller = TextEditingController(
++      text: widget.initial.customOrigin?.toString() ?? '',
++    );
++  }
++
++  @override
++  void dispose() {
++    _controller.dispose();
++    super.dispose();
++  }
++
++  void _finish([RelaySettings? settings]) {
++    if (_closing) return;
++    _closing = true;
++    FocusScope.of(context).unfocus();
++    Navigator.of(context).pop(settings);
++  }
++
++  void _save() {
++    if (_closing) return;
++    try {
++      final value = _controller.text.trim();
++      final endpoint = value.isEmpty ? null : RelaySettings.parseCustom(value);
++      if (_mode == RelayMode.custom && endpoint == null) {
++        throw const FormatException('请输入自建服务器地址');
++      }
++      _finish(RelaySettings(mode: _mode, customOrigin: endpoint));
++    } on FormatException catch (e) {
++      setState(() => _error = e.message);
++    }
++  }
++
++  @override
++  Widget build(BuildContext context) => AlertDialog(
++        title: const Text('异地中转服务器'),
++        content: SingleChildScrollView(
++          child: Column(
++            mainAxisSize: MainAxisSize.min,
++            crossAxisAlignment: CrossAxisAlignment.start,
++            children: [
++              const Text('局域网始终优先直连。仅异地连接使用此设置。'),
++              RadioGroup<RelayMode>(
++                groupValue: _mode,
++                onChanged: (value) {
++                  if (_closing || value == null) return;
++                  setState(() {
++                    _mode = value;
++                    _error = null;
++                  });
++                },
++                child: Column(
++                  mainAxisSize: MainAxisSize.min,
++                  children: [
++                    for (final mode in RelayMode.values)
++                      RadioListTile<RelayMode>(
++                        value: mode,
++                        title: Text(switch (mode) {
++                          RelayMode.automatic => '自动选择（自建优先）',
++                          RelayMode.free => '免费 Cloudflare',
++                          RelayMode.custom => '我的服务器',
++                        }),
++                      ),
++                  ],
++                ),
++              ),
++              TextField(
++                controller: _controller,
++                keyboardType: TextInputType.url,
++                autocorrect: false,
++                onChanged: (_) {
++                  if (!_closing && _error != null)
++                    setState(() => _error = null);
++                },
++                decoration: InputDecoration(
++                  labelText: '自建 WSS 地址',
++                  hintText: 'wss://relay.example.com',
++                  errorText: _error,
++                ),
++              ),
++              const SizedBox(height: 8),
++              const Text(
++                '自建服务须先部署，并在电脑端配置同一地址。切换不会删除配对记录或会话。',
++                style: TextStyle(fontSize: 12),
++              ),
++            ],
++          ),
++        ),
++        actions: [
++          TextButton(onPressed: _finish, child: const Text('取消')),
++          FilledButton(onPressed: _save, child: const Text('保存')),
++        ],
++      );
++}
++
++/// Text input route for pairing and renaming. Results are immutable values,
++/// not a controller which the caller may dispose during the exit transition.
++class TextInputDialog extends StatefulWidget {
++  const TextInputDialog({
++    super.key,
++    required this.title,
++    required this.confirmLabel,
++    this.initial = '',
++    this.description,
++    this.fieldLabel,
++    this.maxLines = 1,
++    this.maxLength,
++    this.trim = false,
++  });
++  final String title, confirmLabel, initial;
++  final String? description, fieldLabel;
++  final int maxLines;
++  final int? maxLength;
++  final bool trim;
++  @override
++  State<TextInputDialog> createState() => _TextInputDialogState();
++}
++
++class _TextInputDialogState extends State<TextInputDialog> {
++  late final _controller = TextEditingController(text: widget.initial);
++  bool _closing = false;
++  @override
++  void dispose() {
++    _controller.dispose();
++    super.dispose();
++  }
++
++  void _finish([String? value]) {
++    if (_closing) return;
++    _closing = true;
++    FocusScope.of(context).unfocus();
++    Navigator.of(context).pop(value);
++  }
++
++  @override
++  Widget build(BuildContext context) => AlertDialog(
++        title: Text(widget.title),
++        content: SingleChildScrollView(
++          child: Column(
++            mainAxisSize: MainAxisSize.min,
++            children: [
++              if (widget.description != null) ...[
++                Text(widget.description!),
++                const SizedBox(height: 12),
++              ],
++              TextField(
++                controller: _controller,
++                maxLines: widget.maxLines,
++                maxLength: widget.maxLength,
++                decoration: widget.fieldLabel == null
++                    ? null
++                    : InputDecoration(labelText: widget.fieldLabel),
++              ),
++            ],
++          ),
++        ),
++        actions: [
++          TextButton(onPressed: _finish, child: const Text('取消')),
++          FilledButton(
++            onPressed: () => _finish(
++                widget.trim ? _controller.text.trim() : _controller.text),
++            child: Text(widget.confirmLabel),
++          ),
++        ],
++      );
++}
++
++class ContactDialog extends StatefulWidget {
++  const ContactDialog({super.key});
++  @override
++  State<ContactDialog> createState() => _ContactDialogState();
++}
++
++class _ContactDialogState extends State<ContactDialog> {
++  final _name = TextEditingController(),
++      _phone = TextEditingController(),
++      _email = TextEditingController();
++  bool _closing = false;
++  @override
++  void dispose() {
++    _name.dispose();
++    _phone.dispose();
++    _email.dispose();
++    super.dispose();
++  }
++
++  void _finish([(String, String, String)? result]) {
++    if (_closing) return;
++    _closing = true;
++    FocusScope.of(context).unfocus();
++    Navigator.of(context).pop(result);
++  }
++
++  @override
++  Widget build(BuildContext context) => AlertDialog(
++        title: const Text('发送个人名片'),
++        content: SingleChildScrollView(
++          child: Column(
++            mainAxisSize: MainAxisSize.min,
++            children: [
++              TextField(
++                controller: _name,
++                decoration: const InputDecoration(labelText: '姓名'),
++              ),
++              const SizedBox(height: 8),
++              TextField(
++                controller: _phone,
++                keyboardType: TextInputType.phone,
++                decoration: const InputDecoration(labelText: '电话'),
++              ),
++              const SizedBox(height: 8),
++              TextField(
++                controller: _email,
++                keyboardType: TextInputType.emailAddress,
++                decoration: const InputDecoration(labelText: '邮箱'),
++              ),
++            ],
++          ),
++        ),
++        actions: [
++          TextButton(onPressed: _finish, child: const Text('取消')),
++          FilledButton(
++            onPressed: () => _finish((_name.text, _phone.text, _email.text)),
++            child: const Text('发送'),
++          ),
++        ],
++      );
++}
+diff --git a/mobile/lib/widgets/latest_message_list.dart b/mobile/lib/widgets/latest_message_list.dart
+new file mode 100644
+index 0000000..ed3948f
+--- /dev/null
++++ b/mobile/lib/widgets/latest_message_list.dart
+@@ -0,0 +1,81 @@
++import 'package:flutter/material.dart';
++
++import '../services/transfer_item.dart';
++
++/// The chat list is reversed: minScrollExtent (normally zero) is the latest
++/// message at the visual bottom. Only a genuinely new message, activating a
++/// conversation, or a conversation change requests a new bottom position.
++class LatestMessageList extends StatefulWidget {
++  const LatestMessageList({
++    super.key,
++    required this.items,
++    required this.active,
++    required this.conversationKey,
++    required this.itemBuilder,
++  });
++  final List<TransferItem> items;
++  final bool active;
++  final String conversationKey;
++  final IndexedWidgetBuilder itemBuilder;
++
++  @override
++  State<LatestMessageList> createState() => _LatestMessageListState();
++}
++
++class _LatestMessageListState extends State<LatestMessageList> {
++  final _scroll = ScrollController(keepScrollOffset: false);
++  bool _scheduled = false;
++
++  @override
++  void initState() {
++    super.initState();
++    _requestLatest();
++  }
++
++  @override
++  void didUpdateWidget(covariant LatestMessageList oldWidget) {
++    super.didUpdateWidget(oldWidget);
++    if (!widget.active) return;
++    final oldIds = oldWidget.items.map((item) => item.id).toSet();
++    if (!oldWidget.active ||
++        oldWidget.conversationKey != widget.conversationKey ||
++        widget.items.any((item) => !oldIds.contains(item.id))) {
++      _requestLatest();
++    }
++  }
++
++  void _requestLatest() {
++    if (!widget.active || _scheduled) return;
++    _scheduled = true;
++    WidgetsBinding.instance.addPostFrameCallback((_) {
++      _scheduled = false;
++      if (!mounted || !widget.active || !_scroll.hasClients) return;
++      final position = _scroll.position;
++      if (position.hasContentDimensions &&
++          position.pixels != position.minScrollExtent) {
++        _scroll.jumpTo(position.minScrollExtent);
++      }
++    });
++  }
++
++  @override
++  void dispose() {
++    _scroll.dispose();
++    super.dispose();
++  }
++
++  @override
++  Widget build(BuildContext context) => ListView.builder(
++    controller: _scroll,
++    primary: false,
++    reverse: true,
++    keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
++    padding: const EdgeInsets.fromLTRB(12, 8, 12, 10),
++    itemCount: widget.items.length,
++    itemBuilder: widget.itemBuilder,
++    findChildIndexCallback: (key) {
++      final index = widget.items.indexWhere((item) => ValueKey(item.id) == key);
++      return index < 0 ? null : index;
++    },
++  );
++}
+diff --git a/mobile/lib/widgets/media_viewer.dart b/mobile/lib/widgets/media_viewer.dart
+index aa37a96..d5469dc 100644
+--- a/mobile/lib/widgets/media_viewer.dart
++++ b/mobile/lib/widgets/media_viewer.dart
+@@ -1,60 +1,255 @@
++import 'dart:async';
+ import 'dart:io';
++
+ import 'package:flutter/material.dart';
++import 'package:flutter/services.dart';
+ import 'package:video_player/video_player.dart';
++
+ import '../services/media_preview.dart';
+ import '../services/transfer_actions.dart';
+ 
+ class MediaViewer extends StatefulWidget {
+-  const MediaViewer({super.key,required this.file,required this.name,required this.kind});
++  const MediaViewer({
++    super.key,
++    required this.file,
++    required this.name,
++    required this.kind,
++  });
+   final File file;
+   final String name;
+   final ChatMediaKind kind;
+-  @override State<MediaViewer> createState()=>_MediaViewerState();
++  @override
++  State<MediaViewer> createState() => _MediaViewerState();
+ }
++
+ class _MediaViewerState extends State<MediaViewer> {
+   VideoPlayerController? _player;
+   String? _error;
+-  @override void initState() {
++  bool _fullscreen = false;
++  // Serialize orientation changes. Even if the user exits during an async
++  // landscape request, the last command restores the original app policy.
++  static Future<void> _orientationChanges = Future<void>.value();
++
++  @override
++  void initState() {
+     super.initState();
+-    if(widget.kind==ChatMediaKind.video||widget.kind==ChatMediaKind.audio) _load();
++    if (widget.kind == ChatMediaKind.video ||
++        widget.kind == ChatMediaKind.audio) {
++      unawaited(_load());
++    }
+   }
++
+   Future<void> _load() async {
+-    final p=VideoPlayerController.file(widget.file);
+-    _player=p;
+-    try {await p.initialize();if(!mounted)return;p.addListener(_tick);setState((){});await p.play();}
+-    catch(_){if(mounted)setState(()=>_error='此设备不支持该媒体格式，可保存后使用其他播放器。');}
++    final p = VideoPlayerController.file(widget.file);
++    _player = p;
++    try {
++      await p.initialize();
++      if (!mounted) return;
++      p.addListener(_tick);
++      setState(() {});
++      await p.play();
++    } catch (_) {
++      if (mounted) setState(() => _error = '此设备不支持该媒体格式，可保存后使用其他播放器。');
++    }
++  }
++
++  void _tick() {
++    if (mounted) setState(() {});
++  }
++
++  void _requestOrientation(bool fullscreen) {
++    _orientationChanges = _orientationChanges.then((_) async {
++      try {
++        // The main application does not lock orientation; restore [] on exit.
++        await SystemChrome.setPreferredOrientations(
++          fullscreen
++              ? const [
++                  DeviceOrientation.landscapeLeft,
++                  DeviceOrientation.landscapeRight,
++                ]
++              : const <DeviceOrientation>[],
++        );
++      } catch (_) {
++        // Some big screens disallow app-specific rotation. The expanded player
++        // still uses the current screen and supports natural device rotation.
++      }
++    });
++  }
++
++  void _toggleFullscreen() {
++    if (!mounted ||
++        widget.kind != ChatMediaKind.video ||
++        _player?.value.isInitialized != true)
++      return;
++    setState(() => _fullscreen = !_fullscreen);
++    _requestOrientation(_fullscreen);
+   }
+-  void _tick(){if(mounted)setState((){});}
+-  @override void dispose(){_player?.removeListener(_tick);_player?.dispose();super.dispose();}
++
++  @override
++  void dispose() {
++    if (_fullscreen) _requestOrientation(false);
++    _player?.removeListener(_tick);
++    unawaited(_player?.dispose() ?? Future<void>.value());
++    super.dispose();
++  }
++
+   Future<void> _save() async {
+-    try{final saved=await TransferActions.saveToFolder(widget.file.path);if(mounted&&saved)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('文件已保存')));}
+-    catch(_){if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('保存失败')));}
++    try {
++      final saved = await TransferActions.saveToFolder(widget.file.path);
++      if (mounted && saved)
++        ScaffoldMessenger.of(context)
++            .showSnackBar(const SnackBar(content: Text('文件已保存')));
++    } catch (_) {
++      if (mounted)
++        ScaffoldMessenger.of(context)
++            .showSnackBar(const SnackBar(content: Text('保存失败')));
++    }
+   }
++
+   Future<void> _share() async {
+     try {
+       await _player?.pause();
+-      final opened=await TransferActions.shareFile(widget.file.path);
+-      if(!opened&&mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('无法打开分享菜单')));
++      if (!mounted) return;
++      final opened = await TransferActions.shareFile(widget.file.path);
++      if (!opened && mounted)
++        ScaffoldMessenger.of(context)
++            .showSnackBar(const SnackBar(content: Text('无法打开分享菜单')));
+     } catch (_) {
+-      if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('分享失败，请保存原文件后重试')));
++      if (mounted)
++        ScaffoldMessenger.of(context)
++            .showSnackBar(const SnackBar(content: Text('分享失败，请保存原文件后重试')));
+     }
+   }
+-  @override Widget build(BuildContext context){
+-    final p=_player;final ready=p?.value.isInitialized??false;
+-    return Scaffold(backgroundColor:Colors.black,appBar:AppBar(backgroundColor:Colors.black,foregroundColor:Colors.white,title:Text(widget.name,maxLines:1,overflow:TextOverflow.ellipsis),
+-      actions:[IconButton(onPressed:_share,icon:const Icon(Icons.ios_share),tooltip:'转发到其他应用'),IconButton(onPressed:_save,icon:const Icon(Icons.download),tooltip:'保存原文件')]),
+-      body:SafeArea(child:widget.kind==ChatMediaKind.image?Center(child:InteractiveViewer(minScale:.5,maxScale:5,child:Image.file(widget.file,fit:BoxFit.contain,errorBuilder:(_,error,stack)=>const Text('无法预览该图片格式，可保存原文件',style:TextStyle(color:Colors.white))))):
+-        _error!=null?Center(child:Text(_error!,style:const TextStyle(color:Colors.white))):
+-        !ready?const Center(child:CircularProgressIndicator()):
+-        Column(children:[
+-          Expanded(child:Center(child:widget.kind==ChatMediaKind.video?AspectRatio(aspectRatio:p!.value.aspectRatio>0?p.value.aspectRatio:16/9,child:VideoPlayer(p)):
+-            const Icon(Icons.music_note_rounded,color:Colors.white,size:90))),
+-          VideoProgressIndicator(p!,allowScrubbing:true,padding:const EdgeInsets.all(16)),
+-          Row(mainAxisAlignment:MainAxisAlignment.center,children:[
+-            Text(MediaPreview.durationLabel(p.value.position.inSeconds),style:const TextStyle(color:Colors.white)),
+-            IconButton(onPressed:()=>p.value.isPlaying?p.pause():p.play(),icon:Icon(p.value.isPlaying?Icons.pause_circle_filled:Icons.play_circle_filled,size:44,color:Colors.white)),
+-            Text(MediaPreview.durationLabel(p.value.duration.inSeconds),style:const TextStyle(color:Colors.white)),
+-          ]),const SizedBox(height:16)
+-        ])));
++
++  Widget _controls(VideoPlayerController p) => Column(
++    mainAxisSize: MainAxisSize.min,
++    children: [
++      VideoProgressIndicator(
++        p,
++        allowScrubbing: true,
++        padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
++      ),
++      Row(
++        mainAxisAlignment: MainAxisAlignment.center,
++        children: [
++          Text(
++            MediaPreview.durationLabel(p.value.position.inSeconds),
++            style: const TextStyle(color: Colors.white),
++          ),
++          IconButton(
++            onPressed: () => p.value.isPlaying ? p.pause() : p.play(),
++            icon: Icon(
++              p.value.isPlaying
++                  ? Icons.pause_circle_filled
++                  : Icons.play_circle_filled,
++              size: 44,
++              color: Colors.white,
++            ),
++            tooltip: p.value.isPlaying ? '暂停' : '播放',
++          ),
++          Text(
++            MediaPreview.durationLabel(p.value.duration.inSeconds),
++            style: const TextStyle(color: Colors.white),
++          ),
++          if (widget.kind == ChatMediaKind.video) ...[
++            const SizedBox(width: 12),
++            IconButton(
++              onPressed: _toggleFullscreen,
++              icon: Icon(
++                _fullscreen ? Icons.fullscreen_exit : Icons.fullscreen,
++                color: Colors.white,
++              ),
++              tooltip: _fullscreen ? '退出横屏' : '横屏全屏播放',
++            ),
++          ],
++        ],
++      ),
++      if (!_fullscreen) const SizedBox(height: 16),
++    ],
++  );
++
++  @override
++  Widget build(BuildContext context) {
++    final p = _player;
++    final ready = p?.value.isInitialized ?? false;
++    return PopScope(
++      canPop: !_fullscreen,
++      onPopInvokedWithResult: (didPop, _) {
++        if (!didPop && _fullscreen) _toggleFullscreen();
++      },
++      child: Scaffold(
++        backgroundColor: Colors.black,
++        appBar: _fullscreen
++            ? null
++            : AppBar(
++                backgroundColor: Colors.black,
++                foregroundColor: Colors.white,
++                title: Text(
++                  widget.name,
++                  maxLines: 1,
++                  overflow: TextOverflow.ellipsis,
++                ),
++                actions: [
++                  IconButton(
++                    onPressed: _share,
++                    icon: const Icon(Icons.ios_share),
++                    tooltip: '转发到其他应用',
++                  ),
++                  IconButton(
++                    onPressed: _save,
++                    icon: const Icon(Icons.download),
++                    tooltip: '保存原文件',
++                  ),
++                ],
++              ),
++        body: SafeArea(
++          child: widget.kind == ChatMediaKind.image
++              ? Center(
++                  child: InteractiveViewer(
++                    minScale: .5,
++                    maxScale: 5,
++                    child: Image.file(
++                      widget.file,
++                      fit: BoxFit.contain,
++                      errorBuilder: (_, error, stack) => const Text(
++                        '无法预览该图片格式，可保存原文件',
++                        style: TextStyle(color: Colors.white),
++                      ),
++                    ),
++                  ),
++                )
++              : _error != null
++              ? Center(
++                  child: Text(
++                    _error!,
++                    style: const TextStyle(color: Colors.white),
++                  ),
++                )
++              : !ready
++              ? const Center(child: CircularProgressIndicator())
++              : Column(
++                  children: [
++                    Expanded(
++                      child: Center(
++                        child: widget.kind == ChatMediaKind.video
++                            ? AspectRatio(
++                                aspectRatio: p!.value.aspectRatio > 0
++                                    ? p.value.aspectRatio
++                                    : 16 / 9,
++                                child: VideoPlayer(p),
++                              )
++                            : const Icon(
++                                Icons.music_note_rounded,
++                                color: Colors.white,
++                                size: 90,
++                              ),
++                      ),
++                    ),
++                    _controls(p!),
++                  ],
++                ),
++        ),
++      ),
++    );
+   }
+ }
+diff --git a/mobile/pubspec.yaml b/mobile/pubspec.yaml
+index baad523..0c62193 100644
+--- a/mobile/pubspec.yaml
++++ b/mobile/pubspec.yaml
+@@ -1,7 +1,7 @@
+ name: linkbridge
+ description: Secure phone and Windows file transfer.
+ publish_to: none
+-version: 0.5.0+21
++version: 0.5.1+22
+ environment:
+   sdk: '>=3.6.0 <4.0.0'
+ dependencies:
+diff --git a/mobile/test/android_release_signing_test.py b/mobile/test/android_release_signing_test.py
+new file mode 100644
+index 0000000..b65ed42
+--- /dev/null
++++ b/mobile/test/android_release_signing_test.py
+@@ -0,0 +1,52 @@
++"""Test release guardrails without opening any real keystore or creating a key."""
++import importlib.util
++import os
++from pathlib import Path
++import subprocess
++import tempfile
++import unittest
++from unittest.mock import patch
++
++spec=importlib.util.spec_from_file_location("signer",Path(__file__).parent.parent/"configure_release_signing.py")
++signer=importlib.util.module_from_spec(spec)
++spec.loader.exec_module(signer)
++
++class ReleaseSigningTests(unittest.TestCase):
++    def test_exact_template_replaces_default_debug_signer(self):
++        with tempfile.TemporaryDirectory() as folder:
++            gradle=Path(folder)/"build.gradle.kts"
++            gradle.write_text(signer.OLD, encoding="utf-8")
++            signer.configure_gradle(gradle)
++            updated=gradle.read_text(encoding="utf-8")
++            self.assertIn('signingConfigs.getByName("linkbridgeRelease")',updated)
++            self.assertNotIn('signingConfigs.getByName("debug")',updated)
++            self.assertNotIn('private-key-value',updated)
++            with self.assertRaises(ValueError): signer.configure_gradle(gradle)
++    def test_missing_secret_does_not_write_or_fallback(self):
++        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ,{signer.CERT:"a"*64,signer.B64:"",signer.PASSWORD:""},clear=False):
++            key=Path(folder)/"fake.p12"
++            gradle=Path(folder)/"build.gradle.kts"
++            gradle.write_text(signer.OLD,encoding="utf-8")
++            with self.assertRaises(ValueError): signer.prepare(key,gradle)
++            self.assertFalse(key.exists())
++            self.assertEqual(gradle.read_text(encoding="utf-8"),signer.OLD)
++    def test_wrong_certificate_removes_temporary_key_before_build(self):
++        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ,{signer.CERT:"a"*64,signer.B64:"dGVzdA==",signer.PASSWORD:"test-only-placeholder"},clear=False):
++            key=Path(folder)/"fake.p12"
++            gradle=Path(folder)/"build.gradle.kts"
++            gradle.write_text(signer.OLD,encoding="utf-8")
++            with patch.object(signer.subprocess,"run",return_value=subprocess.CompletedProcess([],0,b"fake-cert",b"")):
++                with self.assertRaises(ValueError): signer.prepare(key,gradle)
++            self.assertFalse(key.exists())
++            self.assertEqual(gradle.read_text(encoding="utf-8"),signer.OLD)
++    def test_verify_rejects_debuggable_and_wrong_signer(self):
++        with patch.dict(os.environ,{signer.CERT:"a"*64},clear=False):
++            with patch.object(signer.subprocess,"run",return_value=subprocess.CompletedProcess([],0,"Signer #1 certificate SHA-256 digest: "+"b"*64,"")):
++                with self.assertRaises(ValueError): signer.verify(Path("fake.apk"),"fake-signer","fake-analyzer")
++            cert=subprocess.CompletedProcess([],0,"Signer #1 certificate SHA-256 digest: "+"a"*64,"")
++            with patch.object(signer.subprocess,"run",side_effect=[cert,subprocess.CompletedProcess([],0,"true","")]):
++                with self.assertRaises(ValueError): signer.verify(Path("fake.apk"),"fake-signer","fake-analyzer")
++            with patch.object(signer.subprocess,"run",side_effect=[cert,subprocess.CompletedProcess([],0,"false","")]):
++                signer.verify(Path("fake.apk"),"fake-signer","fake-analyzer")
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/mobile/test/dialog_lifecycle_test.dart b/mobile/test/dialog_lifecycle_test.dart
+new file mode 100644
+index 0000000..ce46fb7
+--- /dev/null
++++ b/mobile/test/dialog_lifecycle_test.dart
+@@ -0,0 +1,95 @@
++import 'dart:convert';
++
++import 'package:flutter/material.dart';
++import 'package:flutter_test/flutter_test.dart';
++import 'package:flutter_secure_storage/flutter_secure_storage.dart';
++import 'package:linkbridge/main.dart';
++import 'package:linkbridge/services/device_directory.dart';
++import 'package:linkbridge/services/pairing.dart';
++import 'package:linkbridge/services/relay_settings.dart';
++
++void main() {
++  TestWidgetsFlutterBinding.ensureInitialized();
++  testWidgets(
++    'focused custom server dialog survives reverse route animation after save and cancel',
++    (tester) async {
++      final existing = SavedComputer(
++        Pairing.parse(
++          'linkbridge://192.168.1.10:17443?pin=${'a' * 64}&key=${'b' * 64}',
++        ),
++        '办公电脑',
++      );
++      FlutterSecureStorage.setMockInitialValues({
++        DeviceDirectory.key: jsonEncode([existing.toJson()]),
++      });
++      await tester.pumpWidget(
++        const LinkBridgeApp(autoCheckUpdates: false, autoConnect: false),
++      );
++      await tester.pumpAndSettle();
++      await tester.tap(find.text('异地服务器：自动选择'));
++      await tester.pumpAndSettle();
++      await tester.tap(find.text('我的服务器'));
++      await tester.pumpAndSettle();
++      // Keep the editing field focused during the reverse animation, the phone
++      // case where dismissing a dialog with a caller-owned controller was risky.
++      await tester.enterText(
++        find.byType(TextField),
++        'wss://hengnuoan.cn/linkbridge',
++      );
++      await tester.pump();
++      final controller = tester
++          .widget<TextField>(find.byType(TextField))
++          .controller!;
++      await tester.tap(find.text('保存'));
++      await tester.pump();
++      await tester.pump(const Duration(milliseconds: 30));
++      expect(
++        find.descendant(
++          of: find.byType(AlertDialog, skipOffstage: false),
++          matching: find.byType(TextField, skipOffstage: false),
++        ),
++        findsOneWidget,
++      );
++      void listener() {}
++      // The route is still mounted during its reverse animation. Its controller
++      // must not already be disposed when the showDialog result resolves.
++      expect(() => controller.addListener(listener), returnsNormally);
++      controller.removeListener(listener);
++      await tester.pumpAndSettle();
++      expect(tester.takeException(), isNull);
++      final stored = await RelaySettings.load(const FlutterSecureStorage());
++      expect(stored.mode, RelayMode.custom);
++      expect(stored.customOrigin.toString(), 'wss://hengnuoan.cn/linkbridge');
++      expect(
++        (await DeviceDirectory().load()).single.toJson(),
++        existing.toJson(),
++      );
++
++      await tester.tap(find.text('异地服务器：我的服务器'));
++      await tester.pumpAndSettle();
++      await tester.enterText(find.byType(TextField), 'https://bad.example.com');
++      await tester.tap(find.text('保存'));
++      await tester.pumpAndSettle();
++      expect(find.textContaining('请输入 wss://服务器域名'), findsOneWidget);
++      final cancelController = tester
++          .widget<TextField>(find.byType(TextField))
++          .controller!;
++      await tester.tap(find.text('取消'));
++      await tester.pump();
++      await tester.pump(const Duration(milliseconds: 30));
++      expect(
++        find.descendant(
++          of: find.byType(AlertDialog, skipOffstage: false),
++          matching: find.byType(TextField, skipOffstage: false),
++        ),
++        findsOneWidget,
++      );
++      expect(() => cancelController.addListener(listener), returnsNormally);
++      cancelController.removeListener(listener);
++      await tester.pumpAndSettle();
++      expect(tester.takeException(), isNull);
++      expect(await RelaySettings.load(const FlutterSecureStorage()), stored);
++      await tester.pumpWidget(const SizedBox.shrink());
++    },
++  );
++}
+diff --git a/mobile/test/home_test.dart b/mobile/test/home_test.dart
+index ac51c58..fc34d21 100644
+--- a/mobile/test/home_test.dart
++++ b/mobile/test/home_test.dart
+@@ -39,7 +39,7 @@ void main() {
+     expect(find.byTooltip('检查更新'),findsOneWidget);
+     await tester.tap(find.byTooltip('关于 LinkBridge'));
+     await tester.pumpAndSettle();
+-    expect(find.text('版本 0.5.0'),findsOneWidget);
++    expect(find.text('版本 0.5.1'),findsOneWidget);
+     expect(find.text('zhuhengdianzi@gmail.com'),findsOneWidget);
+     expect(find.text('主要功能'),findsOneWidget);
+     await tester.tap(find.text('关闭'));await tester.pumpAndSettle();
+@@ -74,8 +74,10 @@ void main() {
+     await tester.pumpAndSettle();
+     expect(find.text('办公室电脑'),findsOneWidget);
+     expect(find.text('家里电脑'),findsOneWidget);
++    expect(find.text('未连接'),findsNWidgets(2));
+     await tester.tap(find.text('办公室电脑'));await tester.pumpAndSettle();
+     expect(find.byTooltip('返回电脑列表'),findsOneWidget);
++    expect(find.text('未连接'),findsOneWidget);
+     await tester.tap(find.byTooltip('清空记录'));await tester.pumpAndSettle();
+     expect(find.text('清空当前会话记录？'),findsOneWidget);
+     await tester.tap(find.text('取消'));await tester.pumpAndSettle();
+diff --git a/mobile/test/latest_message_list_test.dart b/mobile/test/latest_message_list_test.dart
+new file mode 100644
+index 0000000..dafa589
+--- /dev/null
++++ b/mobile/test/latest_message_list_test.dart
+@@ -0,0 +1,88 @@
++import 'package:flutter/material.dart';
++import 'package:flutter_test/flutter_test.dart';
++import 'package:linkbridge/services/transfer_item.dart';
++import 'package:linkbridge/widgets/latest_message_list.dart';
++
++TransferItem message(int n, {String direction = 'pc', String? preview}) =>
++    TransferItem.fromJson({
++      'id': 'msg-$n',
++      'kind': 'text',
++      'direction': direction,
++      'name': '',
++      'size': 0,
++      'sha256': '',
++      'text': '消息$n',
++      'time': DateTime.utc(2026, 12, 30, 0, n).toIso8601String(),
++      'previewSha256': preview,
++    });
++
++void main() {
++  testWidgets(
++    'new records scroll to visual bottom, metadata does not, hidden peer does not',
++    (tester) async {
++      var items = List.generate(25, (i) => message(i)).reversed.toList();
++      Widget build(
++        List<TransferItem> rows, {
++        bool active = true,
++        String scope = 'private',
++      }) => MaterialApp(
++        home: Scaffold(
++          body: LatestMessageList(
++            items: rows,
++            active: active,
++            conversationKey: scope,
++            itemBuilder: (_, i) => SizedBox(
++              key: ValueKey(rows[i].id),
++              height: 70,
++              child: Text(rows[i].text),
++            ),
++          ),
++        ),
++      );
++      await tester.pumpWidget(build(items));
++      await tester.pumpAndSettle();
++      final scrollable = tester.state<ScrollableState>(find.byType(Scrollable));
++      expect(scrollable.position.pixels, scrollable.position.minScrollExtent);
++      scrollable.position.jumpTo(220);
++      await tester.pumpAndSettle();
++
++      // Changing preview/progress metadata but not identities must not move the user.
++      items = [message(24, preview: 'a' * 64), ...items.skip(1)];
++      await tester.pumpWidget(build(items));
++      await tester.pumpAndSettle();
++      expect(scrollable.position.pixels, 220);
++
++      // New incoming record => latest visual bottom immediately, even away from it.
++      items = [message(25), ...items];
++      await tester.pumpWidget(build(items));
++      await tester.pumpAndSettle();
++      expect(scrollable.position.pixels, scrollable.position.minScrollExtent);
++      expect(find.text('消息25'), findsOneWidget);
++
++      // A hidden chat can receive an event without stealing scroll/focus.
++      scrollable.position.jumpTo(200);
++      await tester.pumpAndSettle();
++      items = [message(26), ...items];
++      await tester.pumpWidget(build(items, active: false));
++      await tester.pumpAndSettle();
++      expect(scrollable.position.pixels, 200);
++      await tester.pumpWidget(build(items, active: true));
++      await tester.pumpAndSettle();
++      expect(scrollable.position.pixels, scrollable.position.minScrollExtent);
++
++      // Sending and conversation switches naturally keep the latest row visible.
++      scrollable.position.jumpTo(200);
++      await tester.pumpAndSettle();
++      items = [message(27, direction: 'phone'), ...items];
++      await tester.pumpWidget(build(items));
++      await tester.pumpAndSettle();
++      expect(scrollable.position.pixels, scrollable.position.minScrollExtent);
++      scrollable.position.jumpTo(150);
++      await tester.pumpAndSettle();
++      await tester.pumpWidget(build(items, scope: 'group'));
++      await tester.pumpAndSettle();
++      expect(scrollable.position.pixels, scrollable.position.minScrollExtent);
++      expect(tester.takeException(), isNull);
++    },
++  );
++}
+diff --git a/mobile/test/peer_connection_status_test.dart b/mobile/test/peer_connection_status_test.dart
+new file mode 100644
+index 0000000..1efe4f1
+--- /dev/null
++++ b/mobile/test/peer_connection_status_test.dart
+@@ -0,0 +1,63 @@
++import 'package:flutter/material.dart';
++import 'package:flutter_test/flutter_test.dart';
++import 'package:linkbridge/services/peer_connection_status.dart';
++import 'package:linkbridge/widgets/connection_notice.dart';
++
++void main() {
++  test('first failure indicates checking; outage and recovery notify once', () {
++    final state = PeerConnectionStatus();
++    expect(state.label(),'未连接');
++    expect(state.transition(PeerConnectionPhase.connecting),isNull);
++    expect(state.label(),'正在连接');
++    expect(state.transition(PeerConnectionPhase.online),isNull);
++    expect(state.online,isTrue);
++    expect(state.transition(PeerConnectionPhase.checking),isNull);
++    expect(state.online,isFalse);
++    expect(state.label(),'正在检测连接（1/2）');
++    expect(state.transition(PeerConnectionPhase.online),isNull);
++    state.transition(PeerConnectionPhase.checking);
++    expect(state.transition(PeerConnectionPhase.offline),'电脑连接已断开，将自动重连');
++    expect(state.label(retrying:true),'已离线 · 正在重连');
++    expect(state.transition(PeerConnectionPhase.offline),isNull);
++    expect(state.transition(PeerConnectionPhase.online),'电脑连接已恢复');
++    expect(state.transition(PeerConnectionPhase.online),isNull);
++    state.transition(PeerConnectionPhase.paused);
++    expect(state.label(),'已断开');
++    expect(state.transition(PeerConnectionPhase.offline),isNull);
++  });
++
++  testWidgets('centered notice is pointer transparent, replaces and expires in five seconds',(tester)async{
++    final notice=ConnectionNotice();
++    late BuildContext ctx;
++    var pressed=0;
++    await tester.pumpWidget(MaterialApp(home:Builder(builder:(context){
++      ctx=context;
++      return Scaffold(body:Center(child:TextButton(onPressed:()=>pressed++,child:const Text('操作'))));
++    })));
++    notice.show(ctx,'掉线提示');
++    await tester.pump();
++    expect(find.text('掉线提示'),findsOneWidget);
++    final center=tester.getCenter(find.text('掉线提示'));
++    expect(center.dx,closeTo(tester.view.physicalSize.width/tester.view.devicePixelRatio/2,1));
++    expect(center.dy,closeTo(tester.view.physicalSize.height/tester.view.devicePixelRatio/2,1));
++    await tester.tap(find.text('操作'));
++    expect(pressed,1);
++    await tester.pump(const Duration(seconds:2));
++    notice.show(ctx,'掉线提示');
++    await tester.pump(const Duration(seconds:2));
++    expect(find.text('掉线提示'),findsOneWidget);
++    await tester.pump(const Duration(seconds:1));
++    expect(find.text('掉线提示'),findsNothing);
++    notice.show(ctx,'掉线提示');
++    await tester.pump();
++    notice.show(ctx,'恢复提示');
++    await tester.pump();
++    expect(find.text('掉线提示'),findsNothing);
++    expect(find.text('恢复提示'),findsOneWidget);
++    await tester.pump(const Duration(milliseconds:4900));
++    expect(find.text('恢复提示'),findsOneWidget);
++    await tester.pump(const Duration(milliseconds:100));
++    expect(find.text('恢复提示'),findsNothing);
++    notice.clear();
++  });
++}
+diff --git a/mobile/test/phone_identity_test.dart b/mobile/test/phone_identity_test.dart
+index cc7b76a..e8b7751 100644
+--- a/mobile/test/phone_identity_test.dart
++++ b/mobile/test/phone_identity_test.dart
+@@ -1,12 +1,52 @@
+ import 'package:flutter_test/flutter_test.dart';
++import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+ import 'package:linkbridge/services/phone_identity.dart';
+-void main(){
+-  test('per-PC phone credentials stable and independently derived',(){
+-    final a=PhoneIdentity.derive('secret','computerA');
+-    expect(a,PhoneIdentity.derive('secret','computerA'));
+-    expect(a,isNot(PhoneIdentity.derive('secret','computerB')));
+-    expect(a,isNot(PhoneIdentity.derive('secret2','computerA')));
+-    expect(a.length,64);
+-    expect(PhoneIdentity.shortId(a).length,6);
++import 'package:linkbridge/services/relay_settings.dart';
++import 'package:linkbridge/services/pairing.dart';
++
++void main() {
++  TestWidgetsFlutterBinding.ensureInitialized();
++  test('per-PC phone credentials stable and independently derived', () {
++    final a = PhoneIdentity.derive('secret', 'computerA');
++    expect(a, PhoneIdentity.derive('secret', 'computerA'));
++    expect(a, isNot(PhoneIdentity.derive('secret', 'computerB')));
++    expect(a, isNot(PhoneIdentity.derive('secret2', 'computerA')));
++    expect(a.length, 64);
++    expect(PhoneIdentity.shortId(a).length, 6);
++  });
++  test('malformed existing install secret is not silently overwritten',
++      () async {
++    const storage = FlutterSecureStorage();
++    FlutterSecureStorage.setMockInitialValues(
++        {PhoneIdentity.storageKey: 'damaged'});
++    await expectLater(
++        PhoneIdentity.credential('b' * 64), throwsFormatException);
++    expect(await storage.read(key: PhoneIdentity.storageKey), 'damaged');
++  });
++  test(
++      'pre-existing secure install secret preserves device credential across upgrade and new route',
++      () async {
++    const storage = FlutterSecureStorage();
++    final installSecret = 'a' * 64;
++    final pair = Pairing.parse(
++      'linkbridge://192.168.1.10:17443?pin=${'b' * 64}&key=${'c' * 64}',
++    );
++    FlutterSecureStorage.setMockInitialValues({
++      PhoneIdentity.storageKey: installSecret,
++    });
++    final original = PhoneIdentity.derive(installSecret, pair.pin);
++    expect(await PhoneIdentity.credential(pair.pin), original);
++    await RelaySettings(
++      mode: RelayMode.custom,
++      customOrigin: RelaySettings.parseCustom('wss://hengnuoan.cn/linkbridge'),
++    ).save(storage);
++    final newRoute = pair.withHost('10.0.0.11');
++    expect(await PhoneIdentity.credential(newRoute.pin), original);
++    expect(await storage.read(key: PhoneIdentity.storageKey), installSecret);
++    expect(await PhoneIdentity.credential('d' * 64), isNot(original));
++    expect(
++      PhoneIdentity.shortId(await PhoneIdentity.credential(pair.pin)),
++      PhoneIdentity.shortId(original),
++    );
+   });
+ }
+diff --git a/mobile/test/refresh_failure_budget_test.dart b/mobile/test/refresh_failure_budget_test.dart
+new file mode 100644
+index 0000000..35970f0
+--- /dev/null
++++ b/mobile/test/refresh_failure_budget_test.dart
+@@ -0,0 +1,47 @@
++import 'dart:async';
++import 'dart:io';
++import 'package:flutter_test/flutter_test.dart';
++import 'package:linkbridge/services/refresh_failure_budget.dart';
++
++void main() {
++  test(
++      'first temporary failure keeps existing online state, second disconnects',
++      () {
++    final budget = RefreshFailureBudget();
++    expect(
++        budget.shouldDisconnect(TimeoutException('read timed out')), isFalse);
++    expect(budget.awaitingRetry, isTrue);
++    expect(budget.shouldDisconnect(const SocketException('network changed')),
++        isTrue);
++    expect(budget.awaitingRetry, isFalse);
++  });
++  test('a successful refresh resets the consecutive error counter', () {
++    final budget = RefreshFailureBudget();
++    expect(
++        budget.shouldDisconnect(const SocketException('temporary')), isFalse);
++    budget.reset();
++    expect(budget.awaitingRetry, isFalse);
++    expect(budget.shouldDisconnect(TimeoutException('new temporary failure')),
++        isFalse);
++    expect(budget.awaitingRetry, isTrue);
++  });
++  test(
++      'certificate, identity, untrusted HTTP or protocol errors fail immediately',
++      () {
++    final budget = RefreshFailureBudget();
++    for (final error in [
++      const HandshakeException('bad certificate'),
++      const HttpException('电脑端返回 401'),
++      const HttpException('电脑端返回 403'),
++      const FormatException('wrong response'),
++    ]) {
++      expect(budget.shouldDisconnect(error), isTrue);
++      expect(budget.awaitingRetry, isFalse);
++    }
++    expect(budget.shouldDisconnect(const HttpException('电脑端返回 503')), isFalse);
++    expect(
++        budget.shouldDisconnect(const HttpException(
++            'Connection closed before full header received')),
++        isTrue);
++  });
++}
+diff --git a/mobile/test/video_fullscreen_test.dart b/mobile/test/video_fullscreen_test.dart
+new file mode 100644
+index 0000000..26739cc
+--- /dev/null
++++ b/mobile/test/video_fullscreen_test.dart
+@@ -0,0 +1,151 @@
++import 'dart:async';
++import 'dart:io';
++
++import 'package:flutter/material.dart';
++import 'package:flutter/services.dart';
++import 'package:flutter_test/flutter_test.dart';
++import 'package:linkbridge/services/media_preview.dart';
++import 'package:linkbridge/widgets/media_viewer.dart';
++// This is the platform interface already resolved by the production plugin.
++// ignore: depend_on_referenced_packages
++import 'package:video_player_platform_interface/video_player_platform_interface.dart';
++
++class _VideoPlatform extends VideoPlayerPlatform {
++  int created = 0, disposed = 0, playCount = 0;
++  @override
++  Future<void> init() async {}
++  @override
++  Future<int?> createWithOptions(VideoCreationOptions options) async =>
++      ++created;
++  @override
++  Future<void> dispose(int playerId) async {
++    disposed++;
++    unawaited(_events.close());
++  }
++
++  late final StreamController<VideoEvent> _events =
++      StreamController<VideoEvent>(onListen: () {
++    _events.add(VideoEvent(
++      eventType: VideoEventType.initialized,
++      duration: const Duration(minutes: 2),
++      size: const Size(1920, 1080),
++    ));
++  });
++  @override
++  Stream<VideoEvent> videoEventsFor(int playerId) => _events.stream;
++  @override
++  Future<void> setLooping(int playerId, bool looping) async {}
++  @override
++  Future<void> play(int playerId) async {
++    playCount++;
++  }
++
++  @override
++  Future<void> pause(int playerId) async {}
++  @override
++  Future<void> setVolume(int playerId, double volume) async {}
++  @override
++  Future<void> seekTo(int playerId, Duration position) async {}
++  @override
++  Future<void> setPlaybackSpeed(int playerId, double speed) async {}
++  @override
++  Future<Duration> getPosition(int playerId) async =>
++      const Duration(seconds: 12);
++  @override
++  Future<void> setMixWithOthers(bool mixWithOthers) async {}
++  @override
++  Future<void> setAllowBackgroundPlayback(bool allowBackgroundPlayback) async {}
++  @override
++  Widget buildViewWithOptions(VideoViewOptions options) =>
++      const ColoredBox(color: Colors.blue);
++}
++
++void main() {
++  testWidgets(
++    'video fullscreen keeps same player and restores normal orientation on exit',
++    (tester) async {
++      final original = VideoPlayerPlatform.instance;
++      final platform = _VideoPlatform();
++      VideoPlayerPlatform.instance = platform;
++      final orientationRequests = <List<String>>[];
++      final messenger =
++          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
++      messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
++        if (call.method == 'SystemChrome.setPreferredOrientations') {
++          orientationRequests.add(List<String>.from(call.arguments as List));
++        }
++        return null;
++      });
++      tester.view.physicalSize = const Size(400, 800);
++      tester.view.devicePixelRatio = 1;
++      addTearDown(() {
++        VideoPlayerPlatform.instance = original;
++        messenger.setMockMethodCallHandler(SystemChannels.platform, null);
++        tester.view.resetPhysicalSize();
++        tester.view.resetDevicePixelRatio();
++      });
++      await tester.pumpWidget(
++        MaterialApp(
++          home: Builder(
++            builder: (context) => Scaffold(
++              body: TextButton(
++                onPressed: () => Navigator.of(context).push(
++                  MaterialPageRoute<void>(
++                    builder: (_) => MediaViewer(
++                      file: File('/test-video.mp4'),
++                      name: '视频.mp4',
++                      kind: ChatMediaKind.video,
++                    ),
++                  ),
++                ),
++                child: const Text('打开视频'),
++              ),
++            ),
++          ),
++        ),
++      );
++      await tester.tap(find.text('打开视频'));
++      await tester.pumpAndSettle();
++      await tester.pump(const Duration(milliseconds: 250));
++      expect(find.byTooltip('横屏全屏播放'), findsOneWidget);
++      expect(platform.created, 1);
++      final playCount = platform.playCount;
++      expect(playCount, greaterThan(0));
++      await tester.tap(find.byTooltip('横屏全屏播放'));
++      await tester.pump();
++      expect(orientationRequests.last, [
++        'DeviceOrientation.landscapeLeft',
++        'DeviceOrientation.landscapeRight',
++      ]);
++      tester.view.physicalSize = const Size(900, 500);
++      await tester.pump();
++      expect(find.byTooltip('退出横屏'), findsOneWidget);
++      expect(find.byType(AppBar), findsNothing);
++      expect(platform.created, 1);
++      expect(platform.playCount, playCount);
++      expect(tester.takeException(), isNull);
++      // Android/system back exits fullscreen first, retaining the same player.
++      await tester.binding.handlePopRoute();
++      await tester.pumpAndSettle();
++      expect(orientationRequests.last, isEmpty);
++      tester.view.physicalSize = const Size(400, 800);
++      await tester.pump();
++      expect(find.byTooltip('横屏全屏播放'), findsOneWidget);
++      expect(platform.created, 1);
++      // Leaving the route while fullscreen must restore normal orientation even
++      // on a forced route replacement/app teardown.
++      await tester.tap(find.byTooltip('横屏全屏播放'));
++      await tester.pump();
++      expect(orientationRequests.last, isNotEmpty);
++      await tester.pumpWidget(const SizedBox.shrink());
++      await tester.pumpAndSettle();
++      expect(orientationRequests.last, isEmpty);
++      await tester.pump(const Duration(milliseconds: 50));
++      // Native player disposal completes asynchronously outside this widget
++      // simulation; the route is gone and orientation has been restored.
++      expect(find.byType(MediaViewer), findsNothing);
++      expect(platform.created, 1);
++      expect(tester.takeException(), isNull);
++    },
++  );
++}
+diff --git a/tests/windows_chat_ui.py b/tests/windows_chat_ui.py
+index fdd9630..c20f2a1 100644
+--- a/tests/windows_chat_ui.py
++++ b/tests/windows_chat_ui.py
+@@ -62,3 +62,22 @@ viewer=ET.parse(root/"desktop/LinkBridge.Windows/ImageViewerWindow.xaml")
+ assert viewer.findall(".//w:ScrollViewer[@PreviewMouseWheel='OnWheel']",ns)
+ assert all(any(b.get("Click")==handler for b in viewer.findall(".//w:Button",ns)) for handler in ["PreviousClick","NextClick","FitClick","ActualClick","ZoomIn","ZoomOut","SaveOriginal","OpenOriginal","CloseClick"])
+ print("PASS: chat file paste confirmation and dedicated original-image viewer controls.")
++
++assert any(b.get("Click")=="RestoreArchivedChats" for b in tree.findall(".//w:Button",ns))
++cs=(root/"desktop/LinkBridge.Windows/MainWindow.xaml.cs").read_text()
++assert 'Add("移出会话列表（归档）",ArchivePhone)' in cs
++assert 'MessageBoxResult.No)!=MessageBoxResult.Yes' in cs and 'service.Phones.Archive(phone.Id)' in cs
++assert 'phones.Where(p=>!p.Archived)' in cs
++assert 'if (known.Add(next.Item.Id)) {rows.Insert(i, MakeRow(store,next.Item,next.Progress,next.Pending));follow=true;}' in cs
++assert 'ReferenceEquals(CurrentStore,store)' in cs and 'ScrollToEnd()' in cs
++media=(root/"desktop/LinkBridge.Windows/MediaPreviewService.cs").read_text()
++assert 'Key.F11' in media and 'Key.Escape' in media and 'ToggleFullscreen' in media
++print("PASS: offline archive and restore controls, new-row-only scroll, fullscreen preview structural checks.")
++
++toast=next(b for b in tree.findall(".//w:Border",ns) if b.get(x+"Name")=="ConnectionToast")
++assert toast.get("HorizontalAlignment")=="Center" and toast.get("VerticalAlignment")=="Center"
++assert toast.get("IsHitTestVisible")=="False" and toast.get("Focusable")=="False" and toast.get("Visibility")=="Collapsed"
++assert any(b.get(x+"Name")=="ChatConnectionStatus" for b in tree.findall(".//w:TextBlock",ns))
++assert "new(){Interval=ConnectionNoticeTracker.DisplayDuration}" in cs and "connectionToastTimer.Tick+=(_,_)=>HideConnectionToast()" in cs
++assert "presenceNotices.Observe" in cs and "OfflineAvailabilityFor(entry.Id)" in cs
++print("PASS: persistent checked connection state and centered, non-interactive five-second notice.")
