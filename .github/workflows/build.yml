@@ -7,6 +7,10 @@ on:
         type: choice
         default: all
         options: [all, windows, android, ios, mobile, desktop-android]
+      local_android_signing:
+        description: Build Android Release without signing for owner-local signing (draft only)
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -49,7 +53,7 @@ jobs:
             test "$(gh release view "$TAG" --json isDraft --jq '.isDraft')" = true || { echo 'Version already published; bump version before distributing changed bytes.'; exit 1; }
             gh release edit "$TAG" --target "${{ steps.source.outputs.sha }}"
           else
-            gh release create "$TAG" --target "${{ steps.source.outputs.sha }}" --draft --prerelease --title "LinkBridge $VERSION Preview" --notes 'Private encrypted offline mailbox with the self-hosted relay only; peer enrollment requires reactivation and an initial connection on upgraded devices. Group chats retain PC-online delivery. Mobile condensed progress and location cards; Windows clipboard file confirmation and enhanced image viewer. Verified domestic HTTPS update mirror with GitHub fallback. Real Windows EXE and Android/iOS build/tests gate the release. iOS IPA unsigned; physical device testing remains required.'
+            gh release create "$TAG" --target "${{ steps.source.outputs.sha }}" --draft --prerelease --title "LinkBridge $VERSION Preview" --notes 'Fix mobile relay dialog lifecycle, transient disconnect confirmation, message auto-scroll and video landscape playback. Windows offline conversation archive preserves history/credentials; video fullscreen and message auto-scroll. Both clients show verified connection state and a central five-second disconnect/recovery notice. Android non-debuggable release APK uses a persistent signing certificate: the first migration from old debug APKs may require reinstall; back up important data first. Three verified assets gate publication. iOS IPA unsigned; physical device testing remains required.'
           fi
           release_id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[] | select(.tag_name==\"$TAG\" and .draft) | .id")
           [[ "$release_id" =~ ^[0-9]+$ ]]
@@ -186,6 +190,7 @@ jobs:
   android:
     needs: prepare-release
     if: inputs.platform == 'all' || inputs.platform == 'android' || inputs.platform == 'mobile' || inputs.platform == 'desktop-android'
+    environment: linkbridge-android-release
     env:
       VERSION: ${{ needs.prepare-release.outputs.version }}
       TAG: ${{ needs.prepare-release.outputs.tag }}
@@ -238,6 +243,7 @@ jobs:
           python bootstrap.py
           python3 ../tests/native_share.py
           flutter pub get
+          python3 -B test/android_release_signing_test.py
           flutter analyze --no-fatal-infos
           flutter test
       - uses: actions/setup-dotnet@v5
@@ -282,20 +288,71 @@ jobs:
           dotnet run --project desktop/LinkBridge.Host -c Release --no-build -- --test-offline-mailbox
           cd mobile
           flutter test test/offline_mailbox_test.dart
-      - name: Compile and verify Android APK
+      - name: Compile and verify signed Android Release APK
+        if: ${{ !inputs.local_android_signing }}
+        env:
+          LINKBRIDGE_ANDROID_KEYSTORE_B64: ${{ secrets.LINKBRIDGE_ANDROID_KEYSTORE_B64 }}
+          LINKBRIDGE_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.LINKBRIDGE_ANDROID_KEYSTORE_PASSWORD }}
+          LINKBRIDGE_ANDROID_CERT_SHA256: ${{ vars.LINKBRIDGE_ANDROID_CERT_SHA256 }}
         run: |
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_REF" = refs/heads/main
           cd mobile
-          flutter build apk --debug --target-platform android-arm64
-          cp build/app/outputs/flutter-apk/app-debug.apk "../LinkBridge-Android-arm64-v$VERSION.apk"
-          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose "../LinkBridge-Android-arm64-v$VERSION.apk"
+          export LINKBRIDGE_ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/linkbridge-release.p12"
+          umask 077
+          trap 'rm -f "$LINKBRIDGE_ANDROID_KEYSTORE_PATH"' EXIT
+          python3 configure_release_signing.py prepare --keystore "$LINKBRIDGE_ANDROID_KEYSTORE_PATH"
+          unset LINKBRIDGE_ANDROID_KEYSTORE_B64
+          flutter build apk --release --target-platform android-arm64
+          cp build/app/outputs/flutter-apk/app-release.apk "../LinkBridge-Android-arm64-v$VERSION.apk"
+          python3 configure_release_signing.py verify --apk "../LinkBridge-Android-arm64-v$VERSION.apk" --apksigner "$ANDROID_HOME/build-tools/36.0.0/apksigner" --apkanalyzer "$(command -v apkanalyzer)"
           cp "../LinkBridge-Android-arm64-v$VERSION.apk" ../LinkBridge-Android-arm64.apk
+      - name: Compile unsigned non-debuggable Android Release for owner-local signing
+        if: ${{ inputs.local_android_signing }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          cd mobile
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          p = Path("android/app/build.gradle.kts")
+          s = p.read_text()
+          old = 'signingConfig = signingConfigs.getByName("debug")'
+          assert s.count(old) == 1, "Unexpected generated release signing config"
+          p.write_text(s.replace(old, 'signingConfig = null'))
+          PYCODE
+          flutter build apk --release --target-platform android-arm64
+          candidates=()
+          for f in build/app/outputs/flutter-apk/app-release.apk build/app/outputs/flutter-apk/app-release-unsigned.apk build/app/outputs/apk/release/app-release-unsigned.apk; do
+            if [[ -f "$f" ]]; then candidates+=("$f"); fi
+          done
+          test "${#candidates[@]}" -gt 0
+          apk="${candidates[0]}"
+          test "$(apkanalyzer manifest debuggable "$apk")" = false
+          test "$(apkanalyzer manifest application-id "$apk")" = com.linkbridge.linkbridge
+          test "$(apkanalyzer manifest version-name "$apk")" = "$VERSION"
+          if "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$apk" >/dev/null 2>&1; then
+            echo "Refusing signed APK in unsigned handoff"; exit 1
+          fi
+          cp "$apk" "../LinkBridge-Android-arm64-v$VERSION-unsigned.apk"
       - uses: actions/upload-artifact@v7
+        if: ${{ inputs.local_android_signing }}
+        with:
+          name: android-unsigned-apk
+          path: LinkBridge-Android-arm64-v${{ env.VERSION }}-unsigned.apk
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v7
+        if: ${{ !inputs.local_android_signing }}
         with:
           name: android-apk
           path: LinkBridge-Android-arm64-v${{ env.VERSION }}.apk
           if-no-files-found: error
           retention-days: 7
       - name: Publish APK directly
+        if: ${{ !inputs.local_android_signing }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "$TAG" "LinkBridge-Android-arm64-v$VERSION.apk" LinkBridge-Android-arm64.apk --clobber
@@ -362,7 +419,7 @@ jobs:
         run: gh release upload "$TAG" "LinkBridge-iOS-v$VERSION-unsigned.ipa" LinkBridge-iOS-unsigned.ipa --clobber
   publish-update-manifest:
     needs: [prepare-release, windows, android, ios]
-    if: ${{ always() && needs.prepare-release.result == 'success' && needs.windows.result == 'success' && needs.android.result == 'success' && needs.ios.result == 'success' }}
+    if: ${{ always() && !inputs.local_android_signing && needs.prepare-release.result == 'success' && needs.windows.result == 'success' && needs.android.result == 'success' && needs.ios.result == 'success' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
