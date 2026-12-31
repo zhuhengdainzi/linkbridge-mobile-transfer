@@ -1,0 +1,46 @@
+name: Apply reviewed LinkBridge 0.5.3 screenshot fix
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: linkbridge-preview-v02
+  cancel-in-progress: false
+jobs:
+  apply-reviewed-source:
+    if: github.repository == 'zhuhengdainzi/linkbridge-mobile-transfer' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Verify reviewed patch and apply once
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          git merge-base --is-ancestor bd62ce1a7ba260dbc82018b39d4e8e0cc9b810f6 HEAD
+          git diff --exit-code bd62ce1a7ba260dbc82018b39d4e8e0cc9b810f6 HEAD -- desktop mobile tests README.md
+          grep -qx 'version: 0.5.2+23' mobile/pubspec.yaml
+          printf '%s  %s\n' '2cedb98b136bb3add56275e28274c4c29588e2240c929d9fc6b5ddd5866c0b4c' '.github/workflows/linkbridge-v053-reviewed.patch' | sha256sum -c -
+          git apply --check .github/workflows/linkbridge-v053-reviewed.patch
+          git apply .github/workflows/linkbridge-v053-reviewed.patch
+          git diff --check
+          grep -qx 'version: 0.5.3+24' mobile/pubspec.yaml
+          python3 -B tests/windows_chat_ui.py
+          python3 -B mobile/test/android_release_signing_test.py
+          python3 -B relay/selfhost/sync-updates-test.py
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+      - name: Run production clipboard pixel regression
+        run: dotnet run --project tests/LinkBridge.ClipboardTests -c Release
+      - name: Commit verified source
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add desktop mobile tests README.md
+          git commit -m 'Release LinkBridge 0.5.3: preserve screenshot RGB when clipboard alpha is invalid' -m 'Prefer valid native PNG and preserve explicit transparency; normalize undefined alpha for screenshot bitmap and DIB input, retain correct RGB, generate white-backed JPEG previews, show current application version rather than a hard-coded label. Add 16 pixel tests and packaged Windows UI coverage for confirmation, cancellation, transfer and preview. Synchronize mobile version only; preserve fixed Android signing and existing functionality.'
+          git push origin HEAD:main
