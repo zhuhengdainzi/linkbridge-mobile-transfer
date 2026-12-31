@@ -25,6 +25,24 @@ public static class MediaPreviewService
         using var stream = new MemoryStream(); encoder.Save(stream);
         return stream.ToArray();
     }
+    // JPEG cannot encode transparency. Render a light matte for the thumbnail
+    // only, rather than letting transparent pixels become a misleading black
+    // preview. The transferred PNG remains untouched.
+    internal static BitmapSource ImageThumbnailMatte(BitmapSource source)
+    {
+        var visual=new DrawingVisual();
+        var rect=new Rect(0,0,source.PixelWidth,source.PixelHeight);
+        using(var ctx=visual.RenderOpen())
+        {
+            ctx.DrawRectangle(Brushes.White,null,rect);
+            ctx.DrawImage(source,rect);
+        }
+        var rendered=new RenderTargetBitmap(source.PixelWidth,source.PixelHeight,96,96,PixelFormats.Pbgra32);
+        rendered.Render(visual);
+        var output=new FormatConvertedBitmap(rendered,PixelFormats.Bgr24,null,0);
+        output.Freeze();
+        return output;
+    }
     public static async Task<(byte[] Bytes, int? Duration)?> CreateAsync(string source, string name)
     {
         var kind = TransferStore.MediaKind(name);
@@ -38,7 +56,7 @@ public static class MediaPreviewService
                 var factor=320d/Math.Max(img.PixelWidth,img.PixelHeight);
                 thumbnail=new TransformedBitmap(img,new ScaleTransform(factor,factor));
             }
-            var bytes = Jpeg(thumbnail);
+            var bytes = Jpeg(ImageThumbnailMatte(thumbnail));
             return bytes.Length <= TransferStore.MaxPreviewBytes ? (bytes,null) : null;
         }
         if (kind != "video") return null;

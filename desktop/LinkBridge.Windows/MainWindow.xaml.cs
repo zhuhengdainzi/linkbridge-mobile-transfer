@@ -40,6 +40,7 @@ public partial class MainWindow : Window
     {
         this.launchFiles=launchFiles??[];this.uiSmokeMode=uiSmokeMode;
         InitializeComponent();
+        EncryptionVersionText.Text=$"HTTPS 加密 · v{UpdateService.CurrentVersion}";
         Phones.ContextMenu=CreateChatMenu();
         History.ItemsSource = rows;
         DataObject.AddPastingHandler(MessageInput, OnMessagePasting);
@@ -76,7 +77,7 @@ public partial class MainWindow : Window
             RefreshPhones();
             Phones.SelectedItem=Phones.Items.Cast<ChatEntry>().Single(x=>x.Id=="group:"+group.Id);
             await Dispatcher.InvokeAsync(()=>UpdateLayout(),System.Windows.Threading.DispatcherPriority.ApplicationIdle);
-            if(!IsLoaded||!IsVisible||Phones.Items.Count!=3||rows.Count!=1||!ChatTitle.Text.StartsWith("启动测试群")||Phones.ContextMenu?.Items.Count!=4)
+            if(EncryptionVersionText.Text!=$"HTTPS 加密 · v{UpdateService.CurrentVersion}"||!IsLoaded||!IsVisible||Phones.Items.Count!=3||rows.Count!=1||!ChatTitle.Text.StartsWith("启动测试群")||Phones.ContextMenu?.Items.Count!=4)
                 throw new InvalidOperationException("Main-window/group UI smoke test failed");
             ready = true;
             await VerifyAttachmentUiAsync(directory, fixture, group.Store);
@@ -834,20 +835,129 @@ public partial class MainWindow : Window
             !target.List().Any(x=>x.Name==Path.GetFileName(file)&&File.ReadAllText(target.FilePath(x))=="clipboard content"))
             throw new InvalidOperationException("Confirmed paste target or content incorrect");
 
-        var bitmap=BitmapSource.Create(2000,100,96,96,PixelFormats.Bgra32,null,new byte[2000*100*4],2000*4);
+        // A colored screenshot with the actual problem pattern: zero-filled
+        // reserved alpha but distinct nonzero RGB across the entire image.
+        byte[] pixels=new byte[2000*100*4];
+        for(int y=0;y<100;y++)for(int x=0;x<2000;x++)
+        {
+            int pos=(y*2000+x)*4;
+            pixels[pos]=(byte)(x<1000?20:210);
+            pixels[pos+1]=(byte)(y<50?40:180);
+            pixels[pos+2]=(byte)(x<1000?230:35);
+        }
+        var bitmap=BitmapSource.Create(2000,100,96,96,PixelFormats.Bgra32,null,pixels,2000*4);
         bitmap.Freeze();
         var imageData=new DataObject(DataFormats.Bitmap,bitmap);
-        string temp;
-        TransferItem first,second;
-        using(var batch=ClipboardAttachmentService.Capture(imageData)??throw new InvalidOperationException("Bitmap clipboard not captured"))
+        static byte[] Pixel(BitmapSource image,int x,int y)
         {
-            var entry=batch.Entries.Single();temp=entry.Path;
-            using(var image=File.OpenRead(temp))
-                first=await target.AddFileAsync(entry.Name,image,"pc",image.Length,null,CancellationToken.None);
-            using(var image=File.OpenRead(temp))
-                second=await target.AddFileAsync("第二张.png",image,"pc",image.Length,null,CancellationToken.None);
+            var rgba=new FormatConvertedBitmap(image,PixelFormats.Bgra32,null,0);
+            byte[] result=new byte[4];rgba.CopyPixels(new Int32Rect(x,y,1,1),result,4,0);return result;
         }
-        if(File.Exists(temp))throw new InvalidOperationException("Clipboard temporary image leaked");
+        void CheckColor(BitmapSource image,int x,int y,byte[] expected,int tolerance=0)
+        {
+            var actual=Pixel(image,x,y);
+            if(actual.Zip(expected,(a,b)=>Math.Abs(a-b)).Any(x=>x>tolerance))
+                throw new InvalidOperationException($"Clipboard pixel mismatch {x},{y}: [{string.Join(",",actual)}]");
+        }
+        // Send to the selected chat via the exact paste handler and real modal.
+        Phones.SelectedItem=Phones.Items.Cast<ChatEntry>().Single(x=>x.Id.StartsWith("group:")&&x.Name.Contains("启动测试群"));
+        string? temp=null;
+        string? name=null;
+        bool ConfirmImage(Window owner,string recipient,ClipboardAttachmentService batch,bool send)
+        {
+            var entry=batch.Entries.Single();temp=entry.Path;name=entry.Name;
+            CheckColor(ImageDecodeService.Read(temp).Bitmap,0,0,[20,40,230,255]);
+            CheckColor(ImageDecodeService.Read(temp).Bitmap,1999,99,[210,180,35,255]);
+            var dialog=new PasteConfirmationWindow(owner,recipient,batch);
+            dialog.Loaded+=(_,_)=>dialog.Dispatcher.BeginInvoke(new Action(()=>
+                ((Button)dialog.FindName(send?"ConfirmButton":"CancelButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent))));
+            return dialog.ShowDialog()==true;
+        }
+        before=target.List().Length;
+        await PasteAttachmentsAsync(imageData,(owner,recipient,batch)=>ConfirmImage(owner,recipient,batch,false));
+        if(temp is null||File.Exists(temp)||target.List().Length!=before)throw new InvalidOperationException("Cancelled image paste leaked or sent a file");
+        await PasteAttachmentsAsync(imageData,(owner,recipient,batch)=>ConfirmImage(owner,recipient,batch,true));
+        if(temp is null||File.Exists(temp)||target.List().Length!=before+1)throw new InvalidOperationException("Confirmed image paste leaked or was not sent");
+        var first=target.List().Single(x=>x.Name==name);
+        CheckColor(ImageDecodeService.Read(target.FilePath(first)).Bitmap,0,0,[20,40,230,255]);
+        CheckColor(ImageDecodeService.Read(target.FilePath(first)).Bitmap,1999,99,[210,180,35,255]);
+        var preview=MediaPreviewService.ReadImage(target.PreviewPath(first))??throw new InvalidOperationException("Missing thumbnail");
+        CheckColor(preview,8,2,[20,40,230,255],35);
+        CheckColor(preview,preview.PixelWidth-9,preview.PixelHeight-3,[210,180,35,255],35);
+
+        // Native exact PNG must win even when a zero-alpha Bitmap is also
+        // advertised. This real transparent PNG is never made opaque.
+        var transparent=BitmapSource.Create(96,96,96,96,PixelFormats.Bgra32,null,
+            Enumerable.Range(0,96*96).SelectMany(i=>i%96<48?new byte[]{0,0,0,0}:new byte[]{45,180,230,255}).ToArray(),96*4);
+        byte[] png;
+        using(var mem=new MemoryStream())
+        {
+            var encoder=new PngBitmapEncoder();encoder.Frames.Add(BitmapFrame.Create(transparent));encoder.Save(mem);png=mem.ToArray();
+        }
+        var native=new DataObject();
+        native.SetData("PNG",png,false);
+        native.SetData(DataFormats.Bitmap,bitmap);
+        using(var batch=ClipboardAttachmentService.Capture(native)??throw new InvalidOperationException("Native PNG clipboard missing"))
+        {
+            var entry=batch.Entries.Single();
+            if(!File.ReadAllBytes(entry.Path).SequenceEqual(png))throw new InvalidOperationException("Native PNG changed");
+            CheckColor(ImageDecodeService.Read(entry.Path).Bitmap,0,0,[0,0,0,0]);
+            var jpeg=await MediaPreviewService.CreateAsync(entry.Path,entry.Name)??throw new InvalidOperationException("Missing transparent PNG preview");
+            using var stream=new MemoryStream(jpeg.Bytes);
+            var decoded=BitmapFrame.Create(stream,BitmapCreateOptions.None,BitmapCacheOption.OnLoad);
+            CheckColor(decoded,8,8,[255,255,255,255],15);
+            CheckColor(decoded,88,88,[45,180,230,255],35);
+        }
+        using(var pngStream=new MemoryStream(png,false))
+        {
+            pngStream.Position=7;
+            var pngOnly=new DataObject();pngOnly.SetData("PNG",pngStream,false);
+            if(!ClipboardAttachmentService.HasAttachments(pngOnly))throw new InvalidOperationException("PNG-only clipboard not recognized");
+            using var batch=ClipboardAttachmentService.Capture(pngOnly)??throw new InvalidOperationException("PNG stream clipboard not captured");
+            if(!File.ReadAllBytes(batch.Entries.Single().Path).SequenceEqual(png)||pngStream.Position!=7)
+                throw new InvalidOperationException("Native PNG stream changed");
+        }
+        // Even a fully transparent PNG is legitimate; don't infer screenshot
+        // opacity from source PNG bytes. The all-zero-alpha heuristic applies
+        // only when WPF supplies a bitmap without explicit transparency metadata.
+        byte[] invisiblePng;
+        using(var mem=new MemoryStream())
+        {
+            var encoder=new PngBitmapEncoder();encoder.Frames.Add(BitmapFrame.Create(bitmap));encoder.Save(mem);invisiblePng=mem.ToArray();
+        }
+        var fullyTransparent=new DataObject();fullyTransparent.SetData("PNG",invisiblePng,false);
+        using(var batch=ClipboardAttachmentService.Capture(fullyTransparent)!)
+        {
+            var entry=batch.Entries.Single();
+            if(!File.ReadAllBytes(entry.Path).SequenceEqual(invisiblePng)||
+                Pixel(ImageDecodeService.Read(entry.Path).Bitmap,0,0)[3]!=0)
+                throw new InvalidOperationException("Fully transparent PNG was incorrectly repaired");
+        }
+        var malformed=new DataObject();malformed.SetData("PNG",new byte[]{1,2,3},false);malformed.SetData(DataFormats.Bitmap,bitmap);
+        using(var batch=ClipboardAttachmentService.Capture(malformed)!)
+            CheckColor(ImageDecodeService.Read(batch.Entries.Single().Path).Bitmap,1999,99,[210,180,35,255]);
+        // Direct 24-bit color and raw DIB bottom-up with padding both preserve
+        // distinct corner colors; portable tests cover bitfields/top-down.
+        byte[] bgr=[10,20,230, 220,30,40, 50,210,60, 90,80,70, 180,50,20, 60,70,240];
+        var bgrImage=BitmapSource.Create(3,2,96,96,PixelFormats.Bgr24,null,bgr,9);
+        using(var batch=ClipboardAttachmentService.Capture(new DataObject(DataFormats.Bitmap,bgrImage))!)
+        {
+            var decoded=ImageDecodeService.Read(batch.Entries.Single().Path).Bitmap;
+            CheckColor(decoded,0,0,[10,20,230,255]);CheckColor(decoded,2,1,[60,70,240,255]);
+        }
+        byte[] dib=new byte[64];System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(dib,40);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(dib.AsSpan(4),3);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(dib.AsSpan(8),2);
+        dib[12]=1;dib[14]=24;bgr.AsSpan(9,9).CopyTo(dib.AsSpan(40));bgr.AsSpan(0,9).CopyTo(dib.AsSpan(52));
+        var dibData=new DataObject();dibData.SetData(DataFormats.Dib,dib,false);
+        using(var batch=ClipboardAttachmentService.Capture(dibData)!)
+        {
+            var decoded=ImageDecodeService.Read(batch.Entries.Single().Path).Bitmap;
+            CheckColor(decoded,0,0,[10,20,230,255]);CheckColor(decoded,2,1,[60,70,240,255]);
+        }
+        TransferItem second;
+        using(var image=File.OpenRead(target.FilePath(first)))
+            second=await target.AddFileAsync("第二张.png",image,"pc",image.Length,null,CancellationToken.None);
         var viewer=new ImageViewerWindow(this,[new(target,first),new(target,second)],first.Id);
         viewer.Show();
         try

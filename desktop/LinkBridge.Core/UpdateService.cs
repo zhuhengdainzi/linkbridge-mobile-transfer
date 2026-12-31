@@ -8,7 +8,7 @@ namespace LinkBridge.Core;
 public sealed record UpdateInfo(Version Version, Uri Download, string Sha256, long Size);
 public static class UpdateService
 {
-    public const string CurrentVersion = "0.5.2";
+    public const string CurrentVersion = "0.5.3";
     public const string MirrorBase = "https://hengnuoan.cn/linkbridge/updates";
     public const string MirrorFeed = MirrorBase + "/update.json";
     public const string Repo = "https://github.com/zhuhengdainzi/linkbridge-mobile-transfer";
