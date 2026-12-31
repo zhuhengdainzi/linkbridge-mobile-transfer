@@ -1,43 +1,43 @@
 [
   {
-    "tag_name": "v0.5.2-preview",
+    "tag_name": "v0.5.3-preview",
     "draft": false,
     "assets": [
       {
-        "name": "LinkBridge-Android-arm64-v0.5.2.apk",
-        "browser_download_url": "https://github.com/zhuhengdainzi/linkbridge-mobile-transfer/releases/download/v0.5.2-preview/LinkBridge-Android-arm64-v0.5.2.apk",
-        "digest": "sha256:b292b3096d7064924c3eb4545ca7fbd720479a97b5ec420f4f8d7c5d936f7ae4",
-        "size": 36265060
+        "name": "LinkBridge-Android-arm64-v0.5.3.apk",
+        "browser_download_url": "https://github.com/zhuhengdainzi/linkbridge-mobile-transfer/releases/download/v0.5.3-preview/LinkBridge-Android-arm64-v0.5.3.apk",
+        "digest": "sha256:b56a7b5e3070f42c06e6e3fb36acd8abe31e9b0d2977ef7ad083f4f5693e170f",
+        "size": 36265056
       },
       {
         "name": "LinkBridge-Android-arm64.apk",
-        "browser_download_url": "https://github.com/zhuhengdainzi/linkbridge-mobile-transfer/releases/download/v0.5.2-preview/LinkBridge-Android-arm64.apk",
-        "digest": "sha256:b292b3096d7064924c3eb4545ca7fbd720479a97b5ec420f4f8d7c5d936f7ae4",
-        "size": 36265060
+        "browser_download_url": "https://github.com/zhuhengdainzi/linkbridge-mobile-transfer/releases/download/v0.5.3-preview/LinkBridge-Android-arm64.apk",
+        "digest": "sha256:b56a7b5e3070f42c06e6e3fb36acd8abe31e9b0d2977ef7ad083f4f5693e170f",
+        "size": 36265056
       },
       {
-        "name": "LinkBridge-Windows-x64-v0.5.2.exe",
-        "browser_download_url": "https://github.com/zhuhengdainzi/linkbridge-mobile-transfer/releases/download/v0.5.2-preview/LinkBridge-Windows-x64-v0.5.2.exe",
-        "digest": "sha256:00500d3544928066da4260917eeb068c7ad61ba0ca847e08bec3e43c02a0fa02",
-        "size": 168319210
+        "name": "LinkBridge-Windows-x64-v0.5.3.exe",
+        "browser_download_url": "https://github.com/zhuhengdainzi/linkbridge-mobile-transfer/releases/download/v0.5.3-preview/LinkBridge-Windows-x64-v0.5.3.exe",
+        "digest": "sha256:c2bd665b332dc89bd639ed9f885c1df3ffd69f5402134be40dc5678ff7519bec",
+        "size": 168331498
       },
       {
         "name": "LinkBridge-Windows-x64.exe",
-        "browser_download_url": "https://github.com/zhuhengdainzi/linkbridge-mobile-transfer/releases/download/v0.5.2-preview/LinkBridge-Windows-x64.exe",
-        "digest": "sha256:00500d3544928066da4260917eeb068c7ad61ba0ca847e08bec3e43c02a0fa02",
-        "size": 168319210
+        "browser_download_url": "https://github.com/zhuhengdainzi/linkbridge-mobile-transfer/releases/download/v0.5.3-preview/LinkBridge-Windows-x64.exe",
+        "digest": "sha256:c2bd665b332dc89bd639ed9f885c1df3ffd69f5402134be40dc5678ff7519bec",
+        "size": 168331498
       },
       {
         "name": "LinkBridge-iOS-unsigned.ipa",
-        "browser_download_url": "https://github.com/zhuhengdainzi/linkbridge-mobile-transfer/releases/download/v0.5.2-preview/LinkBridge-iOS-unsigned.ipa",
-        "digest": "sha256:6a345ea6dbdad173a30ba37efaa17ad9cda97e6761d44720a59585acf6b63549",
-        "size": 9610674
+        "browser_download_url": "https://github.com/zhuhengdainzi/linkbridge-mobile-transfer/releases/download/v0.5.3-preview/LinkBridge-iOS-unsigned.ipa",
+        "digest": "sha256:038a38afc09c0f59a92837b11d698515b97cffaf1166aa98ad5c2efd1c1e58ba",
+        "size": 9610658
       },
       {
-        "name": "LinkBridge-iOS-v0.5.2-unsigned.ipa",
-        "browser_download_url": "https://github.com/zhuhengdainzi/linkbridge-mobile-transfer/releases/download/v0.5.2-preview/LinkBridge-iOS-v0.5.2-unsigned.ipa",
-        "digest": "sha256:6a345ea6dbdad173a30ba37efaa17ad9cda97e6761d44720a59585acf6b63549",
-        "size": 9610674
+        "name": "LinkBridge-iOS-v0.5.3-unsigned.ipa",
+        "browser_download_url": "https://github.com/zhuhengdainzi/linkbridge-mobile-transfer/releases/download/v0.5.3-preview/LinkBridge-iOS-v0.5.3-unsigned.ipa",
+        "digest": "sha256:038a38afc09c0f59a92837b11d698515b97cffaf1166aa98ad5c2efd1c1e58ba",
+        "size": 9610658
       }
     ]
   }
